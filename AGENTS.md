@@ -9,7 +9,7 @@ Financial research AI assistant. Full stack: Next.js 14 frontend, FastAPI backen
 - Never skip verification steps
 - Always confirm a step works before moving to the next
 - When in doubt about scope, do less and ask
-- Use `pyproject.toml` not `requirements.txt` for Python deps (note: `requirements.txt` and the Dockerfile still reference it — migrate when touching backend deps)
+- Use `backend/pyproject.toml` for Python deps (the Dockerfiles install with `pip install .`; `backend/requirements.txt` was removed).
 - Python version: 3.11. Node version: 20.
 
 ---
