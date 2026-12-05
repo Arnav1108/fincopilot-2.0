@@ -1,0 +1,2 @@
+*.jsonl text eol=lf
+backend/evals/** text eol=lf

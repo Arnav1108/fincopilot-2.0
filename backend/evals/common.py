@@ -1,0 +1,142 @@
+"""Shared bootstrap and helpers for the eval CLIs.
+
+``bootstrap()`` must be the first call in every entry point, before any
+``app.*`` import other than ``app.config`` (spec req 3).
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NoReturn
+
+# ── Exit codes (spec req 2) ────────────────────────────────────────────────
+EXIT_OK = 0  # success
+EXIT_FAILURE = 1  # eval, validation or data failure (including any errored question)
+EXIT_CONFIG = 2  # configuration or precondition failure
+
+# ── Paths ──────────────────────────────────────────────────────────────────
+EVALS_DIR = Path(__file__).resolve().parent
+RESULTS_DIR = EVALS_DIR / "results"
+DEFAULT_MANIFEST_PATH = Path("evals/golden/manifest.json")
+SMOKE_MANIFEST_PATH = Path("evals/golden/manifest.smoke.json")
+
+DEFAULT_LS_PROJECT = "fincopilot-evals"
+
+RESULT_KINDS = ("retrieval", "answers")
+
+# Keys of manifest.json (spec req 19).
+MANIFEST_KEYS = (
+    "version",
+    "corpus_sha256",
+    "clerk_user_id",
+    "user_id",
+    "conversation_id",
+    "seeded_at",
+    "documents",
+    "chunk_counts",
+)
+
+
+def fail(message: str, code: int = EXIT_CONFIG) -> NoReturn:
+    """Print ``message`` to stderr and exit with ``code``."""
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def bootstrap(*, ls_project: str | None = None, no_trace: bool = False) -> None:
+    """Prepare the process for an eval run (spec reqs 1, 3, 4, 5).
+
+    - Exits 2 unless the working directory is ``backend/`` (holds ``app/`` and ``evals/``).
+    - On Windows, installs the selector event loop policy (asyncpg needs it).
+    - Sets the three ``LANGCHAIN_*`` variables the way ``app/main.py`` does, with the
+      project defaulting to ``fincopilot-evals``; ``no_trace`` turns tracing off.
+    - Imports ``app.models`` so every mapper is configured before the first query.
+    """
+    cwd = Path.cwd()
+    if not ((cwd / "app").is_dir() and (cwd / "evals").is_dir()):
+        fail(
+            f"run eval commands from backend/ (python -m evals.<module>); cwd is {cwd}",
+            EXIT_CONFIG,
+        )
+
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+    from app.config import settings
+
+    os.environ["LANGCHAIN_API_KEY"] = settings.LANGSMITH_API_KEY
+    tracing_on = settings.LANGCHAIN_TRACING_V2 and not no_trace
+    os.environ["LANGCHAIN_TRACING_V2"] = "true" if tracing_on else "false"
+    os.environ["LANGCHAIN_PROJECT"] = ls_project or DEFAULT_LS_PROJECT
+
+    importlib.import_module("app.models")
+    from sqlalchemy.orm import configure_mappers
+
+    configure_mappers()
+
+
+def load_manifest(path: str | Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
+    """Read a seed manifest. Exits 2 if it is missing, unreadable or incomplete."""
+    path = Path(path)
+    if not path.is_file():
+        fail(f"manifest not found: {path} (run `python -m evals.seed_corpus seed` first)")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"manifest unreadable: {path}: {exc}")
+    if not isinstance(manifest, dict):
+        fail(f"manifest is not a JSON object: {path}")
+    missing = [k for k in MANIFEST_KEYS if k not in manifest]
+    if missing:
+        fail(f"manifest {path} is missing keys: {', '.join(missing)}")
+    if manifest["version"] != 1:
+        fail(f"manifest {path} has unsupported version {manifest['version']!r}")
+    return manifest
+
+
+def git_sha() -> str:
+    """Full ``git rev-parse HEAD``, or ``"unknown"`` on any failure."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    sha = out.stdout.strip()
+    return sha or "unknown"
+
+
+def results_path(
+    kind: str,
+    *,
+    smoke: bool = False,
+    out_dir: str | Path | None = None,
+    now: datetime | None = None,
+    sha: str | None = None,
+) -> Path:
+    """Path stem for a run's output files (spec req 50, 79d).
+
+    Returns ``<out_dir>/<kind>[-smoke]-<YYYYMMDDTHHMMSSZ>-<sha7>`` with no suffix;
+    callers add ``.json`` and ``.md`` with ``with_suffix`` so both files share
+    one stem. ``out_dir`` defaults to ``evals/results`` and is created if missing.
+    """
+    if kind not in RESULT_KINDS:
+        raise ValueError(f"kind must be one of {RESULT_KINDS}, got {kind!r}")
+    directory = Path(out_dir) if out_dir is not None else RESULTS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    full_sha = sha if sha is not None else git_sha()
+    sha7 = full_sha[:7] if full_sha != "unknown" else "unknown"
+    prefix = f"{kind}-smoke" if smoke else kind
+    return directory / f"{prefix}-{stamp:%Y%m%dT%H%M%SZ}-{sha7}"
