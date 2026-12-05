@@ -582,6 +582,15 @@ Tests not in the spec's testing plan:
 - **A12:** req 54's "FTS empty → `merged == []`" is replaced. `merged` is always the actual pre-rerank pool, and equals the vector candidates when FTS is empty or raises.
 - **0b:** a plain sync session fixture, instead of the `loop_scope="session"` form the spec's Risks section suggests.
 - **Accepted as written:** A3 (the smoke questions are frozen before the draft review, and smoke runs again at B0), A5 (test 24 split), A11 (reqs 81–83 measured only), A13 (0b edits a conftest, not test assertions).
+- **A14 (decided during the pre-wave, 2026-12-05):**
+  - **Python 3.11.** The worktree venv is built with `py -3.11 -m venv venv`, as 0a-2 step 1 says. The main checkout's venv is 3.12 and is used only to classify failures that already existed. Both venvs fail the same 131 test node IDs on the baseline SHA.
+  - **anyio pin.** The dev pin is `anyio==4.16.0`, without the `[asyncio]` extra, which anyio 4 does not have. This replaces `anyio[asyncio]==4.16.0` in 0a-2's Files.
+  - **0a-2 step 4.** anyio 4.16 has no `__version__`, so the check reads package metadata: `python -c "import langsmith, anyio; from importlib.metadata import version as v; print(langsmith.__version__, v('anyio'))"` prints `0.16.8 4.16.0`.
+  - **Full-suite rule = "no new failures vs baseline".** The baseline SHA had 36 failed and 105 errors (95 of them the `tests/agent` ScopeMismatch errors). The other 46 come from tests that no longer match the app code; they are out of Phase 0 scope.
+    - After the 0a-2 install, the failing and erroring test node IDs from `python -m pytest -q` on the new venv are sorted into `backend/tests/known_failures.txt`, which is committed with 0a-2.
+    - In 0b, the 95 `tests/agent` ScopeMismatch entries are removed from `known_failures.txt`. Any of them that still fail once the ScopeMismatch is fixed are added back under the comment `# unmasked by 0b`, and the file is committed with 0b. They are not fixed there.
+    - From then on, every "full pass" or "0 errors and 0 failures" check in this plan (0b, T1-1, G-W1, G-W2, B0) means no failures or errors outside `known_failures.txt`.
+  - **Retrieval tests.** Any known failure in `tests/test_retrieval_service.py` or `tests/tools/test_document_retrieval.py` is listed at STOP-1. T4-1/T4-2 fix those inside their own step and remove them from `known_failures.txt`.
 
 ## Remaining open points (confirm at STOP-1)
 - **O1. `MergedCandidate` values for the FTS-empty pool (A12).** The plan sets `bm25_norm=None`, so that field becomes `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking. Is that the shape you want?
