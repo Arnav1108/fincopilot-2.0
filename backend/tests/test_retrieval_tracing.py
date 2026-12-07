@@ -483,3 +483,36 @@ def test_span_error_keeps_first_line_only():
     assert retrieval._span_error(err) == "(asyncpg.Error) bad tsquery"
     assert retrieval._span_error(None) is None
     assert len(retrieval._span_error("x" * 1000)) == 300
+
+
+# Tests 32-33: tracing disabled, and tracing failures.
+
+async def test_no_client_calls_with_tracing_disabled(db, test_user, monkeypatch):
+    conv, _ = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    trace_spy = MagicMock(side_effect=AssertionError("span opened with tracing off"))
+    monkeypatch.setattr(retrieval, "_trace", trace_spy)
+    with langsmith.tracing_context(enabled=False, client=client):
+        results = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+    assert len(results) == 2
+    assert client.mock_calls == []
+    trace_spy.assert_not_called()
+
+
+@pytest.mark.parametrize("broken", ["_trace", "_tracing_enabled"])
+async def test_tracing_failure_is_swallowed_and_logged_once(db, test_user, monkeypatch, broken):
+    conv, _ = await _fts_corpus(db, test_user)
+    expected = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("langsmith exploded")
+
+    monkeypatch.setattr(retrieval, broken, boom)
+    log = MagicMock()
+    monkeypatch.setattr(retrieval, "logger", log)
+    with langsmith.tracing_context(enabled=True, client=_mock_ls_client()):
+        results = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+    assert _key(results) == _key(expected)
+    failures = [c for c in log.warning.call_args_list if c.args and c.args[0] == "retrieval_span_failed"]
+    assert len(failures) == 1
+    assert failures[0].kwargs == {"error": "langsmith exploded"}
