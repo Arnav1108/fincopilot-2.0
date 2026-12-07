@@ -9,6 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import langsmith
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -368,3 +369,117 @@ async def test_trace_holds_no_content_or_query(db, test_user):
     for chunk in chunks:
         assert chunk.content not in dumped
     assert str(chunks[0].id) in dumped or str(chunks[1].id) in dumped
+
+
+# ── Tests 31-33: metadata-only LangSmith spans ─────────────────────────────
+
+SPAN_NAMES = {
+    "retrieval",
+    "retrieval.embed",
+    "retrieval.vector_search",
+    "retrieval.fts",
+    "retrieval.merge",
+    "retrieval.rerank",
+}
+SPAN_QUERY = "revenue OR quokka"
+
+
+def _mock_ls_client() -> MagicMock:
+    return MagicMock(spec=langsmith.Client)
+
+
+def _runs(client: MagicMock, method: str) -> list[dict]:
+    return [call.kwargs for call in getattr(client, method).call_args_list]
+
+
+def _walk_lists(value):
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _walk_lists(v)
+    elif isinstance(value, (list, tuple)):
+        yield value
+        for v in value:
+            yield from _walk_lists(v)
+
+
+async def _traced_retrieve(client, user_id, conv_id, query=SPAN_QUERY, top_k=2):
+    with langsmith.tracing_context(enabled=True, client=client):
+        results = await _retrieve(user_id, conv_id, query, top_k)
+        assert langsmith.get_current_run_tree() is None
+    return results
+
+
+async def test_spans_parent_and_five_children_metadata_only(db, test_user):
+    conv, chunks = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    results = await _traced_retrieve(client, test_user.id, conv.id)
+    assert len(results) == 2
+
+    created = _runs(client, "create_run")
+    updated = _runs(client, "update_run")
+    assert sorted(r["name"] for r in created) == sorted(SPAN_NAMES)
+    assert sorted(r["name"] for r in updated) == sorted(SPAN_NAMES)
+    by_name = {r["name"]: r for r in created}
+    parent = by_name["retrieval"]
+    for name in SPAN_NAMES - {"retrieval"}:
+        assert by_name[name]["parent_run_id"] == parent["id"]
+        assert by_name[name]["run_type"] == "chain"
+        assert by_name[name]["inputs"] == {}
+    assert parent["inputs"] == {
+        "top_k": 2, "candidate_k": 6, "query_length": len(SPAN_QUERY), "doc_ids_count": 0,
+    }
+
+    outputs = {r["name"]: r["outputs"] for r in updated}
+    assert outputs["retrieval.embed"]["model"] == "text-embedding-3-small"
+    assert outputs["retrieval.embed"]["dims"] == 1536
+    assert outputs["retrieval.vector_search"]["count"] == 6
+    assert outputs["retrieval.fts"]["count"] == 3 and outputs["retrieval.fts"]["fts_error"] is None
+    assert outputs["retrieval.merge"]["hybrid_search_applied"] is True
+    assert outputs["retrieval.rerank"]["rerank_mode"] == "disabled"
+    assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
+    assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]
+    for out in outputs.values():
+        assert out["latency_ms"] >= 0
+
+    payloads = created + updated
+    dumped = json.dumps(payloads, default=str)
+    assert SPAN_QUERY not in dumped and "quokka" not in dumped
+    for chunk in chunks:
+        assert chunk.content not in dumped
+    assert "AsyncSession" not in dumped
+    assert not any(len(lst) == 1536 for p in payloads for lst in _walk_lists(p))
+
+
+async def test_spans_closed_on_early_return(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    client = _mock_ls_client()
+    assert await _traced_retrieve(client, test_user.id, conv.id) == []
+    names = {"retrieval", "retrieval.embed", "retrieval.vector_search"}
+    assert {r["name"] for r in _runs(client, "create_run")} == names
+    updated = {r["name"]: r for r in _runs(client, "update_run")}
+    assert set(updated) == names
+    assert updated["retrieval"]["outputs"]["rerank_mode"] == "skipped_empty"
+
+
+async def test_spans_closed_when_retrieve_raises(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    failing = MagicMock()
+    failing.embeddings.create = AsyncMock(side_effect=RuntimeError("openai down for " + SPAN_QUERY))
+    with langsmith.tracing_context(enabled=True, client=client):
+        async with _fresh_session() as rdb:
+            with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=failing):
+                with pytest.raises(RuntimeError, match="openai down"):
+                    await retrieval_service.retrieve(rdb, test_user.id, conv.id, SPAN_QUERY, top_k=2)
+        assert langsmith.get_current_run_tree() is None
+    updated = {r["name"]: r for r in _runs(client, "update_run")}
+    assert set(updated) == {"retrieval", "retrieval.embed"}
+    assert all(r["error"] == "RuntimeError" for r in updated.values())
+    assert SPAN_QUERY not in json.dumps(_runs(client, "create_run") + list(updated.values()), default=str)
+
+
+def test_span_error_keeps_first_line_only():
+    err = "(asyncpg.Error) bad tsquery\n[SQL: SELECT ...]\n[parameters: ('secret query',)]"
+    assert retrieval._span_error(err) == "(asyncpg.Error) bad tsquery"
+    assert retrieval._span_error(None) is None
+    assert len(retrieval._span_error("x" * 1000)) == 300

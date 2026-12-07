@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import Literal, overload
+from collections.abc import Callable
+from typing import Any, Literal, overload
 
+import langsmith
+import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
@@ -64,6 +67,99 @@ class RetrievalTrace(BaseModel):
 
 def _elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000.0
+
+
+# Module-level references so tests can patch the tracing library.
+_trace = langsmith.trace
+_tracing_enabled = langsmith.utils.tracing_is_enabled
+
+_EMBEDDING_MODEL = "text-embedding-3-small"
+
+
+class _RetrievalSpans:
+    """Metadata-only LangSmith spans for one ``retrieve`` call.
+
+    A parent ``retrieval`` span with children ``retrieval.embed``,
+    ``retrieval.vector_search``, ``retrieval.fts``, ``retrieval.merge`` and
+    ``retrieval.rerank``. Inputs hold only ``top_k``, ``candidate_k``, ``query_length``
+    and ``doc_ids_count``; outputs hold only counts, chunk ids, scores, latencies and
+    flags. Never the query text, chunk content, the query vector or the session.
+
+    Does nothing (and makes no LangSmith call) unless tracing is enabled. Any error
+    from the tracing library, or from building span payloads, is swallowed and logged
+    once per call as ``retrieval_span_failed``; it never changes the retrieval result.
+    """
+
+    def __init__(self) -> None:
+        self._failed = False
+        self._open: list[tuple[str, Any, Any]] = []  # (name, context manager, run)
+        self.enabled = bool(self._guard(_tracing_enabled, default=False))
+
+    def _guard(self, fn: Callable[[], Any], default: Any = None) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            if not self._failed:
+                self._failed = True
+                logger.warning("retrieval_span_failed", error=str(exc))
+            return default
+
+    def open(
+        self, name: str, inputs: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None
+    ) -> None:
+        if not self.enabled:
+            return
+
+        def _open() -> None:
+            cm = _trace(name, run_type="chain", inputs=inputs or {}, metadata=metadata or {})
+            run = cm.__enter__()
+            self._open.append((name, cm, run))
+
+        self._guard(_open)
+
+    def close(self, name: str, outputs: Callable[[], dict[str, Any]] | None = None) -> None:
+        """End the innermost open span if it is ``name``; ``outputs`` is built lazily."""
+        if not self._open or self._open[-1][0] != name:
+            return
+        _, cm, run = self._open.pop()
+
+        def _close() -> None:
+            try:
+                run.end(outputs=outputs() if outputs else {})
+            finally:
+                cm.__exit__(None, None, None)
+
+        self._guard(_close)
+
+    def abort(self, exc: BaseException) -> None:
+        """End every open span after ``exc``. Records only the exception type, since
+        a DB error's message can carry statement parameters (the query text)."""
+        while self._open:
+            _, cm, run = self._open.pop()
+
+            def _close() -> None:
+                try:
+                    run.end(error=type(exc).__name__)
+                finally:
+                    cm.__exit__(None, None, None)
+
+            self._guard(_close)
+
+
+def _span_error(error: str | None) -> str | None:
+    """First line of an error, at most 300 characters. A SQLAlchemy error's later
+    lines hold the statement and its parameters, which include the query text."""
+    if error is None:
+        return None
+    return error.split("\n", 1)[0][:300]
+
+
+def _ids_and_scores(pairs: list[tuple[uuid.UUID, float]]) -> dict[str, Any]:
+    return {
+        "count": len(pairs),
+        "chunk_ids": [str(cid) for cid, _ in pairs],
+        "scores": [float(score) for _, score in pairs],
+    }
 
 _CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 _RERANK_CANDIDATE_MULTIPLIER = 3
@@ -169,7 +265,41 @@ class RetrievalService:
 
         With return_trace=True, returns (results, RetrievalTrace). The results are the
         same as with the default, which returns the list alone.
+
+        When LangSmith tracing is enabled, the call is recorded as metadata-only spans
+        (see _RetrievalSpans); tracing never changes the result.
         """
+        spans = _RetrievalSpans()
+        spans.open(
+            "retrieval",
+            inputs={
+                "top_k": top_k,
+                "candidate_k": top_k * _RERANK_CANDIDATE_MULTIPLIER,
+                "query_length": len(query),
+                "doc_ids_count": len(doc_ids) if doc_ids else 0,
+            },
+        )
+        try:
+            return await self._retrieve(
+                db, user_id, conversation_id, query, top_k, doc_ids, return_trace=return_trace, spans=spans
+            )
+        except BaseException as exc:
+            spans.abort(exc)
+            raise
+
+    async def _retrieve(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        query: str,
+        top_k: int,
+        doc_ids: list[uuid.UUID] | None,
+        *,
+        return_trace: bool,
+        spans: _RetrievalSpans,
+    ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
+        """The body of ``retrieve``; closes its spans on every normal return."""
         t_total = time.perf_counter()
         timings: dict[str, float] = {}
 
@@ -182,6 +312,7 @@ class RetrievalService:
             doc_ids_filter_count=len(doc_ids) if doc_ids else 0,
         )
 
+        spans.open("retrieval.embed", metadata={"model": _EMBEDDING_MODEL})
         t_stage = time.perf_counter()
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         response = await client.embeddings.create(
@@ -190,10 +321,15 @@ class RetrievalService:
         )
         query_vec: list[float] = response.data[0].embedding
         timings["embed"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.embed",
+            lambda: {"model": _EMBEDDING_MODEL, "dims": len(query_vec), "latency_ms": timings["embed"]},
+        )
 
         # Fetch extra candidates so the reranker has a pool to work with.
         candidate_k = top_k * _RERANK_CANDIDATE_MULTIPLIER
 
+        spans.open("retrieval.vector_search")
         t_stage = time.perf_counter()
         distance_expr = DocumentChunk.embedding.cosine_distance(query_vec).label("distance")
 
@@ -215,6 +351,14 @@ class RetrievalService:
         result = await db.execute(stmt)
         rows = result.all()
         timings["vector"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.vector_search",
+            lambda: {
+                **_ids_and_scores([(chunk.id, 1.0 - distance) for chunk, _, distance in rows]),
+                "candidate_k": candidate_k,
+                "latency_ms": timings["vector"],
+            },
+        )
 
         if not rows:
             logger.debug(
@@ -225,6 +369,15 @@ class RetrievalService:
                 top_score=0.0,
                 hybrid_search_applied=False,
                 fts_candidate_count=0,
+            )
+            spans.close(
+                "retrieval",
+                lambda: {
+                    **_ids_and_scores([]),
+                    "hybrid_search_applied": False,
+                    "rerank_mode": "skipped_empty",
+                    "latency_ms": _elapsed_ms(t_total),
+                },
             )
             if return_trace:
                 timings["total"] = _elapsed_ms(t_total)
@@ -250,6 +403,7 @@ class RetrievalService:
         }
 
         # FTS query — exception caught here; empty result triggers pure-vector fallback
+        spans.open("retrieval.fts")
         t_stage = time.perf_counter()
         fts_rows: list = []
         fts_error: str | None = None
@@ -259,7 +413,16 @@ class RetrievalService:
             logger.warning("fts_query_failed", error=str(exc))
             fts_error = str(exc)
         timings["fts"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.fts",
+            lambda: {
+                **_ids_and_scores([(chunk.id, score) for chunk, _, score in fts_rows]),
+                "fts_error": _span_error(fts_error),
+                "latency_ms": timings["fts"],
+            },
+        )
 
+        spans.open("retrieval.merge")
         t_stage = time.perf_counter()
         # chunk_id -> (vector_score, bm25_norm) as used in the hybrid score; trace only.
         merge_parts: dict[uuid.UUID, tuple[float, float]] | None = None
@@ -310,10 +473,31 @@ class RetrievalService:
                 merged_candidate_count=len(candidates),
             )
         timings["merge"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.merge",
+            lambda: {
+                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in candidates]),
+                "vector_count": len(rows),
+                "fts_count": len(fts_rows),
+                "merged_pre_truncation_count": merged_pre_truncation_count,
+                "hybrid_search_applied": hybrid_search_applied,
+                "latency_ms": timings["merge"],
+            },
+        )
 
+        spans.open("retrieval.rerank")
         t_stage = time.perf_counter()
         results, rerank_mode = await self._rerank(candidates, query, top_k)
         timings["rerank"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.rerank",
+            lambda: {
+                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in results]),
+                "input_count": len(candidates),
+                "rerank_mode": rerank_mode,
+                "latency_ms": timings["rerank"],
+            },
+        )
 
         logger.debug(
             "retrieval_complete",
@@ -323,6 +507,16 @@ class RetrievalService:
             top_score=results[0].similarity_score if results else 0.0,
             hybrid_search_applied=hybrid_search_applied,
             fts_candidate_count=fts_candidate_count,
+        )
+        spans.close(
+            "retrieval",
+            lambda: {
+                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in results]),
+                "hybrid_search_applied": hybrid_search_applied,
+                "rerank_mode": rerank_mode,
+                "fts_error": _span_error(fts_error),
+                "latency_ms": _elapsed_ms(t_total),
+            },
         )
         if not return_trace:
             return results
