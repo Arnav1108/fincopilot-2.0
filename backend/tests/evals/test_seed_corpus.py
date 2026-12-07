@@ -1,10 +1,21 @@
 """Tests for evals.seed_corpus (plan X2; spec tests 14-19a). EDGAR is mocked with
 httpx.MockTransport; no network."""
 import json
+import os
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.config import settings
+from app.models.conversation import Conversation
+from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.models.user import User
 
 from evals import seed_corpus
 from evals.seed_corpus import EdgarClient
@@ -470,3 +481,230 @@ def test_committed_corpus_json_is_valid():
     assert {(e["ticker"], e["form"]) for e in entries} == {
         (t, f) for t in seed_corpus.TICKER_CIKS for f in seed_corpus.FORMS
     }
+
+
+# ── ingestion and manifest (tests 16-18; DB-backed against fincopilot_test) ─
+
+_base, _ = settings.DATABASE_URL.rsplit("/", 1)
+TEST_URL = f"{_base}/fincopilot_test"
+SYNC_TEST_URL = TEST_URL.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
+
+
+def _entry(i: int, form: str = "10-K") -> dict:
+    body = f"<html>filing {i}</html>".encode()
+    return {
+        "ticker": f"T{i}", "cik": 1000 + i, "form": form, "accession": f"000000{1000 + i}-24-000001",
+        "period_of_report": "2024-12-31", "filing_date": "2025-02-01",
+        "primary_document": f"t{i}.htm", "sha256": seed_corpus.sha256_bytes(body),
+        "document": f"T{i}_{form}_2024-12-31.htm",
+    }, body
+
+
+@pytest.fixture
+def clerk_id():
+    cid = f"eval:test-{uuid.uuid4()}"
+    yield cid
+    engine = create_engine(SYNC_TEST_URL)
+    with engine.begin() as conn:
+        conn.execute(delete(User).where(User.clerk_user_id == cid))
+    engine.dispose()
+
+
+@pytest.fixture
+def seed_inputs(tmp_path):
+    entries, files = [], {}
+    for i in range(3):
+        entry, body = _entry(i, "10-K" if i % 2 == 0 else "10-Q")
+        path = tmp_path / "cache" / f"{entry['accession']}_{entry['primary_document']}"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(body)
+        entries.append(entry)
+        files[entry["document"]] = path
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(json.dumps(entries), encoding="utf-8")
+    return entries, files, corpus
+
+
+@pytest.fixture
+async def session_factory():
+    engine = create_async_engine(TEST_URL, poolclass=NullPool)
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await engine.dispose()
+
+
+class FakeIngest:
+    """Stands in for ``ingest_document``: a sync call that edits the test DB like the task does."""
+
+    def __init__(self, behaviour="ok", fail_on=1, n_chunks=3):
+        self.behaviour, self.fail_on, self.n_chunks = behaviour, fail_on, n_chunks
+        self.calls: list[tuple] = []
+        self.seen_files: list[bytes] = []
+
+    def __call__(self, document_id, file_path, file_type, conversation_id):
+        self.calls.append((document_id, file_path, file_type, conversation_id))
+        self.seen_files.append(Path(file_path).read_bytes())
+        index = len(self.calls) - 1
+        engine = create_engine(SYNC_TEST_URL)
+        with engine.begin() as conn:
+            doc = conn.execute(select(Document.user_id).where(Document.id == uuid.UUID(document_id))).one()
+            bad = self.behaviour != "ok" and index == self.fail_on
+            if bad and self.behaviour == "failed":
+                conn.execute(text("UPDATE documents SET status='failed', error_message='no extractable text' WHERE id=:i"),
+                             {"i": document_id})
+                engine.dispose()
+                return
+            for c in range(self.n_chunks):
+                conn.execute(DocumentChunk.__table__.insert().values(
+                    id=uuid.uuid4(), document_id=uuid.UUID(document_id), user_id=doc.user_id,
+                    conversation_id=uuid.UUID(conversation_id) if not (bad and self.behaviour == "stray")
+                    else uuid.UUID(self.stray_conversation), chunk_index=c, content=f"chunk {c}",
+                ))
+            count = self.n_chunks + 1 if bad and self.behaviour == "count" else self.n_chunks
+            conn.execute(text("UPDATE documents SET status='ready', chunk_count=:n WHERE id=:i"),
+                         {"n": count, "i": document_id})
+        engine.dispose()
+
+
+@pytest.fixture
+def fake_ingest(monkeypatch):
+    def install(**kwargs):
+        fake = FakeIngest(**kwargs)
+        monkeypatch.setattr("app.tasks.ingestion.ingest_document", fake)
+        return fake
+
+    return install
+
+
+async def _seed(session_factory, seed_inputs, clerk_id, tmp_path):
+    entries, files, corpus = seed_inputs
+    return await seed_corpus.seed_documents(
+        session_factory, entries, files, clerk_user_id=clerk_id,
+        manifest_path=tmp_path / "out" / "manifest.json", corpus_path=corpus,
+    )
+
+
+async def test_seed_happy_path_manifest_and_rows(session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path):
+    fake = fake_ingest()
+    manifest = await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    entries, files, corpus = seed_inputs
+
+    # Test 18: manifest matches req 19 and equals the file on disk.
+    assert list(manifest) == [
+        "version", "corpus_sha256", "clerk_user_id", "user_id", "conversation_id",
+        "seeded_at", "documents", "chunk_counts",
+    ]
+    assert manifest["version"] == 1
+    assert manifest["corpus_sha256"] == seed_corpus.sha256_bytes(corpus.read_bytes())
+    assert manifest["clerk_user_id"] == clerk_id
+    datetime.strptime(manifest["seeded_at"], "%Y-%m-%dT%H:%M:%SZ")
+    assert list(manifest["documents"]) == [e["document"] for e in entries]
+    assert manifest["chunk_counts"] == {e["document"]: 3 for e in entries}
+    on_disk = tmp_path / "out" / "manifest.json"
+    assert json.loads(on_disk.read_text(encoding="utf-8")) == manifest
+    assert not list((tmp_path / "out").glob("*.tmp"))
+
+    # In-process call: strings only, html, a temp copy that is gone afterwards.
+    assert len(fake.calls) == 3
+    for (doc_id, path, ftype, conv_id), entry in zip(fake.calls, entries):
+        assert doc_id == manifest["documents"][entry["document"]]
+        assert ftype == "html" and conv_id == manifest["conversation_id"]
+        assert not os.path.exists(path)
+        assert Path(path) != files[entry["document"]]
+    assert all(f.exists() for f in files.values())
+
+    # Rows follow reqs 14 and 15.
+    async with session_factory() as db:
+        user = (await db.execute(select(User).where(User.clerk_user_id == clerk_id))).scalar_one()
+        assert user.display_name == "RAG eval" and str(user.id) == manifest["user_id"]
+        convs = (await db.execute(select(Conversation).where(Conversation.user_id == user.id))).scalars().all()
+        assert [c.title for c in convs] == ["RAG eval corpus v1"]
+        docs = (await db.execute(select(Document).where(Document.user_id == user.id).order_by(Document.created_at))).scalars().all()
+        assert [d.filename for d in docs] == [e["document"] for e in entries]
+        assert [d.doc_type.value for d in docs] == ["10-K", "10-Q", "10-K"]
+        assert [d.ticker for d in docs] == ["T0", "T1", "T2"]
+        assert docs[0].filing_date.isoformat() == "2025-02-01"
+        assert docs[0].source_url == seed_corpus.primary_document_url(entries[0])
+        assert all(d.status == DocumentStatus.ready for d in docs)
+
+
+async def test_failed_ingestion_exits_1_prints_message_and_stops(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys
+):
+    fake = fake_ingest(behaviour="failed", fail_on=1)
+    with pytest.raises(SystemExit) as exc:
+        await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    entries = seed_inputs[0]
+    assert entries[1]["document"] in err and "failed" in err and "no extractable text" in err
+    assert len(fake.calls) == 2  # the third filing was never attempted
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+async def test_chunk_count_mismatch_exits_1(session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys):
+    fake_ingest(behaviour="count", fail_on=0)
+    with pytest.raises(SystemExit) as exc:
+        await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "3 chunk rows but chunk_count is 4" in err
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+async def test_chunk_in_wrong_conversation_exits_1(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys, monkeypatch
+):
+    fake = fake_ingest(behaviour="stray", fail_on=0)
+    # The stray conversation can only exist once the eval user does, so create it
+    # right after create_eval_rows and point the fake's chunks at it.
+    real_create = seed_corpus.create_eval_rows
+
+    async def create_with_stray(*args, **kwargs):
+        user_id, conv_id, docs = await real_create(*args, **kwargs)
+        async with session_factory() as db:
+            stray = Conversation(user_id=user_id, title="stray")
+            db.add(stray)
+            await db.commit()
+            fake.stray_conversation = str(stray.id)
+        return user_id, conv_id, docs
+
+    monkeypatch.setattr(seed_corpus, "create_eval_rows", create_with_stray)
+    with pytest.raises(SystemExit) as exc:
+        await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+    assert "outside the eval user/conversation" in capsys.readouterr().err
+
+
+async def test_existing_eval_user_exits_1(session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path):
+    fake_ingest()
+    await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+
+
+def test_manifest_write_is_atomic(tmp_path, monkeypatch):
+    target = tmp_path / "manifest.json"
+    seed_corpus.write_manifest(target, {"version": 1})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 1}
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(seed_corpus.os, "replace", boom)
+    with pytest.raises(OSError):
+        seed_corpus.write_manifest(target, {"version": 2, "documents": "partial"})
+    # The previous manifest is intact and no temp file is left behind.
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 1}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["manifest.json"]
+
+    fresh = tmp_path / "fresh" / "manifest.json"
+    with pytest.raises(OSError):
+        seed_corpus.write_manifest(fresh, {"version": 1})
+    assert not fresh.exists() and list(fresh.parent.iterdir()) == []
+
+
+def test_print_chunk_table(capsys):
+    seed_corpus.print_chunk_table({"chunk_counts": {"A.htm": 12, "BB.htm": 7}})
+    out = capsys.readouterr().out
+    assert "A.htm" in out and "19" in out

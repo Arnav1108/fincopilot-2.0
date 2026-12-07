@@ -13,15 +13,22 @@ is imported after ``bootstrap()`` (spec req 3).
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
+import os
+import shutil
 import sys
+import tempfile
 import time
+import uuid
+from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
+import structlog
 
 from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail
 
@@ -275,13 +282,10 @@ async def schema_problems(db: Any) -> list[str]:
 
 async def check_schema() -> None:
     """Exit 2 with "run `alembic upgrade head`" unless the schema is at head (spec req 21)."""
-    from app.database import AsyncSessionFactory, engine
+    from app.database import AsyncSessionFactory
 
-    try:
-        async with AsyncSessionFactory() as db:
-            problems = await schema_problems(db)
-    finally:
-        await engine.dispose()
+    async with AsyncSessionFactory() as db:
+        problems = await schema_problems(db)
     if problems:
         fail("schema is not at head (" + "; ".join(problems) + "); run `alembic upgrade head`")
 
@@ -359,6 +363,202 @@ def fetch_corpus(
     return {e["document"]: fetch_filing(client, e, cache_dir) for e in entries}
 
 
+# ── seed: ingestion and manifest (spec reqs 14-19, 84) ──────────────────────
+
+EVAL_CLERK_USER_ID = "eval:rag-golden-v1"
+EVAL_DISPLAY_NAME = "RAG eval"
+EVAL_CONVERSATION_TITLE = "RAG eval corpus v1"
+MANIFEST_PATH = Path("evals/golden/manifest.json")
+MANIFEST_VERSION = 1
+
+log = structlog.get_logger("evals.seed_corpus")
+
+
+def corpus_sha256(path: Path = CORPUS_PATH) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def seed_failed(document: str, reason: str, *, status: str | None = None, error: str | None = None) -> NoReturn:
+    """Log ``seed_failed``, print what went wrong and exit 1 (spec req 17, edge cases)."""
+    log.error("seed_failed", document=document, status=status, error=error or reason)
+    detail = f" (status={status}, error_message={error})" if status is not None else ""
+    fail(f"{document}: {reason}{detail}", EXIT_FAILURE)
+
+
+async def create_eval_rows(
+    session_factory: Any,
+    entries: list[dict[str, Any]],
+    *,
+    clerk_user_id: str,
+    conversation_title: str,
+) -> tuple[uuid.UUID, uuid.UUID, dict[str, uuid.UUID]]:
+    """Create the eval user, one conversation and a ``pending`` Document per entry (reqs 14, 15).
+
+    Exits 1 if the eval user already exists (``--reset`` handling is plan step T2-5).
+    """
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from app.models.conversation import Conversation
+    from app.models.document import Document, DocumentStatus, DocumentType
+    from app.models.user import User
+
+    doc_types = {"10-K": DocumentType.filing_10k, "10-Q": DocumentType.filing_10q}
+    async with session_factory() as db:
+        existing = (await db.execute(select(User.id).where(User.clerk_user_id == clerk_user_id))).first()
+        if existing is not None:
+            fail(f"eval user {clerk_user_id!r} already exists; seeding again needs --reset", EXIT_FAILURE)
+        user = User(clerk_user_id=clerk_user_id, display_name=EVAL_DISPLAY_NAME)
+        db.add(user)
+        await db.flush()
+        conversation = Conversation(user_id=user.id, title=conversation_title)
+        db.add(conversation)
+        await db.flush()
+        docs: dict[str, uuid.UUID] = {}
+        for e in entries:
+            doc = Document(
+                user_id=user.id,
+                conversation_id=conversation.id,
+                filename=e["document"],
+                doc_type=doc_types[e["form"]],
+                ticker=e["ticker"],
+                filing_date=date.fromisoformat(e["filing_date"]),
+                source_url=primary_document_url(e),
+                status=DocumentStatus.pending,
+            )
+            db.add(doc)
+            await db.flush()
+            docs[e["document"]] = doc.id
+        await db.commit()
+        return user.id, conversation.id, docs
+
+
+def run_ingestion(document_id: uuid.UUID, source: Path, conversation_id: uuid.UUID) -> None:
+    """Call the production ``ingest_document`` task body directly (no Celery, no broker).
+
+    Runs in a worker thread. The task reads a file path and may delete it, so it gets a
+    fresh copy; the cached download is never touched. It swallows its own failures, so
+    callers must re-read the Document afterwards.
+    """
+    from app.tasks import ingestion
+
+    fd, tmp_name = tempfile.mkstemp(suffix=".htm", prefix="eval-seed-")
+    os.close(fd)
+    try:
+        shutil.copyfile(source, tmp_name)
+        ingestion.ingest_document(str(document_id), tmp_name, "html", str(conversation_id))
+    finally:
+        try:
+            os.remove(tmp_name)
+        except FileNotFoundError:
+            pass
+
+
+async def verify_ingested(
+    session_factory: Any,
+    document: str,
+    document_id: uuid.UUID,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+) -> int:
+    """Re-read the Document in a new session and return its chunk count, or exit 1 (req 17)."""
+    from sqlalchemy import func, select
+
+    from app.models.document import Document, DocumentChunk, DocumentStatus
+
+    async with session_factory() as db:
+        doc = await db.get(Document, document_id)
+        if doc is None:
+            seed_failed(document, "document row vanished after ingestion")
+        status = getattr(doc.status, "value", doc.status)
+        if doc.status != DocumentStatus.ready:
+            seed_failed(document, "ingestion did not reach ready", status=status, error=doc.error_message)
+        if not doc.chunk_count or doc.chunk_count < 1:
+            seed_failed(document, f"chunk_count is {doc.chunk_count}", status=status, error=doc.error_message)
+        rows = (
+            await db.execute(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == document_id))
+        ).scalar_one()
+        if rows != doc.chunk_count:
+            seed_failed(document, f"{rows} chunk rows but chunk_count is {doc.chunk_count}", status=status)
+        stray = (
+            await db.execute(
+                select(func.count())
+                .select_from(DocumentChunk)
+                .where(
+                    DocumentChunk.document_id == document_id,
+                    (DocumentChunk.conversation_id != conversation_id) | (DocumentChunk.user_id != user_id),
+                )
+            )
+        ).scalar_one()
+        if stray:
+            seed_failed(document, f"{stray} chunks are outside the eval user/conversation", status=status)
+        return int(doc.chunk_count)
+
+
+def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    """Write ``manifest`` atomically: a temp file in the same directory, then a rename (req 19)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+async def seed_documents(
+    session_factory: Any,
+    entries: list[dict[str, Any]],
+    files: dict[str, Path],
+    *,
+    clerk_user_id: str = EVAL_CLERK_USER_ID,
+    conversation_title: str = EVAL_CONVERSATION_TITLE,
+    manifest_path: Path = MANIFEST_PATH,
+    corpus_path: Path = CORPUS_PATH,
+) -> dict[str, Any]:
+    """Create the eval rows, ingest each filing in corpus order and write the manifest.
+
+    Stops at the first failure (exit 1, no manifest). Returns the manifest.
+    """
+    user_id, conversation_id, docs = await create_eval_rows(
+        session_factory, entries, clerk_user_id=clerk_user_id, conversation_title=conversation_title
+    )
+    chunk_counts: dict[str, int] = {}
+    for e in entries:
+        name = e["document"]
+        started = time.monotonic()
+        await asyncio.to_thread(run_ingestion, docs[name], files[name], conversation_id)
+        chunk_counts[name] = await verify_ingested(session_factory, name, docs[name], user_id, conversation_id)
+        log.info(
+            "seed_document_ingested",
+            document=name,
+            chunk_count=chunk_counts[name],
+            elapsed_s=round(time.monotonic() - started, 1),
+        )
+    manifest = {
+        "version": MANIFEST_VERSION,
+        "corpus_sha256": corpus_sha256(corpus_path),
+        "clerk_user_id": clerk_user_id,
+        "user_id": str(user_id),
+        "conversation_id": str(conversation_id),
+        "seeded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "documents": {name: str(doc_id) for name, doc_id in docs.items()},
+        "chunk_counts": chunk_counts,
+    }
+    write_manifest(manifest_path, manifest)
+    return manifest
+
+
+def print_chunk_table(manifest: dict[str, Any]) -> None:
+    width = max(len(name) for name in manifest["chunk_counts"])
+    print(f"{'document':<{width}}  chunks")
+    for name, n in manifest["chunk_counts"].items():
+        print(f"{name:<{width}}  {n:>6}")
+    print(f"{'total':<{width}}  {sum(manifest['chunk_counts'].values()):>6}")
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 def _require_contact_email() -> None:
@@ -392,16 +592,25 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_seed(args: argparse.Namespace) -> int:
-    import asyncio
+async def _seed_main(entries: list[dict[str, Any]]) -> int:
+    from app.database import AsyncSessionFactory, engine
 
+    try:
+        await check_schema()
+        with EdgarClient() as client:
+            files = await asyncio.to_thread(fetch_corpus, client, entries)
+        print(f"{len(files)} filings downloaded and SHA-256 verified in {CACHE_DIR}", file=sys.stderr)
+        manifest = await seed_documents(AsyncSessionFactory, entries, files)
+    finally:
+        await engine.dispose()
+    print_chunk_table(manifest)
+    print(f"wrote {MANIFEST_PATH}", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_seed(args: argparse.Namespace) -> int:
     check_environment()
-    asyncio.run(check_schema())
-    entries = load_corpus()
-    with EdgarClient() as client:
-        files = fetch_corpus(client, entries)
-    print(f"{len(files)} filings downloaded and SHA-256 verified in {CACHE_DIR}", file=sys.stderr)
-    fail("ingestion is not implemented yet (plan step T2-4)", EXIT_FAILURE)
+    return asyncio.run(_seed_main(load_corpus()))
 
 
 def build_parser() -> argparse.ArgumentParser:
