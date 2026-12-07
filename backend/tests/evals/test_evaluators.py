@@ -1,6 +1,9 @@
 """Tests for evals.evaluators (spec tests 20-23a)."""
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
+from app.agent import synthesizer
 from evals import evaluators
 from evals.evaluators import extract_numbers, figure_match, figure_recall
 
@@ -128,3 +131,81 @@ def test_no_key_figures_gives_null():
 def test_empty_output_matches_nothing():
     assert figure_match("", [FY24_SALES], True) == 0
     assert evaluators.match_figures("", [FY24_SALES]) == [False]
+
+
+# ── parse_citations / citations_out_of_range (test 21) ─────────────────────
+
+def test_parse_citations_and_out_of_range():
+    output = "Sales rose [1]. Margins held [3][4]. See also [12] and again [1]."
+    citations = evaluators.parse_citations(output)
+    assert citations == [1, 3, 4, 12]
+    assert evaluators.citations_out_of_range(citations, 5) == 1
+    assert evaluators.citations_out_of_range(citations, 12) == 0
+    assert evaluators.citations_out_of_range(citations, 0) == 4
+
+
+def test_parse_citations_ignores_non_numeric_brackets():
+    assert evaluators.parse_citations("[Source: AAPL.htm] [a] [ 2 ] [] none") == []
+    assert evaluators.parse_citations("") == []
+    assert evaluators.parse_citations(None) == []
+
+
+# ── build_judge_context (test 22) ──────────────────────────────────────────
+
+def _chunks(n):
+    return [
+        {
+            "content": f"chunk body {i}",
+            "metadata": {"doc_filename": f"DOC{i % 3}_10-K_2024-09-28.htm", "document_id": f"id-{i}"},
+            "score": 1.0 - i / 100,
+        }
+        for i in range(1, n + 1)
+    ]
+
+
+def test_build_judge_context_format_and_limit():
+    ctx = evaluators.build_judge_context(_chunks(12))
+    blocks = ctx.split("\n\n")
+    assert len(blocks) == 10
+    assert blocks[0] == "[1] [Source: DOC1_10-K_2024-09-28.htm] chunk body 1"
+    assert blocks[9] == "[10] [Source: DOC1_10-K_2024-09-28.htm] chunk body 10"
+    assert "chunk body 11" not in ctx and "chunk body 12" not in ctx
+
+
+def test_build_judge_context_label_fallbacks():
+    chunks = [
+        {"content": "a", "metadata": {"document_id": "abcdef0123456789"}},
+        {"content": "b", "metadata": None},
+    ]
+    assert evaluators.build_judge_context(chunks) == "[1] [Source: abcdef01] a\n\n[2] [Source: unknown] b"
+    assert evaluators.build_judge_context([]) == ""
+
+
+async def test_build_judge_context_matches_synthesizer_prompt():
+    """The context equals the 'Document chunks' section the synthesizer actually sends,
+    and holds none of the tool-results JSON that the synthesizer also sends."""
+    async def _stream():
+        yield MagicMock(choices=[MagicMock(delta=MagicMock(content="ok"))])
+
+    create = AsyncMock(return_value=_stream())
+    chunks = _chunks(12)
+    state = {
+        "query": "What were net sales?",
+        "model": "gpt-4o",
+        "reranked_chunks": chunks,
+        "tool_results": {
+            "step_1": {
+                "tool_name": "document_retrieval",
+                "status": "ok",
+                "data": {"chunks": [{"content": "TOOL-JSON-MARKER"}]},
+            }
+        },
+    }
+    with patch.object(synthesizer.openai_client.chat.completions, "create", create):
+        out = await synthesizer.synthesizer_node(state)
+    assert out["final_output"] == "ok"
+    user_message = create.await_args.kwargs["messages"][1]["content"]
+    ctx = evaluators.build_judge_context(chunks)
+    assert user_message.endswith("Document chunks:\n" + ctx)
+    assert "TOOL-JSON-MARKER" in user_message
+    assert "TOOL-JSON-MARKER" not in ctx and "Tool Results" not in ctx

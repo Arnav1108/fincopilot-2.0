@@ -150,3 +150,50 @@ def figure_match(
     if not key_figures:
         return None
     return int(bool(rag_used) and all(match_figures(final_output, key_figures)))
+
+
+# ── Citations (spec reqs 63, 66) ───────────────────────────────────────────
+
+# The synthesizer numbers only the first 10 reranked chunks (synthesizer.py:224).
+SYNTH_CHUNK_LIMIT = 10
+_CITATION_RE = re.compile(r"\[(\d+)\]")
+
+
+def parse_citations(final_output: str) -> list[int]:
+    """Sorted unique ``N`` from every ``[N]`` marker in the answer."""
+    return sorted({int(n) for n in _CITATION_RE.findall(final_output or "")})
+
+
+def citations_out_of_range(citations: Sequence[int], n_synth_chunks: int) -> int:
+    """How many cited ``N`` exceed the number of chunks the synthesizer saw."""
+    return sum(1 for n in citations if n > n_synth_chunks)
+
+
+def build_judge_context(reranked_chunks: Sequence[Mapping[str, Any]]) -> str:
+    """The numbered chunk list exactly as the synthesizer formats it (spec req 66).
+
+    ``[i] [Source: {label}] {content}`` for ``reranked_chunks[:10]``, joined by a blank
+    line, with ``label`` from ``app.agent.synthesizer._doc_label``. It holds no
+    tool-results JSON, conversation context or system prompt.
+    """
+    from app.agent.synthesizer import _doc_label
+
+    lines = [
+        f"[{i}] [Source: {_doc_label(chunk.get('metadata'))}] {chunk['content']}"
+        for i, chunk in enumerate(reranked_chunks[:SYNTH_CHUNK_LIMIT], start=1)
+    ]
+    return "\n\n".join(lines)
+
+
+# ── Router keyword override (spec req 64) ──────────────────────────────────
+
+def router_override_predicate(query: str) -> bool:
+    """Verbatim copy of the keyword override in ``router.py:107-110``.
+
+    True when ``router_node`` classifies ``query`` as ``complex`` without calling
+    the LLM. ``tests/evals/test_run_answers.py`` fails if this copy diverges.
+    """
+    query_lower = query.lower()
+    fetch_keywords = {"fetch", "get", "download", "retrieve", "pull"}
+    doc_keywords = {"10-k", "10k", "annual report", "earnings transcript", "sec", "edgar", "filing"}
+    return any(f in query_lower for f in fetch_keywords) and any(d in query_lower for d in doc_keywords)
