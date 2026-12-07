@@ -394,7 +394,7 @@ async def create_eval_rows(
 ) -> tuple[uuid.UUID, uuid.UUID, dict[str, uuid.UUID]]:
     """Create the eval user, one conversation and a ``pending`` Document per entry (reqs 14, 15).
 
-    Exits 1 if the eval user already exists (``--reset`` handling is plan step T2-5).
+    Exits 1 if the eval user already exists; ``prepare_seed`` decides about that first.
     """
     from datetime import date
 
@@ -508,6 +508,96 @@ def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
         raise
 
 
+async def delete_eval_user(session_factory: Any, clerk_user_id: str) -> int:
+    """Delete only the users row with ``clerk_user_id``; DB-level ON DELETE CASCADE removes its
+    conversation, documents and chunks (spec req 22). Returns the number of users deleted."""
+    from sqlalchemy import delete
+
+    from app.models.user import User
+
+    async with session_factory() as db:
+        result = await db.execute(delete(User).where(User.clerk_user_id == clerk_user_id))
+        await db.commit()
+        return result.rowcount or 0
+
+
+async def is_fully_seeded(
+    session_factory: Any, clerk_user_id: str, manifest_path: Path, entries: list[dict[str, Any]]
+) -> bool:
+    """True when the manifest exists and every corpus document is ``ready`` with the
+    recorded ``chunk_count``, in the manifest's own user (spec edge case "already seeded")."""
+    from sqlalchemy import select
+
+    from app.models.document import Document, DocumentStatus
+    from app.models.user import User
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        documents = manifest["documents"]
+        chunk_counts = manifest["chunk_counts"]
+        user_id = uuid.UUID(manifest["user_id"])
+        if manifest["clerk_user_id"] != clerk_user_id:
+            return False
+        if set(documents) != {e["document"] for e in entries} or set(chunk_counts) != set(documents):
+            return False
+        doc_ids = {name: uuid.UUID(doc_id) for name, doc_id in documents.items()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    async with session_factory() as db:
+        owner = (await db.execute(select(User.id).where(User.clerk_user_id == clerk_user_id))).scalar_one_or_none()
+        if owner != user_id:
+            return False
+        rows = (await db.execute(select(Document).where(Document.id.in_(list(doc_ids.values()))))).scalars().all()
+    by_id = {d.id: d for d in rows}
+    for name, doc_id in doc_ids.items():
+        doc = by_id.get(doc_id)
+        if (
+            doc is None
+            or doc.user_id != owner
+            or doc.status != DocumentStatus.ready
+            or doc.chunk_count != chunk_counts[name]
+        ):
+            return False
+    return True
+
+
+async def eval_user_exists(session_factory: Any, clerk_user_id: str) -> bool:
+    from sqlalchemy import select
+
+    from app.models.user import User
+
+    async with session_factory() as db:
+        return (await db.execute(select(User.id).where(User.clerk_user_id == clerk_user_id))).first() is not None
+
+
+async def prepare_seed(
+    session_factory: Any,
+    entries: list[dict[str, Any]],
+    *,
+    reset: bool,
+    clerk_user_id: str = EVAL_CLERK_USER_ID,
+    manifest_path: Path = MANIFEST_PATH,
+) -> bool:
+    """Decide what to do about an existing eval user. Returns True when seeding should go on.
+
+    - ``reset``: delete that one user (and, by cascade, its rows), remove a stale manifest, go on.
+    - no user: go on.
+    - user exists and the seed is complete: print "already seeded", return False (exit 0).
+    - user exists otherwise: exit 1 "partial or stale seed -- rerun with --reset".
+    """
+    if reset:
+        deleted = await delete_eval_user(session_factory, clerk_user_id)
+        manifest_path.unlink(missing_ok=True)
+        print(f"--reset: deleted {deleted} eval user ({clerk_user_id})", file=sys.stderr)
+        return True
+    if not await eval_user_exists(session_factory, clerk_user_id):
+        return True
+    if await is_fully_seeded(session_factory, clerk_user_id, manifest_path, entries):
+        print(f"already seeded ({manifest_path}); use --reset to reseed", file=sys.stderr)
+        return False
+    fail("partial or stale seed -- rerun with --reset", EXIT_FAILURE)
+
+
 async def seed_documents(
     session_factory: Any,
     entries: list[dict[str, Any]],
@@ -592,14 +682,23 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-async def _seed_main(entries: list[dict[str, Any]]) -> int:
+async def _seed_main(entries: list[dict[str, Any]], *, reset: bool) -> int:
     from app.database import AsyncSessionFactory, engine
 
     try:
         await check_schema()
-        with EdgarClient() as client:
-            files = await asyncio.to_thread(fetch_corpus, client, entries)
-        print(f"{len(files)} filings downloaded and SHA-256 verified in {CACHE_DIR}", file=sys.stderr)
+
+        async def fetch() -> dict[str, Path]:
+            with EdgarClient() as client:
+                files = await asyncio.to_thread(fetch_corpus, client, entries)
+            print(f"{len(files)} filings downloaded and SHA-256 verified in {CACHE_DIR}", file=sys.stderr)
+            return files
+
+        # With --reset, download first: a network failure must not cost a good seed.
+        files = await fetch() if reset else None
+        if not await prepare_seed(AsyncSessionFactory, entries, reset=reset):
+            return EXIT_OK
+        files = files or await fetch()
         manifest = await seed_documents(AsyncSessionFactory, entries, files)
     finally:
         await engine.dispose()
@@ -610,7 +709,7 @@ async def _seed_main(entries: list[dict[str, Any]]) -> int:
 
 def cmd_seed(args: argparse.Namespace) -> int:
     check_environment()
-    return asyncio.run(_seed_main(load_corpus()))
+    return asyncio.run(_seed_main(load_corpus(), reset=args.reset))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -620,6 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--write", action="store_true", help=f"overwrite {CORPUS_PATH} (default: print only)")
     resolve.set_defaults(func=cmd_resolve)
     seed = sub.add_parser("seed", help="download, verify and ingest the pinned corpus")
+    seed.add_argument("--reset", action="store_true", help="delete the eval user (and its rows), then seed from scratch")
     seed.set_defaults(func=cmd_seed)
     return parser
 

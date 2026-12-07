@@ -708,3 +708,113 @@ def test_print_chunk_table(capsys):
     seed_corpus.print_chunk_table({"chunk_counts": {"A.htm": 12, "BB.htm": 7}})
     out = capsys.readouterr().out
     assert "A.htm" in out and "19" in out
+
+
+# ── idempotent re-run and --reset (test 19) ─────────────────────────────────
+
+async def _prepare(session_factory, seed_inputs, clerk_id, tmp_path, *, reset=False):
+    entries, _, _ = seed_inputs
+    return await seed_corpus.prepare_seed(
+        session_factory, entries, reset=reset, clerk_user_id=clerk_id,
+        manifest_path=tmp_path / "out" / "manifest.json",
+    )
+
+
+async def test_rerun_on_complete_seed_is_a_no_op(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys
+):
+    fake = fake_ingest()
+    manifest = await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    capsys.readouterr()
+    assert await _prepare(session_factory, seed_inputs, clerk_id, tmp_path) is False
+    assert "already seeded" in capsys.readouterr().err
+    assert len(fake.calls) == 3
+    assert json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8")) == manifest
+
+
+async def test_fresh_database_goes_on_to_seed(session_factory, seed_inputs, clerk_id, tmp_path):
+    assert await _prepare(session_factory, seed_inputs, clerk_id, tmp_path) is True
+
+
+async def test_rerun_on_partial_seed_exits_1(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys
+):
+    fake_ingest(behaviour="failed", fail_on=1)
+    with pytest.raises(SystemExit):
+        await _seed(session_factory, seed_inputs, clerk_id, tmp_path)  # leaves user + 2 docs, no manifest
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        await _prepare(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "partial or stale seed" in err and "--reset" in err
+
+
+async def test_rerun_on_stale_seed_exits_1(session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path, capsys):
+    fake_ingest()
+    await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    # A document that is no longer ready, or whose chunk_count drifted, makes the seed stale.
+    async with session_factory() as db:
+        await db.execute(text("UPDATE documents SET chunk_count = chunk_count + 1 WHERE filename = :f"),
+                         {"f": seed_inputs[0][0]["document"]})
+        await db.commit()
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        await _prepare(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+    assert "--reset" in capsys.readouterr().err
+
+
+async def test_seed_with_user_but_no_manifest_is_partial(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path
+):
+    fake_ingest()
+    await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    (tmp_path / "out" / "manifest.json").unlink()
+    with pytest.raises(SystemExit) as exc:
+        await _prepare(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert exc.value.code == 1
+
+
+async def test_reset_deletes_only_the_eval_user(
+    session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path
+):
+    fake_ingest()
+    await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+
+    other_clerk = f"eval:other-{uuid.uuid4()}"
+    other_entries = [_entry(9)[0]]
+    other_path = tmp_path / "cache" / "other.htm"
+    other_path.write_bytes(_entry(9)[1])
+    await seed_corpus.seed_documents(
+        session_factory, other_entries, {other_entries[0]["document"]: other_path},
+        clerk_user_id=other_clerk, manifest_path=tmp_path / "other-manifest.json", corpus_path=seed_inputs[2],
+    )
+    try:
+        old_user = json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8"))["user_id"]
+        assert await _prepare(session_factory, seed_inputs, clerk_id, tmp_path, reset=True) is True
+        assert not (tmp_path / "out" / "manifest.json").exists()
+        async with session_factory() as db:
+            assert (await db.execute(select(User).where(User.id == uuid.UUID(old_user)))).first() is None
+            assert (await db.execute(select(Document).where(Document.user_id == uuid.UUID(old_user)))).first() is None
+            assert (await db.execute(select(DocumentChunk).where(DocumentChunk.user_id == uuid.UUID(old_user)))).first() is None
+            other = (await db.execute(select(User).where(User.clerk_user_id == other_clerk))).scalar_one()
+            n_docs = (await db.execute(select(Document).where(Document.user_id == other.id))).scalars().all()
+            assert len(n_docs) == 1
+    finally:
+        await seed_corpus.delete_eval_user(session_factory, other_clerk)
+
+
+async def test_reset_then_reseed_works(session_factory, seed_inputs, clerk_id, fake_ingest, tmp_path):
+    fake_ingest()
+    first = await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert await _prepare(session_factory, seed_inputs, clerk_id, tmp_path, reset=True) is True
+    second = await _seed(session_factory, seed_inputs, clerk_id, tmp_path)
+    assert second["user_id"] != first["user_id"]
+    assert second["chunk_counts"] == first["chunk_counts"]
+
+
+def test_reset_flag_is_parsed():
+    parser = seed_corpus.build_parser()
+    assert parser.parse_args(["seed"]).reset is False
+    assert parser.parse_args(["seed", "--reset"]).reset is True
