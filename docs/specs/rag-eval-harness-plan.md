@@ -591,6 +591,13 @@ Tests not in the spec's testing plan:
     - In 0b, the 95 `tests/agent` ScopeMismatch entries are removed from `known_failures.txt`. Any of them that still fail once the ScopeMismatch is fixed are added back under the comment `# unmasked by 0b`, and the file is committed with 0b. They are not fixed there.
     - From then on, every "full pass" or "0 errors and 0 failures" check in this plan (0b, T1-1, G-W1, G-W2, B0) means no failures or errors outside `known_failures.txt`.
   - **Retrieval tests.** Any known failure in `tests/test_retrieval_service.py` or `tests/tools/test_document_retrieval.py` is listed at STOP-1. T4-1/T4-2 fix those inside their own step and remove them from `known_failures.txt`.
+- **A15 (decided at the 0a-2 manual check, 2026-12-07):**
+  - **kombu pin.** `pyproject.toml` pins `kombu==5.6.2`, the version in the main checkout's venv.
+    - Why: celery 5.4.0 leaves kombu unbounded below 6.0, so the fresh install resolved kombu 5.7.0. kombu 5.7.0 needs redis-py 6.1 or later, and we pin `redis==5.1.1`.
+    - Celery dispatch failed with "Redis transport requires redis-py versions 6.1.0 or later". That broke `ingest_document` and memory extraction. Chat streaming and the LangSmith trace were not affected.
+    - redis is not bumped in 0a-2.
+  - **Follow-up: LangSmith `read_run()`.** `backend/app/api/v1/chat.py:364` calls `read_run()` to build the trace URL. LangSmith has deprecated it and will remove it after Jan 31, 2027. Migrate before then. This is not Phase 0 work.
+  - **Follow-up: lock file (Phase 5).** There is no lock file, so unbounded dependencies resolve to new major versions on a fresh install. This happened with openai 3.x, pandas 3 and kombu 5.7. Add a lock file in Phase 5.
 
 ## Remaining open points (confirm at STOP-1)
 - **O1. `MergedCandidate` values for the FTS-empty pool (A12).** The plan sets `bm25_norm=None`, so that field becomes `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking. Is that the shape you want?
