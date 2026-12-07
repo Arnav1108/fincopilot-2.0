@@ -3,6 +3,7 @@
 DB-backed against fincopilot_test. The fixture helpers are copied from
 test_retrieval_service.py, where they are private to that module.
 """
+import json
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -17,10 +18,14 @@ from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
-from app.services.retrieval import RetrievalTrace, retrieval_service
+from app.services import retrieval
+from app.services.retrieval import RetrievalService, RetrievalTrace, retrieval_service
 
 _base, _ = settings.DATABASE_URL.rsplit("/", 1)
 _TEST_DB_URL = f"{_base}/fincopilot_test"
+
+TIMING_KEYS = {"embed", "vector", "fts", "merge", "rerank", "total"}
+
 
 @asynccontextmanager
 async def _fresh_session():
@@ -245,3 +250,121 @@ async def test_parity_fts_no_match(db, test_user):
     default, traced, _ = await _both(test_user.id, conv.id, "zebra", 2)
     assert len(default) == 2
     assert _key(traced) == _key(default)
+
+
+# ── Test 30: trace contents ────────────────────────────────────────────────
+
+async def test_trace_empty_conversation(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    _, _, trace = await _both(test_user.id, conv.id, "revenue", 5)
+    # Empty stages and the skipped_empty mode, with the timings reached so far.
+    assert trace.rerank_mode == "skipped_empty"
+    assert trace.vector == trace.fts == trace.merged == trace.final == []
+    assert trace.merged_pre_truncation_count == 0
+    assert trace.hybrid_search_applied is False and trace.fts_error is None
+    assert set(trace.timings_ms) == {"embed", "vector", "total"}
+
+
+async def test_trace_fts_match(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    default, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    # Hybrid applied: a non-empty merged pool with both score parts.
+    assert trace.hybrid_search_applied is True
+    assert trace.fts_error is None
+    assert len(trace.fts) == 3
+    assert trace.merged and all(c.bm25_norm is not None for c in trace.merged)
+    assert trace.merged_pre_truncation_count >= len(trace.merged)
+    assert len(trace.merged) <= trace.candidate_k
+    alpha = settings.HYBRID_SEARCH_ALPHA
+    for c in trace.merged:
+        assert c.hybrid_score == pytest.approx(alpha * c.vector_score + (1 - alpha) * c.bm25_norm)
+    hybrid = [c.hybrid_score for c in trace.merged]
+    assert hybrid == sorted(hybrid, reverse=True)
+    # Rerank is disabled by default, so the final list is the head of the pool.
+    assert trace.rerank_mode == "disabled"
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[:2]]
+    assert _key(default) == [(c.chunk_id, c.score) for c in trace.final]
+
+
+async def test_trace_fts_no_match_pool_is_vector(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "zebra", 2)
+    # Plan A12 / O1: the pool is the vector candidates, in order.
+    assert trace.hybrid_search_applied is False
+    assert trace.fts == [] and trace.fts_error is None
+    assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
+    for merged, vector in zip(trace.merged, trace.vector):
+        assert merged.bm25_norm is None
+        assert merged.vector_score == pytest.approx(vector.score)
+        assert merged.hybrid_score == pytest.approx(vector.score)
+    assert trace.merged_pre_truncation_count == len(trace.vector)
+
+
+async def test_trace_stages_respect_scope(db, test_user, test_user_2):
+    conv1 = await make_conversation(db, test_user.id)
+    conv2 = await make_conversation(db, test_user_2.id)
+    doc1 = await make_document(db, test_user.id, conv1.id)
+    doc2 = await make_document(db, test_user_2.id, conv2.id)
+    mine = await make_chunk(db, doc1.id, test_user.id, conv1.id, "user1", QUERY_EMB, 0)
+    theirs = await make_chunk(db, doc2.id, test_user_2.id, conv2.id, "user2", QUERY_EMB, 0)
+    _, _, trace = await _both(test_user.id, conv1.id, "query", 10)
+    stage_ids = {c.chunk_id for stage in (trace.vector, trace.fts, trace.merged, trace.final) for c in stage}
+    assert stage_ids == {mine.id}
+    assert theirs.id not in stage_ids
+
+async def test_fts_raises_sets_fts_error_and_keeps_results(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    normal = await _retrieve(test_user.id, conv.id, "zebra", 2)
+    boom = AsyncMock(side_effect=RuntimeError("tsquery boom"))
+    with patch.object(RetrievalService, "_fts_query", boom):
+        default, traced, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    assert trace.fts_error == "tsquery boom"
+    assert trace.fts == []
+    assert trace.hybrid_search_applied is False
+    assert _key(traced) == _key(default)
+    # With FTS failing, the results are the pure-vector ones (same as a no-match query).
+    assert _key(default) == _key(normal)
+    assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
+
+
+async def test_vector_stage_sorted_and_timings_complete(db, test_user):
+    conv = await _ten_random_chunks(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    scores = [c.score for c in trace.vector]
+    assert len(scores) == 6
+    assert scores == sorted(scores, reverse=True)
+    assert set(trace.timings_ms) == TIMING_KEYS
+    assert all(v >= 0 for v in trace.timings_ms.values())
+    assert trace.timings_ms["total"] >= trace.timings_ms["vector"]
+
+
+async def test_rerank_modes(db, test_user, monkeypatch):
+    conv = await _ten_random_chunks(db, test_user)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+
+    def failing(chunks, query, top_k):
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(retrieval, "_rerank_sync", failing)
+    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    assert trace.rerank_mode == "fallback"
+    assert _key(traced) == _key(default)
+
+    def reverse(chunks, query, top_k):
+        return list(reversed(chunks))[:top_k]
+
+    monkeypatch.setattr(retrieval, "_rerank_sync", reverse)
+    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    assert trace.rerank_mode == "applied"
+    assert _key(traced) == _key(default)
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in reversed(trace.merged)][:2]
+
+
+async def test_trace_holds_no_content_or_query(db, test_user):
+    conv, chunks = await _fts_corpus(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    dumped = json.dumps(trace.model_dump(mode="json"))
+    assert "revenue" not in dumped.lower()
+    for chunk in chunks:
+        assert chunk.content not in dumped
+    assert str(chunks[0].id) in dumped or str(chunks[1].id) in dumped
