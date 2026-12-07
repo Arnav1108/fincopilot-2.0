@@ -12,14 +12,18 @@ is imported after ``bootstrap()`` (spec req 3).
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
+import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
 
-from evals.common import EXIT_FAILURE, fail
+from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail
 
 # ── Corpus definition (spec req 9) ─────────────────────────────────────────
 
@@ -93,6 +97,9 @@ class EdgarClient:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if user_agent is None:
+            # Import app.tools first: importing app.services.sec_edgar on its own hits
+            # the existing cycle sec_edgar -> app.tools -> document_finder -> sec_edgar.
+            import app.tools  # noqa: F401
             from app.services.sec_edgar import edgar_user_agent
 
             user_agent = edgar_user_agent()
@@ -167,8 +174,10 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
     entries: list[dict[str, Any]] = []
     for ticker, cik in tickers.items():
         submissions = client.get_json(SUBMISSIONS_URL.format(cik=cik))
+        # EDGAR can leave ``tickers`` empty (XOM's is), so only a non-empty list that
+        # lacks the ticker counts as a mismatch.
         listed = submissions.get("tickers")
-        if listed is not None and ticker not in listed:
+        if listed and ticker not in listed:
             fail(f"EDGAR CIK {cik} lists tickers {listed}, expected {ticker}", EXIT_FAILURE)
         recent = submissions.get("filings", {}).get("recent", {})
         for form in FORMS:
@@ -197,3 +206,58 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
             entry["document"] = f"{ticker}_{form}_{period}.htm"
             entries.append({key: entry[key] for key in CORPUS_ENTRY_KEYS})
     return entries
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+CORPUS_PATH = Path("evals/golden/corpus.json")
+
+
+def _require_contact_email() -> None:
+    """Exit 2 before any EDGAR request when the SEC contact email is unset (spec req 12)."""
+    from app.config import settings
+
+    if not settings.SEC_EDGAR_CONTACT_EMAIL:
+        fail("SEC_EDGAR_CONTACT_EMAIL is not set in backend/.env; EDGAR requires a contact address")
+
+
+def _print_summary(entries: list[dict[str, Any]]) -> None:
+    print(f"{'ticker':<6} {'form':<5} {'period':<10} {'filed':<10} accession", file=sys.stderr)
+    for e in entries:
+        print(
+            f"{e['ticker']:<6} {e['form']:<5} {e['period_of_report']:<10} {e['filing_date']:<10} {e['accession']}",
+            file=sys.stderr,
+        )
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    _require_contact_email()
+    with EdgarClient() as client:
+        entries = resolve_corpus(client)
+    text = json.dumps(entries, indent=2) + "\n"
+    if args.write:
+        CORPUS_PATH.write_text(text, encoding="utf-8")
+        print(f"wrote {len(entries)} entries to {CORPUS_PATH}", file=sys.stderr)
+    else:
+        print(text, end="")
+    _print_summary(entries)
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.seed_corpus", description=__doc__.split("\n", 1)[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    resolve = sub.add_parser("resolve", help="pick each ticker's latest 10-K and 10-Q from EDGAR")
+    resolve.add_argument("--write", action="store_true", help=f"overwrite {CORPUS_PATH} (default: print only)")
+    resolve.set_defaults(func=cmd_resolve)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    bootstrap()
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

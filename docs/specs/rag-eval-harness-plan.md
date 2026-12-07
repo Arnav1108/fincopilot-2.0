@@ -605,6 +605,11 @@ Tests not in the spec's testing plan:
   - **O4 accepted.** `run_answers`'s `cli_args` for `config_snapshot` carries the parsed args plus the derived `stubbed_tools` and `not_registered`.
   - **Seed guard.** `seed` refuses a database named `fincopilot_test` (req 20), with no override.
   - **Follow-up: production EDGAR contact.** When `SEC_EDGAR_CONTACT_EMAIL` is unset, production falls back to `fincopilot@example.com` in the EDGAR `User-Agent` (`backend/app/services/sec_edgar.py:18`), which SEC may block. Set it on Railway. This is not Phase 0 work.
+- **A17 (decided at T2-2, 2026-12-08): T2-2's wrong-folder check.** T2-2's last verification becomes: from the worktree root, `$env:PYTHONPATH="backend"; python -m evals.seed_corpus resolve` exits 2 through `bootstrap()`'s wrong-folder check (req 1). Without `PYTHONPATH`, Python cannot find the `evals` package from the root and exits 1 with `No module named 'evals'` before any eval code runs, so the plan's original "exits 2" cannot hold.
+- **A18 (decided at T2-2, 2026-12-08): corpus choice and follow-ups.**
+  - **Corpus accepted as resolved.** The 10 filings `resolve` picked are pinned in `corpus.json`. NVDA's and XOM's newest 10-Qs are a quarter behind (NVDA filed an `NT 10-Q` on 2026-12-04), and we do not wait for newer ones.
+  - **Follow-up: circular import.** `app.services.sec_edgar` imports `app.tools`, whose `document_finder` imports `app.services.sec_edgar` again (`sec_edgar` → `app.tools` → `document_finder` → `sec_edgar`). Importing `sec_edgar` first fails. The harness imports `app.tools` first as a workaround. The cycle is an app bug and is not fixed in Phase 0.
+  - **T2-3 scope addition.** EDGAR retries also cover connection and DNS errors, with the same 2/4/8 s back-off and a test. T2-3 also adds a test that an empty `tickers` list (as for XOM) is accepted by `resolve`.
 
 ## Remaining open points (resolved at STOP-1; see A16)
 - **O1. `MergedCandidate` values for the FTS-empty pool (A12).** The plan sets `bm25_norm=None`, so that field becomes `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking. Is that the shape you want?
