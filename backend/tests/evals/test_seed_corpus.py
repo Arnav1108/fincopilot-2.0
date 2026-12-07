@@ -1,6 +1,7 @@
 """Tests for evals.seed_corpus (plan X2; spec tests 14-19a). EDGAR is mocked with
 httpx.MockTransport; no network."""
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -121,15 +122,32 @@ def test_other_http_error_exits_1_without_retry(capsys):
     assert len(client.requests) == 1
 
 
-def test_transport_error_exits_1(capsys):
+def test_connection_error_retries_with_same_backoff_then_exits_1(capsys):
     def handler(request):
-        raise httpx.ConnectError("boom", request=request)
+        raise httpx.ConnectError("[Errno 11001] getaddrinfo failed", request=request)
 
-    client, _ = _client(handler)
+    client, clock = _client(handler)
     with pytest.raises(SystemExit) as exc:
         client.get("https://www.sec.gov/down")
     assert exc.value.code == 1
-    assert "https://www.sec.gov/down" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "https://www.sec.gov/down" in err and "ConnectError" in err
+    assert [s for s in clock.sleeps if s >= 1] == [2, 4, 8]
+    assert len(client.requests) == 4
+
+
+def test_connection_error_then_success():
+    outcomes = iter([httpx.ConnectError("dns"), httpx.ReadTimeout("slow"), None])
+
+    def handler(request):
+        outcome = next(outcomes)
+        if outcome is not None:
+            raise type(outcome)(str(outcome), request=request)
+        return httpx.Response(200, content=b"ok")
+
+    client, clock = _client(handler)
+    assert client.get_bytes("https://data.sec.gov/x") == b"ok"
+    assert [s for s in clock.sleeps if s >= 1] == [2, 4]
 
 
 # ── resolve_corpus ─────────────────────────────────────────────────────────
@@ -215,6 +233,13 @@ def test_resolve_exits_1_when_form_missing(capsys):
     assert "10-Q" in capsys.readouterr().err
 
 
+def test_resolve_accepts_empty_tickers_list():
+    """EDGAR leaves ``tickers`` empty for some companies (XOM's is)."""
+    client, _ = _client(_edgar_handler(ROWS, CIKS, tickers_field=[]))
+    entries = seed_corpus.resolve_corpus(client, {"AAPL": 320193})
+    assert [(e["ticker"], e["form"]) for e in entries] == [("AAPL", "10-K"), ("AAPL", "10-Q")]
+
+
 def test_resolve_exits_1_on_ticker_mismatch():
     client, _ = _client(_edgar_handler(ROWS, CIKS, tickers_field=["OTHER"]))
     with pytest.raises(SystemExit) as exc:
@@ -230,3 +255,218 @@ def test_url_helpers():
     assert seed_corpus.primary_document_url(entry) == (
         "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm"
     )
+
+
+# ── seed preconditions (tests 15, spec reqs 12, 20, 21) ─────────────────────
+
+DEV_URL = "postgresql+asyncpg://u:p@localhost:5432/fincopilot"
+
+
+@pytest.fixture
+def seed_env(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "APP_ENV", "development")
+    monkeypatch.setattr(settings, "DATABASE_URL", DEV_URL)
+    monkeypatch.setattr(settings, "SEC_EDGAR_CONTACT_EMAIL", "eval@example.invalid")
+    return settings
+
+
+def test_environment_ok(seed_env):
+    seed_corpus.check_environment()
+
+
+def test_production_refused(seed_env, monkeypatch, capsys):
+    monkeypatch.setattr(seed_env, "APP_ENV", "production")
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.check_environment()
+    assert exc.value.code == 2
+    assert "production" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("db", ["fincopilot_test"])
+def test_test_database_refused(seed_env, monkeypatch, db):
+    monkeypatch.setattr(seed_env, "DATABASE_URL", f"postgresql+asyncpg://u:p@localhost:5432/{db}")
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.check_environment()
+    assert exc.value.code == 2
+
+
+def test_missing_contact_email_exits_2_before_any_request(seed_env, monkeypatch):
+    monkeypatch.setattr(seed_env, "SEC_EDGAR_CONTACT_EMAIL", "")
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.check_environment()
+    assert exc.value.code == 2
+
+
+def test_database_name_parsing():
+    assert seed_corpus.database_name(DEV_URL) == "fincopilot"
+    assert seed_corpus.database_name("postgresql+asyncpg://u:p@h/fincopilot_test?ssl=x") == "fincopilot_test"
+
+
+def test_cli_rejects_allow_production_flag(capsys):
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.build_parser().parse_args(["seed", "--allow-production"])
+    assert exc.value.code == 2
+
+
+def test_cmd_seed_stops_at_guards_without_network(seed_env, monkeypatch):
+    monkeypatch.setattr(seed_env, "APP_ENV", "production")
+    monkeypatch.setattr(seed_corpus, "EdgarClient", lambda: pytest.fail("network client built"))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.main(["seed"])
+    assert exc.value.code == 2
+
+
+async def test_schema_problems_on_test_db_without_hnsw_index(db):
+    # The test schema comes from create_all: the column exists, the HNSW index does not (F22).
+    assert await seed_corpus.schema_problems(db) == [f"index {seed_corpus.SCHEMA_INDEX} is missing"]
+
+
+async def test_schema_problems_empty_when_index_exists(db):
+    from sqlalchemy import text
+
+    await db.execute(text(
+        f"CREATE INDEX IF NOT EXISTS {seed_corpus.SCHEMA_INDEX} ON document_chunks "
+        "USING hnsw (embedding vector_cosine_ops)"
+    ))
+    await db.commit()
+    try:
+        assert await seed_corpus.schema_problems(db) == []
+    finally:
+        await db.execute(text(f"DROP INDEX IF EXISTS {seed_corpus.SCHEMA_INDEX}"))
+        await db.commit()
+
+
+async def test_schema_problems_reports_missing_column(db):
+    from sqlalchemy import text
+
+    await db.execute(text("ALTER TABLE document_chunks DROP COLUMN content_tsv"))
+    await db.commit()
+    try:
+        problems = await seed_corpus.schema_problems(db)
+        assert "column document_chunks.content_tsv is missing" in problems
+    finally:
+        await db.execute(text(
+            "ALTER TABLE document_chunks ADD COLUMN content_tsv tsvector "
+            "GENERATED ALWAYS AS (to_tsvector('english', content)) STORED"
+        ))
+        await db.commit()
+
+
+# ── download and verify (test 14, spec reqs 11, 13) ─────────────────────────
+
+BODY = b"<html>apple 10-K</html>"
+ENTRY = {
+    "ticker": "AAPL", "cik": 320193, "form": "10-K", "accession": "0000320193-24-000123",
+    "period_of_report": "2024-09-28", "filing_date": "2024-11-01",
+    "primary_document": "aapl-20240928.htm", "sha256": seed_corpus.sha256_bytes(BODY),
+    "document": "AAPL_10-K_2024-09-28.htm",
+}
+INDEX = {"directory": {"item": [
+    {"name": "R1.htm", "type": ""},
+    {"name": "aapl-20240928.htm", "type": "10-K"},
+]}}
+
+
+def _filing_handler(index=INDEX, body=BODY, index_status=200):
+    def handler(request):
+        url = str(request.url)
+        if url.endswith("-index.json"):
+            return httpx.Response(index_status, json=index)
+        return httpx.Response(200, content=body)
+
+    return handler
+
+
+def test_fetch_downloads_verifies_and_caches(tmp_path):
+    client, _ = _client(_filing_handler())
+    path = seed_corpus.fetch_filing(client, ENTRY, tmp_path)
+    assert path == tmp_path / "0000320193-24-000123_aapl-20240928.htm"
+    assert path.read_bytes() == BODY
+    assert not list(tmp_path.glob("*.part"))
+    assert client.requests == [
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/0000320193-24-000123-index.json",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm",
+    ]
+
+
+def test_fetch_uses_verified_cache_without_requests(tmp_path):
+    (tmp_path / "0000320193-24-000123_aapl-20240928.htm").write_bytes(BODY)
+    client, _ = _client(lambda request: pytest.fail("network used"))
+    assert seed_corpus.fetch_filing(client, ENTRY, tmp_path).read_bytes() == BODY
+    assert client.requests == []
+
+
+def test_fetch_redownloads_when_cached_sha_differs(tmp_path):
+    cached = tmp_path / "0000320193-24-000123_aapl-20240928.htm"
+    cached.write_bytes(b"tampered")
+    client, _ = _client(_filing_handler())
+    assert seed_corpus.fetch_filing(client, ENTRY, tmp_path).read_bytes() == BODY
+    assert cached.read_bytes() == BODY
+
+
+def test_primary_document_name_mismatch_exits_1_showing_both(tmp_path, capsys):
+    index = {"directory": {"item": [{"name": "exhibit99.htm", "type": "10-K"}]}}
+    client, _ = _client(_filing_handler(index=index))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, ENTRY, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "exhibit99.htm" in err and "aapl-20240928.htm" in err
+    assert not list(tmp_path.iterdir())
+
+
+def test_sha256_mismatch_exits_1_and_caches_nothing(tmp_path, capsys):
+    client, _ = _client(_filing_handler(body=b"different bytes"))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, ENTRY, tmp_path)
+    assert exc.value.code == 1
+    assert "SHA-256" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_no_primary_document_exits_1_naming_accession(tmp_path, capsys):
+    client, _ = _client(_filing_handler(index={"directory": {"item": []}}))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, ENTRY, tmp_path)
+    assert exc.value.code == 1
+    assert "0000320193-24-000123" in capsys.readouterr().err
+
+
+def test_index_404_exits_1_naming_url(tmp_path, capsys):
+    client, _ = _client(_filing_handler(index_status=404))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, ENTRY, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "0000320193-24-000123-index.json" in err and "404" in err
+
+
+def test_fetch_corpus_returns_paths_by_document(tmp_path):
+    client, _ = _client(_filing_handler())
+    assert seed_corpus.fetch_corpus(client, [ENTRY], tmp_path) == {
+        "AAPL_10-K_2024-09-28.htm": tmp_path / "0000320193-24-000123_aapl-20240928.htm"
+    }
+
+
+def test_load_corpus_validates_shape(tmp_path):
+    good = tmp_path / "corpus.json"
+    good.write_text(json.dumps([ENTRY]), encoding="utf-8")
+    assert seed_corpus.load_corpus(good) == [ENTRY]
+    for bad_text in ("not json", "[]", json.dumps([{"ticker": "AAPL"}])):
+        bad = tmp_path / "bad.json"
+        bad.write_text(bad_text, encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            seed_corpus.load_corpus(bad)
+        assert exc.value.code == 2
+    with pytest.raises(SystemExit):
+        seed_corpus.load_corpus(tmp_path / "missing.json")
+
+
+def test_committed_corpus_json_is_valid():
+    entries = seed_corpus.load_corpus(Path(__file__).resolve().parents[2] / "evals/golden/corpus.json")
+    assert len(entries) == 10
+    assert {(e["ticker"], e["form"]) for e in entries} == {
+        (t, f) for t in seed_corpus.TICKER_CIKS for f in seed_corpus.FORMS
+    }

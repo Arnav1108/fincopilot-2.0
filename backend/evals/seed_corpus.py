@@ -41,6 +41,8 @@ FORMS = ("10-K", "10-Q")
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{accession_nodash}"
 
+CORPUS_PATH = Path("evals/golden/corpus.json")
+
 CORPUS_ENTRY_KEYS = (
     "ticker",
     "cik",
@@ -131,14 +133,22 @@ class EdgarClient:
         self._last_request = self._clock()
 
     def get(self, url: str) -> httpx.Response:
+        """GET ``url``. A 403/429 response, or a connection/DNS/timeout error, is retried
+        after 2, 4 and 8 s; anything else that is not HTTP 200 exits 1."""
         for attempt in range(len(self.RETRY_DELAYS_S) + 1):
             self._space()
             self.requests.append(url)
+            can_retry = attempt < len(self.RETRY_DELAYS_S)
             try:
                 resp = self._http.get(url)
+            except httpx.TransportError as exc:
+                if can_retry:
+                    self._sleep(self.RETRY_DELAYS_S[attempt])
+                    continue
+                fail(f"EDGAR request failed: {url}: {type(exc).__name__}: {exc}", EXIT_FAILURE)
             except httpx.HTTPError as exc:
                 fail(f"EDGAR request failed: {url}: {type(exc).__name__}: {exc}", EXIT_FAILURE)
-            if resp.status_code in self.RETRY_STATUSES and attempt < len(self.RETRY_DELAYS_S):
+            if resp.status_code in self.RETRY_STATUSES and can_retry:
                 self._sleep(self.RETRY_DELAYS_S[attempt])
                 continue
             if resp.status_code != 200:
@@ -208,10 +218,148 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
     return entries
 
 
+# ── seed: preconditions (spec reqs 12, 20, 21) ─────────────────────────────
+
+CACHE_DIR = Path("evals/golden/cache")
+FORBIDDEN_DB_NAMES = frozenset({"fincopilot_test"})
+SCHEMA_COLUMN = ("document_chunks", "content_tsv")
+SCHEMA_INDEX = "ix_document_chunks_embedding_hnsw"
+
+
+def database_name(url: str) -> str | None:
+    from sqlalchemy.engine import make_url
+
+    return make_url(url).database
+
+
+def check_environment() -> None:
+    """Exit 2 for a production environment, the test database, or a missing contact email.
+
+    No flag or environment variable overrides any of these (spec reqs 12, 20).
+    """
+    from app.config import settings
+
+    if settings.APP_ENV == "production":
+        fail("refusing to seed: APP_ENV is production; eval rows never go to production")
+    name = database_name(settings.DATABASE_URL)
+    if name in FORBIDDEN_DB_NAMES:
+        fail(f"refusing to seed database {name!r}: the test suite drops its schema")
+    _require_contact_email()
+
+
+async def schema_problems(db: Any) -> list[str]:
+    """What is missing for the schema to be at head (spec req 21): the ``content_tsv``
+    column and the HNSW index."""
+    from sqlalchemy import text
+
+    problems: list[str] = []
+    table, column = SCHEMA_COLUMN
+    has_column = (
+        await db.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                "AND table_name = :t AND column_name = :c"
+            ),
+            {"t": table, "c": column},
+        )
+    ).first()
+    if has_column is None:
+        problems.append(f"column {table}.{column} is missing")
+    has_index = (
+        await db.execute(text("SELECT 1 FROM pg_indexes WHERE indexname = :i"), {"i": SCHEMA_INDEX})
+    ).first()
+    if has_index is None:
+        problems.append(f"index {SCHEMA_INDEX} is missing")
+    return problems
+
+
+async def check_schema() -> None:
+    """Exit 2 with "run `alembic upgrade head`" unless the schema is at head (spec req 21)."""
+    from app.database import AsyncSessionFactory, engine
+
+    try:
+        async with AsyncSessionFactory() as db:
+            problems = await schema_problems(db)
+    finally:
+        await engine.dispose()
+    if problems:
+        fail("schema is not at head (" + "; ".join(problems) + "); run `alembic upgrade head`")
+
+
+# ── seed: download and verify (spec reqs 11, 13) ───────────────────────────
+
+def load_corpus(path: Path = CORPUS_PATH) -> list[dict[str, Any]]:
+    """Read ``corpus.json``; exit 2 when it is missing, unreadable or malformed."""
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"cannot read {path}: {exc} (run `python -m evals.seed_corpus resolve --write`)")
+    ok = isinstance(entries, list) and entries and all(
+        isinstance(e, dict) and all(k in e for k in CORPUS_ENTRY_KEYS) for e in entries
+    )
+    if not ok:
+        fail(f"{path} is not a list of corpus entries with keys {', '.join(CORPUS_ENTRY_KEYS)}")
+    return entries
+
+
+def cache_path(entry: dict[str, Any], cache_dir: Path = CACHE_DIR) -> Path:
+    return cache_dir / f"{entry['accession']}_{entry['primary_document']}"
+
+
+def find_primary_document_url(index_data: dict[str, Any], entry: dict[str, Any]) -> str:
+    """``find_primary_document`` for the entry's filing; exits 1 naming the accession on failure."""
+    import app.tools  # noqa: F401 - must come first, see EdgarClient.__init__
+    from app.services.sec_edgar import find_primary_document
+    from app.tools.base import ToolUpstreamError
+
+    try:
+        return find_primary_document(index_data, entry["cik"], accession_nodash(entry["accession"]))
+    except ToolUpstreamError as exc:
+        fail(f"no primary document for accession {entry['accession']}: {exc}", EXIT_FAILURE)
+
+
+def fetch_filing(client: EdgarClient, entry: dict[str, Any], cache_dir: Path = CACHE_DIR) -> Path:
+    """Return the cached, SHA-verified primary document of one corpus entry.
+
+    A cached file is used only if its SHA-256 equals ``corpus.json``'s (req 13). Otherwise
+    the filing index is fetched and its primary document must have the pinned filename
+    (req 11), and the downloaded bytes the pinned SHA-256, or the process exits 1.
+    """
+    path = cache_path(entry, cache_dir)
+    if path.is_file() and sha256_bytes(path.read_bytes()) == entry["sha256"]:
+        return path
+
+    url = find_primary_document_url(client.get_json(index_url(entry)), entry)
+    found = url.rsplit("/", 1)[-1]
+    if found != entry["primary_document"]:
+        fail(
+            f"{entry['accession']}: find_primary_document returned {found!r}, "
+            f"corpus.json pins {entry['primary_document']!r}",
+            EXIT_FAILURE,
+        )
+    data = client.get_bytes(url)
+    actual = sha256_bytes(data)
+    if actual != entry["sha256"]:
+        fail(
+            f"{entry['accession']} {entry['primary_document']}: SHA-256 is {actual}, "
+            f"corpus.json pins {entry['sha256']}",
+            EXIT_FAILURE,
+        )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return path
+
+
+def fetch_corpus(
+    client: EdgarClient, entries: list[dict[str, Any]], cache_dir: Path = CACHE_DIR
+) -> dict[str, Path]:
+    """Fetch every entry in corpus order; returns ``{document filename: cached path}``."""
+    return {e["document"]: fetch_filing(client, e, cache_dir) for e in entries}
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
-
-CORPUS_PATH = Path("evals/golden/corpus.json")
-
 
 def _require_contact_email() -> None:
     """Exit 2 before any EDGAR request when the SEC contact email is unset (spec req 12)."""
@@ -244,12 +392,26 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_seed(args: argparse.Namespace) -> int:
+    import asyncio
+
+    check_environment()
+    asyncio.run(check_schema())
+    entries = load_corpus()
+    with EdgarClient() as client:
+        files = fetch_corpus(client, entries)
+    print(f"{len(files)} filings downloaded and SHA-256 verified in {CACHE_DIR}", file=sys.stderr)
+    fail("ingestion is not implemented yet (plan step T2-4)", EXIT_FAILURE)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.seed_corpus", description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     resolve = sub.add_parser("resolve", help="pick each ticker's latest 10-K and 10-Q from EDGAR")
     resolve.add_argument("--write", action="store_true", help=f"overwrite {CORPUS_PATH} (default: print only)")
     resolve.set_defaults(func=cmd_resolve)
+    seed = sub.add_parser("seed", help="download, verify and ingest the pinned corpus")
+    seed.set_defaults(func=cmd_seed)
     return parser
 
 
