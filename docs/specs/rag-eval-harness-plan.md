@@ -598,8 +598,15 @@ Tests not in the spec's testing plan:
     - redis is not bumped in 0a-2.
   - **Follow-up: LangSmith `read_run()`.** `backend/app/api/v1/chat.py:364` calls `read_run()` to build the trace URL. LangSmith has deprecated it and will remove it after Jan 31, 2027. Migrate before then. This is not Phase 0 work.
   - **Follow-up: lock file (Phase 5).** There is no lock file, so unbounded dependencies resolve to new major versions on a fresh install. This happened with openai 3.x, pandas 3 and kombu 5.7. Add a lock file in Phase 5.
+- **A16 (decided at STOP-1, 2026-12-08):**
+  - **O1 accepted.** When FTS returns no rows or raises, each `MergedCandidate` has `bm25_norm = None`, so the field is `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking.
+  - **O2.** The repo-root `requirements.txt` is left untouched.
+  - **O3.** Done: 0a-2's end-to-end chat ran through the main checkout's frontend against the worktree API on :8000.
+  - **O4 accepted.** `run_answers`'s `cli_args` for `config_snapshot` carries the parsed args plus the derived `stubbed_tools` and `not_registered`.
+  - **Seed guard.** `seed` refuses a database named `fincopilot_test` (req 20), with no override.
+  - **Follow-up: production EDGAR contact.** When `SEC_EDGAR_CONTACT_EMAIL` is unset, production falls back to `fincopilot@example.com` in the EDGAR `User-Agent` (`backend/app/services/sec_edgar.py:18`), which SEC may block. Set it on Railway. This is not Phase 0 work.
 
-## Remaining open points (confirm at STOP-1)
+## Remaining open points (resolved at STOP-1; see A16)
 - **O1. `MergedCandidate` values for the FTS-empty pool (A12).** The plan sets `bm25_norm=None`, so that field becomes `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking. Is that the shape you want?
 - **O2. The repo-root `requirements.txt`** (19 lines, pins `anyio[asyncio]==4.6.2`, no langsmith; the root `Dockerfile` installs with `pip install .`) is left untouched. It is out of scope unless you say otherwise.
 - **O3. 0a-2's end-to-end chat needs a frontend.** The worktree has no `frontend/.env.local` or `node_modules`, so the plan runs the main checkout's frontend against the worktree API on :8000.
