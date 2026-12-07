@@ -371,6 +371,37 @@ EVAL_CONVERSATION_TITLE = "RAG eval corpus v1"
 MANIFEST_PATH = Path("evals/golden/manifest.json")
 MANIFEST_VERSION = 1
 
+# Smoke seed (spec req 79a): the AAPL 10-K only, in its own user, conversation and manifest.
+SMOKE_CLERK_USER_ID = "eval:rag-golden-v1-smoke"
+SMOKE_CONVERSATION_TITLE = "RAG eval smoke v1"
+SMOKE_MANIFEST_PATH = Path("evals/golden/manifest.smoke.json")
+SMOKE_TICKER, SMOKE_FORM = "AAPL", "10-K"
+
+
+def select_entries(entries: list[dict[str, Any]], smoke: bool) -> list[dict[str, Any]]:
+    """All entries, or for ``--smoke`` only the AAPL 10-K (exits 2 if corpus.json lacks it)."""
+    if not smoke:
+        return entries
+    chosen = [e for e in entries if e["ticker"] == SMOKE_TICKER and e["form"] == SMOKE_FORM]
+    if len(chosen) != 1:
+        fail(f"corpus.json must hold exactly one {SMOKE_TICKER} {SMOKE_FORM} for --smoke, found {len(chosen)}")
+    return chosen
+
+
+def seed_target(smoke: bool) -> dict[str, Any]:
+    """The user, conversation title and manifest path a seed run writes to."""
+    if smoke:
+        return {
+            "clerk_user_id": SMOKE_CLERK_USER_ID,
+            "conversation_title": SMOKE_CONVERSATION_TITLE,
+            "manifest_path": SMOKE_MANIFEST_PATH,
+        }
+    return {
+        "clerk_user_id": EVAL_CLERK_USER_ID,
+        "conversation_title": EVAL_CONVERSATION_TITLE,
+        "manifest_path": MANIFEST_PATH,
+    }
+
 log = structlog.get_logger("evals.seed_corpus")
 
 
@@ -682,7 +713,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-async def _seed_main(entries: list[dict[str, Any]], *, reset: bool) -> int:
+async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool = False) -> int:
     from app.database import AsyncSessionFactory, engine
 
     try:
@@ -696,20 +727,25 @@ async def _seed_main(entries: list[dict[str, Any]], *, reset: bool) -> int:
 
         # With --reset, download first: a network failure must not cost a good seed.
         files = await fetch() if reset else None
-        if not await prepare_seed(AsyncSessionFactory, entries, reset=reset):
+        target = seed_target(smoke)
+        if not await prepare_seed(
+            AsyncSessionFactory, entries, reset=reset,
+            clerk_user_id=target["clerk_user_id"], manifest_path=target["manifest_path"],
+        ):
             return EXIT_OK
         files = files or await fetch()
-        manifest = await seed_documents(AsyncSessionFactory, entries, files)
+        manifest = await seed_documents(AsyncSessionFactory, entries, files, **target)
     finally:
         await engine.dispose()
     print_chunk_table(manifest)
-    print(f"wrote {MANIFEST_PATH}", file=sys.stderr)
+    print(f"wrote {target['manifest_path']}", file=sys.stderr)
     return EXIT_OK
 
 
 def cmd_seed(args: argparse.Namespace) -> int:
     check_environment()
-    return asyncio.run(_seed_main(load_corpus(), reset=args.reset))
+    entries = select_entries(load_corpus(), args.smoke)
+    return asyncio.run(_seed_main(entries, reset=args.reset, smoke=args.smoke))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -720,6 +756,7 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.set_defaults(func=cmd_resolve)
     seed = sub.add_parser("seed", help="download, verify and ingest the pinned corpus")
     seed.add_argument("--reset", action="store_true", help="delete the eval user (and its rows), then seed from scratch")
+    seed.add_argument("--smoke", action="store_true", help="seed only the AAPL 10-K into the separate smoke user")
     seed.set_defaults(func=cmd_seed)
     return parser
 

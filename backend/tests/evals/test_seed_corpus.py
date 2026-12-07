@@ -818,3 +818,115 @@ def test_reset_flag_is_parsed():
     parser = seed_corpus.build_parser()
     assert parser.parse_args(["seed"]).reset is False
     assert parser.parse_args(["seed", "--reset"]).reset is True
+
+
+# ── seed --smoke (test 19a) ─────────────────────────────────────────────────
+
+REAL_CORPUS = Path(__file__).resolve().parents[2] / "evals/golden/corpus.json"
+
+
+def test_smoke_selects_only_the_aapl_10k():
+    chosen = seed_corpus.select_entries(seed_corpus.load_corpus(REAL_CORPUS), smoke=True)
+    assert [(e["ticker"], e["form"]) for e in chosen] == [("AAPL", "10-K")]
+    assert len(seed_corpus.select_entries(seed_corpus.load_corpus(REAL_CORPUS), smoke=False)) == 10
+
+
+def test_smoke_exits_2_without_exactly_one_aapl_10k():
+    entries = [_entry(1)[0]]
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.select_entries(entries, smoke=True)
+    assert exc.value.code == 2
+
+
+def test_seed_target_constants():
+    assert seed_corpus.seed_target(False) == {
+        "clerk_user_id": "eval:rag-golden-v1",
+        "conversation_title": "RAG eval corpus v1",
+        "manifest_path": Path("evals/golden/manifest.json"),
+    }
+    assert seed_corpus.seed_target(True) == {
+        "clerk_user_id": "eval:rag-golden-v1-smoke",
+        "conversation_title": "RAG eval smoke v1",
+        "manifest_path": Path("evals/golden/manifest.smoke.json"),
+    }
+
+
+def test_smoke_flag_is_parsed_and_independent():
+    parser = seed_corpus.build_parser()
+    args = parser.parse_args(["seed", "--smoke", "--reset"])
+    assert args.smoke is True and args.reset is True
+    assert parser.parse_args(["seed"]).smoke is False
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["seed", "--smoke", "--allow-production"])
+    assert exc.value.code == 2
+
+
+@pytest.fixture
+async def clean_eval_users(session_factory):
+    """The fixed eval clerk ids exist only in the test DB here; remove them around each test."""
+    ids = (seed_corpus.EVAL_CLERK_USER_ID, seed_corpus.SMOKE_CLERK_USER_ID)
+    for cid in ids:
+        await seed_corpus.delete_eval_user(session_factory, cid)
+    yield
+    for cid in ids:
+        await seed_corpus.delete_eval_user(session_factory, cid)
+
+
+async def _seed_target(session_factory, entries, tmp_path, corpus, smoke):
+    chosen = seed_corpus.select_entries(entries, smoke)
+    files = {}
+    for e in chosen:
+        path = tmp_path / f"{e['document']}.src"
+        path.write_bytes(b"x")
+        files[e["document"]] = path
+    target = seed_corpus.seed_target(smoke)
+    target["manifest_path"] = tmp_path / target["manifest_path"].name
+    return await seed_corpus.seed_documents(session_factory, chosen, files, corpus_path=corpus, **target), target
+
+
+async def test_smoke_seed_ingests_one_filing_into_its_own_user(
+    session_factory, fake_ingest, tmp_path, clean_eval_users
+):
+    fake = fake_ingest()
+    real = seed_corpus.load_corpus(REAL_CORPUS)
+    manifest, target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=True)
+    assert len(fake.calls) == 1
+    assert manifest["clerk_user_id"] == "eval:rag-golden-v1-smoke"
+    assert list(manifest["documents"]) == ["AAPL_10-K_2026-09-26.htm"]
+    assert list(manifest["chunk_counts"]) == ["AAPL_10-K_2026-09-26.htm"]
+    assert json.loads(target["manifest_path"].read_text(encoding="utf-8")) == manifest
+    assert target["manifest_path"].name == "manifest.smoke.json"
+    async with session_factory() as db:
+        conv = (await db.execute(select(Conversation).where(Conversation.id == uuid.UUID(manifest["conversation_id"])))).scalar_one()
+        assert conv.title == "RAG eval smoke v1"
+        assert (await db.execute(select(User).where(User.clerk_user_id == "eval:rag-golden-v1"))).first() is None
+
+
+async def test_smoke_and_full_resets_never_touch_each_other(
+    session_factory, fake_ingest, tmp_path, clean_eval_users
+):
+    fake_ingest()
+    real = seed_corpus.load_corpus(REAL_CORPUS)
+    full, full_target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=False)
+    smoke, smoke_target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=True)
+    assert len(full["documents"]) == 10 and len(smoke["documents"]) == 1
+
+    async def counts(user_id):
+        async with session_factory() as db:
+            docs = (await db.execute(select(Document).where(Document.user_id == uuid.UUID(user_id)))).scalars().all()
+            chunks = (await db.execute(select(DocumentChunk).where(DocumentChunk.user_id == uuid.UUID(user_id)))).scalars().all()
+            return len(docs), len(chunks)
+
+    # --smoke --reset removes only the smoke user.
+    assert await seed_corpus.prepare_seed(
+        session_factory, seed_corpus.select_entries(real, True), reset=True, **{
+            k: v for k, v in smoke_target.items() if k != "conversation_title"}) is True
+    assert await counts(smoke["user_id"]) == (0, 0)
+    assert await counts(full["user_id"]) == (10, 30)
+
+    # And a full --reset leaves a reseeded smoke user alone.
+    smoke2, _ = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=True)
+    assert await seed_corpus.prepare_seed(
+        session_factory, real, reset=True, **{k: v for k, v in full_target.items() if k != "conversation_title"}) is True
+    assert await counts(full["user_id"]) == (0, 0)
+    assert await counts(smoke2["user_id"]) == (1, 3)
