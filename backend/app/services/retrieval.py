@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
+from typing import Literal, overload
 
 import openai
 import structlog
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +16,54 @@ from app.models.document import Document, DocumentChunk
 from app.schemas.document import ChunkResult
 
 logger = structlog.get_logger(__name__)
+
+RerankMode = Literal["disabled", "applied", "fallback", "skipped_empty"]
+
+
+class StageCandidate(BaseModel):
+    """One candidate at one retrieval stage: its chunk id and that stage's score."""
+
+    chunk_id: uuid.UUID
+    score: float
+
+
+class MergedCandidate(BaseModel):
+    """One candidate of the pre-rerank pool, with the scores that ranked it.
+
+    With hybrid search applied, ``hybrid_score = alpha * vector_score + (1 - alpha) *
+    bm25_norm``, where a side the chunk was not found by counts as 0.0. When FTS
+    returned no rows or raised, the pool is the vector candidates: ``bm25_norm`` is
+    None and ``hybrid_score`` is the cosine actually used for ranking.
+    """
+
+    chunk_id: uuid.UUID
+    vector_score: float
+    bm25_norm: float | None
+    hybrid_score: float
+
+
+class RetrievalTrace(BaseModel):
+    """Stage-by-stage record of one ``retrieve`` call (``return_trace=True`` only).
+
+    Holds ids, scores, counts and timings only: never chunk content, the query text
+    or the query vector.
+    """
+
+    top_k: int
+    candidate_k: int
+    vector: list[StageCandidate]  # rank order; score = cosine similarity
+    fts: list[StageCandidate]  # rank order; score = raw ts_rank_cd
+    fts_error: str | None
+    merged: list[MergedCandidate]  # the actual pre-rerank pool, post-sort and truncation
+    merged_pre_truncation_count: int
+    hybrid_search_applied: bool
+    rerank_mode: RerankMode
+    final: list[StageCandidate]
+    timings_ms: dict[str, float]  # embed, vector, fts, merge, rerank, total (as reached)
+
+
+def _elapsed_ms(start: float) -> float:
+    return (time.perf_counter() - start) * 1000.0
 
 _CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 _RERANK_CANDIDATE_MULTIPLIER = 3
@@ -68,6 +119,7 @@ def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> Ch
 
 
 class RetrievalService:
+    @overload
     async def retrieve(
         self,
         db: AsyncSession,
@@ -76,7 +128,34 @@ class RetrievalService:
         query: str,
         top_k: int = 5,
         doc_ids: list[uuid.UUID] | None = None,
-    ) -> list[ChunkResult]:
+        *,
+        return_trace: Literal[False] = False,
+    ) -> list[ChunkResult]: ...
+
+    @overload
+    async def retrieve(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        query: str,
+        top_k: int = 5,
+        doc_ids: list[uuid.UUID] | None = None,
+        *,
+        return_trace: Literal[True],
+    ) -> tuple[list[ChunkResult], RetrievalTrace]: ...
+
+    async def retrieve(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        query: str,
+        top_k: int = 5,
+        doc_ids: list[uuid.UUID] | None = None,
+        *,
+        return_trace: bool = False,
+    ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
         """Return the top-k chunks for *query* scoped to a single conversation.
 
         Combines pgvector cosine similarity with PostgreSQL FTS (hybrid search).
@@ -87,7 +166,13 @@ class RetrievalService:
 
         When doc_ids is provided, restricts retrieval to chunks from those documents only.
         The Document table is always joined to populate attribution metadata on each chunk.
+
+        With return_trace=True, returns (results, RetrievalTrace). The results are the
+        same as with the default, which returns the list alone.
         """
+        t_total = time.perf_counter()
+        timings: dict[str, float] = {}
+
         logger.debug(
             "retrieval_called",
             user_id=str(user_id),
@@ -97,16 +182,19 @@ class RetrievalService:
             doc_ids_filter_count=len(doc_ids) if doc_ids else 0,
         )
 
+        t_stage = time.perf_counter()
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         response = await client.embeddings.create(
             model="text-embedding-3-small",
             input=[query],
         )
         query_vec: list[float] = response.data[0].embedding
+        timings["embed"] = _elapsed_ms(t_stage)
 
         # Fetch extra candidates so the reranker has a pool to work with.
         candidate_k = top_k * _RERANK_CANDIDATE_MULTIPLIER
 
+        t_stage = time.perf_counter()
         distance_expr = DocumentChunk.embedding.cosine_distance(query_vec).label("distance")
 
         conditions = [
@@ -126,6 +214,7 @@ class RetrievalService:
         )
         result = await db.execute(stmt)
         rows = result.all()
+        timings["vector"] = _elapsed_ms(t_stage)
 
         if not rows:
             logger.debug(
@@ -137,6 +226,21 @@ class RetrievalService:
                 hybrid_search_applied=False,
                 fts_candidate_count=0,
             )
+            if return_trace:
+                timings["total"] = _elapsed_ms(t_total)
+                return [], RetrievalTrace(
+                    top_k=top_k,
+                    candidate_k=candidate_k,
+                    vector=[],
+                    fts=[],
+                    fts_error=None,
+                    merged=[],
+                    merged_pre_truncation_count=0,
+                    hybrid_search_applied=False,
+                    rerank_mode="skipped_empty",
+                    final=[],
+                    timings_ms=timings,
+                )
             return []
 
         # Build vector_map: chunk_id → ChunkResult (cosine similarity score)
@@ -146,16 +250,24 @@ class RetrievalService:
         }
 
         # FTS query — exception caught here; empty result triggers pure-vector fallback
+        t_stage = time.perf_counter()
         fts_rows: list = []
+        fts_error: str | None = None
         try:
             fts_rows = await self._fts_query(db, user_id, conversation_id, query, candidate_k, doc_ids)
         except Exception as exc:
             logger.warning("fts_query_failed", error=str(exc))
+            fts_error = str(exc)
+        timings["fts"] = _elapsed_ms(t_stage)
 
+        t_stage = time.perf_counter()
+        # chunk_id -> (vector_score, bm25_norm) as used in the hybrid score; trace only.
+        merge_parts: dict[uuid.UUID, tuple[float, float]] | None = None
         if not fts_rows:
             candidates = list(vector_map.values())
             hybrid_search_applied = False
             fts_candidate_count = 0
+            merged_pre_truncation_count = len(candidates)
         else:
             # Build fts_result_map: chunk_id → (ChunkResult, raw_fts_score)
             fts_result_map: dict[uuid.UUID, tuple[ChunkResult, float]] = {}
@@ -177,13 +289,16 @@ class RetrievalService:
             # Merge: union of both candidate sets; compute hybrid score for each
             alpha = settings.HYBRID_SEARCH_ALPHA
             merged: list[ChunkResult] = []
+            merge_parts = {}
             for cid in set(vector_map) | set(fts_result_map):
                 vec_score = vector_map[cid].similarity_score if cid in vector_map else 0.0
                 bm25 = bm25_norm.get(cid, 0.0)
                 hybrid_score = alpha * vec_score + (1.0 - alpha) * bm25
+                merge_parts[cid] = (vec_score, bm25)
                 base_cr = vector_map.get(cid) or fts_result_map[cid][0]
                 merged.append(base_cr.model_copy(update={"similarity_score": hybrid_score}))
 
+            merged_pre_truncation_count = len(merged)
             candidates = sorted(merged, key=lambda c: c.similarity_score, reverse=True)[:candidate_k]
             hybrid_search_applied = True
             fts_candidate_count = len(fts_rows)
@@ -194,8 +309,11 @@ class RetrievalService:
                 vector_candidate_count=len(rows),
                 merged_candidate_count=len(candidates),
             )
+        timings["merge"] = _elapsed_ms(t_stage)
 
-        results = await self._rerank(candidates, query, top_k)
+        t_stage = time.perf_counter()
+        results, rerank_mode = await self._rerank(candidates, query, top_k)
+        timings["rerank"] = _elapsed_ms(t_stage)
 
         logger.debug(
             "retrieval_complete",
@@ -206,7 +324,44 @@ class RetrievalService:
             hybrid_search_applied=hybrid_search_applied,
             fts_candidate_count=fts_candidate_count,
         )
-        return results
+        if not return_trace:
+            return results
+
+        timings["total"] = _elapsed_ms(t_total)
+        if merge_parts is None:
+            merged_trace = [
+                MergedCandidate(
+                    chunk_id=c.chunk_id,
+                    vector_score=c.similarity_score,
+                    bm25_norm=None,
+                    hybrid_score=c.similarity_score,
+                )
+                for c in candidates
+            ]
+        else:
+            merged_trace = [
+                MergedCandidate(
+                    chunk_id=c.chunk_id,
+                    vector_score=merge_parts[c.chunk_id][0],
+                    bm25_norm=merge_parts[c.chunk_id][1],
+                    hybrid_score=c.similarity_score,
+                )
+                for c in candidates
+            ]
+        trace = RetrievalTrace(
+            top_k=top_k,
+            candidate_k=candidate_k,
+            vector=[StageCandidate(chunk_id=chunk.id, score=float(1.0 - distance)) for chunk, _, distance in rows],
+            fts=[StageCandidate(chunk_id=chunk.id, score=float(score)) for chunk, _, score in fts_rows],
+            fts_error=fts_error,
+            merged=merged_trace,
+            merged_pre_truncation_count=merged_pre_truncation_count,
+            hybrid_search_applied=hybrid_search_applied,
+            rerank_mode=rerank_mode,
+            final=[StageCandidate(chunk_id=c.chunk_id, score=c.similarity_score) for c in results],
+            timings_ms=timings,
+        )
+        return results, trace
 
     async def _fts_query(
         self,
@@ -242,15 +397,18 @@ class RetrievalService:
 
     async def _rerank(
         self, candidates: list[ChunkResult], query: str, top_k: int
-    ) -> list[ChunkResult]:
-        """Rerank *candidates* with the cross-encoder; fall back to cosine order on failure."""
+    ) -> tuple[list[ChunkResult], RerankMode]:
+        """Rerank *candidates* with the cross-encoder; fall back to cosine order on failure.
+
+        Also returns which path was taken, for the trace.
+        """
         if not candidates:
-            return candidates[:top_k]
+            return candidates[:top_k], "skipped_empty"
 
         # When disabled, skip the cross-encoder entirely (avoids importing torch,
         # which OOM-kills the API on a 1GB container) and keep hybrid-ranked order.
         if not settings.RERANK_ENABLED:
-            return candidates[:top_k]
+            return candidates[:top_k], "disabled"
 
         try:
             reranked = await asyncio.to_thread(_rerank_sync, candidates, query, top_k)
@@ -260,10 +418,10 @@ class RetrievalService:
                 input_count=len(candidates),
                 output_count=len(reranked),
             )
-            return reranked
+            return reranked, "applied"
         except Exception as exc:
             logger.warning("reranker_failed", error=str(exc))
-            return candidates[:top_k]
+            return candidates[:top_k], "fallback"
 
 
 retrieval_service = RetrievalService()
