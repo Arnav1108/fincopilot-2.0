@@ -6,9 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
+import platform
+import re
 import subprocess
 import sys
 import uuid
@@ -164,6 +168,252 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
         if actual != expected:
             errors.append(f"{name}: {actual} chunk rows in the conversation, manifest says {expected}")
     return errors
+
+
+# ── Config snapshot (spec reqs 74-79) ──────────────────────────────────────
+
+EMBEDDING_MODEL = "text-embedding-3-small"  # hard-coded in retrieval.py and ingestion.py
+REDACTED = "<redacted>"
+
+# Settings recorded verbatim (spec req 75).
+RECORDED_SETTINGS = (
+    "HYBRID_SEARCH_ALPHA",
+    "RERANK_ENABLED",
+    "ROUTER_MODEL",
+    "PLANNER_MODEL",
+    "TOOL_SELECTOR_MODEL",
+    "SYNTHESIZER_MODEL",
+)
+
+# Settings whose values must never appear in any eval output (spec reqs 7, 79).
+SECRET_SETTINGS = (
+    "DATABASE_URL",
+    "REDIS_URL",
+    "OPENAI_API_KEY",
+    "LANGSMITH_API_KEY",
+    "SEC_EDGAR_CONTACT_EMAIL",
+    "CLERK_SECRET_KEY",
+    "CLERK_WEBHOOK_SECRET",
+    "TAVILY_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "SERPER_API_KEY",
+)
+
+HNSW_INDEX_NAMES = ("ix_document_chunks_embedding_hnsw", "ix_document_chunks_embedding")
+
+# Constant unit query vector for the EXPLAIN statements (spec req 77).
+_EXPLAIN_QUERY_VECTOR = [1.0] + [0.0] * 1535
+_EXPLAIN_LIMITS = {"top_k_5": 5, "top_k_50": 50}
+# The 1536-float literal is replaced in the stored plan text; it carries no information.
+_VECTOR_LITERAL_RE = re.compile(r"'\[[-0-9.,e ]{100,}\]'")
+
+
+def redact_secrets(value: Any) -> Any:
+    """Return ``value`` with every secret setting value replaced by ``<redacted>``.
+
+    Walks dicts, lists and tuples; replaces any occurrence of a non-empty secret
+    value inside a string (spec req 7).
+    """
+    from app.config import settings
+
+    secrets = sorted(
+        {str(getattr(settings, name, "") or "") for name in SECRET_SETTINGS} - {""},
+        key=len,
+        reverse=True,
+    )
+
+    def scrub(item: Any) -> Any:
+        if isinstance(item, str):
+            for secret in secrets:
+                if secret in item:
+                    item = item.replace(secret, REDACTED)
+            return item
+        if isinstance(item, dict):
+            return {scrub(k): scrub(v) for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [scrub(v) for v in item]
+        return item
+
+    return scrub(value)
+
+
+def _jsonable(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (set, frozenset)):
+        return sorted(_jsonable(v) for v in value)
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return str(value)
+
+
+def file_sha256(path: str | Path) -> str | None:
+    """Hex SHA-256 of a file's bytes, or ``None`` if it cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _golden_question_count(path: str | Path) -> int | None:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return sum(1 for line in text.splitlines() if line.strip())
+
+
+def git_dirty() -> bool | None:
+    """True if ``git status --porcelain`` prints anything; ``None`` if git fails."""
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(out.stdout.strip())
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def vector_statement(user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int):
+    """The vector-stage statement of ``retrieval.py:110-126``, rebuilt for EXPLAIN.
+
+    Same select list, join, filters (no ``doc_ids``), order and ``LIMIT top_k * 3``,
+    with the constant unit query vector. Keep in sync with ``RetrievalService.retrieve``.
+    """
+    from sqlalchemy import select
+
+    from app.models.document import Document, DocumentChunk
+    from app.services.retrieval import _RERANK_CANDIDATE_MULTIPLIER
+
+    distance_expr = DocumentChunk.embedding.cosine_distance(_EXPLAIN_QUERY_VECTOR).label("distance")
+    conditions = [
+        DocumentChunk.user_id == user_id,
+        DocumentChunk.conversation_id == conversation_id,
+        DocumentChunk.embedding.is_not(None),
+    ]
+    return (
+        select(DocumentChunk, Document, distance_expr)
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .where(*conditions)
+        .order_by(distance_expr)
+        .limit(top_k * _RERANK_CANDIDATE_MULTIPLIER)
+    )
+
+
+async def _explain(db: "AsyncSession", user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int) -> str:
+    stmt = vector_statement(user_id, conversation_id, top_k)
+    conn = await db.connection()
+    sql = str(stmt.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
+    result = await conn.exec_driver_sql("EXPLAIN " + sql)
+    plan = "\n".join(str(row[0]) for row in result.all())
+    return _VECTOR_LITERAL_RE.sub("'<unit query vector>'", plan)
+
+
+async def _scalar_or_error(db: "AsyncSession", sql: str) -> Any:
+    """Run one scalar query inside a savepoint; return its value or the error string."""
+    from sqlalchemy import text
+
+    try:
+        async with db.begin_nested():
+            return (await db.execute(text(sql))).scalar()
+    except Exception as exc:  # noqa: BLE001 - recorded, not raised (spec req 76)
+        return f"error: {exc}"
+
+
+async def config_snapshot(
+    db: "AsyncSession",
+    *,
+    runner: str,
+    cli_args: Any,
+    golden_path: str | Path,
+    manifest_path: str | Path,
+) -> dict[str, Any]:
+    """Everything needed to reproduce or compare a run (spec reqs 7, 74-79; plan A4).
+
+    ``runner`` is ``"retrieval"`` or ``"answers"``. ``cli_args`` is the parsed argparse
+    namespace or a dict; ``run_answers`` adds the derived ``stubbed_tools`` and
+    ``not_registered`` to it (plan O4). Read-only: it runs EXPLAIN (never ANALYZE),
+    ``SHOW`` and ``SELECT`` statements only. Secret setting values are redacted from
+    the whole result.
+    """
+    from sqlalchemy import func, select
+
+    from app.config import settings
+    from app.models.document import Document, DocumentChunk
+
+    if runner not in RESULT_KINDS:
+        raise ValueError(f"runner must be one of {RESULT_KINDS}, got {runner!r}")
+    args = _jsonable(vars(cli_args) if not isinstance(cli_args, dict) else cli_args)
+    manifest = load_manifest(manifest_path)
+    user_id = uuid.UUID(str(manifest["user_id"]))
+    conversation_id = uuid.UUID(str(manifest["conversation_id"]))
+
+    snapshot: dict[str, Any] = {
+        "runner": runner,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_sha": git_sha(),
+        "git_dirty": git_dirty(),
+        "python_version": platform.python_version(),
+        "langsmith_version": _package_version("langsmith"),
+    }
+    snapshot.update({name: getattr(settings, name) for name in RECORDED_SETTINGS})
+    snapshot["embedding_model"] = EMBEDDING_MODEL
+    for key in ("model", "judge_model"):
+        if key in args:
+            snapshot[key] = args[key]
+    snapshot["smoke"] = bool(args.get("smoke", False))
+    if runner == "answers":
+        snapshot["live_tools"] = bool(args.get("live_tools", False))
+        snapshot["stubbed_tools"] = sorted(args.get("stubbed_tools") or [])
+        snapshot["not_registered"] = sorted(args.get("not_registered") or [])
+
+    # EXPLAIN first: it loads the vector library in this session, so the SHOW below
+    # sees pgvector's hnsw.ef_search setting.
+    snapshot["explain"] = {
+        key: await _explain(db, user_id, conversation_id, top_k)
+        for key, top_k in _EXPLAIN_LIMITS.items()
+    }
+    snapshot["explain"]["uses_hnsw"] = any(
+        name in snapshot["explain"][key] for key in _EXPLAIN_LIMITS for name in HNSW_INDEX_NAMES
+    )
+    snapshot["hnsw_ef_search"] = await _scalar_or_error(db, "SHOW hnsw.ef_search")
+    snapshot["pgvector_version"] = await _scalar_or_error(
+        db, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+    )
+    snapshot["document_count"] = (
+        await db.execute(
+            select(func.count()).select_from(Document).where(Document.conversation_id == conversation_id)
+        )
+    ).scalar_one()
+    snapshot["chunk_count"] = (
+        await db.execute(
+            select(func.count())
+            .select_from(DocumentChunk)
+            .where(DocumentChunk.conversation_id == conversation_id)
+        )
+    ).scalar_one()
+
+    snapshot["golden_sha256"] = file_sha256(golden_path)
+    snapshot["golden_question_count"] = _golden_question_count(golden_path)
+    snapshot["manifest_sha256"] = file_sha256(manifest_path)
+    snapshot["corpus_sha256"] = manifest["corpus_sha256"]
+    snapshot["cli_args"] = args
+    return redact_secrets(snapshot)
 
 
 def git_sha() -> str:

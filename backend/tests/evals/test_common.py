@@ -1,4 +1,5 @@
-"""Tests for evals.common: bootstrap, load_manifest, results_path, exit codes (spec test 6)."""
+"""Tests for evals.common: bootstrap, load_manifest, results_path, exit codes,
+verify_manifest and config_snapshot (spec tests 6, 7, 8)."""
 import asyncio
 import json
 import os
@@ -326,3 +327,168 @@ async def test_verify_manifest_empty_or_invalid(db):
     ]
     errors = await common.verify_manifest(db, _manifest(user_id="not-a-uuid"))
     assert len(errors) == 1 and "invalid id" in errors[0]
+
+
+# ── config_snapshot (test 7, DB-backed) ────────────────────────────────────
+
+SNAPSHOT_KEYS = {
+    # req 74
+    "timestamp_utc", "git_sha", "git_dirty", "python_version", "langsmith_version",
+    # req 75
+    "HYBRID_SEARCH_ALPHA", "RERANK_ENABLED", "ROUTER_MODEL", "PLANNER_MODEL",
+    "TOOL_SELECTOR_MODEL", "SYNTHESIZER_MODEL", "embedding_model", "smoke",
+    # req 76
+    "hnsw_ef_search", "pgvector_version", "document_count", "chunk_count",
+    # req 77
+    "explain",
+    # req 78
+    "golden_sha256", "golden_question_count", "manifest_sha256", "corpus_sha256",
+    # plan A4
+    "runner", "cli_args",
+}
+
+
+@pytest.fixture
+def secret_settings(monkeypatch):
+    """Sentinel values for every secret setting; returns them for leak checks."""
+    sentinels = {name: f"SENTINEL-{name}-a1b2c3" for name in common.SECRET_SETTINGS}
+    for name, value in sentinels.items():
+        monkeypatch.setattr(settings, name, value)
+    return sentinels
+
+
+async def _snapshot_inputs(db, user, tmp_path):
+    _, _, manifest = await _seed_corpus(db, user, n_docs=2, chunks_per_doc=3)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    golden_path = tmp_path / "v1.jsonl"
+    golden_path.write_text('{"id": "q001"}\n{"id": "q002"}\n\n{"id": "q003"}\n', encoding="utf-8")
+    return manifest, manifest_path, golden_path
+
+
+async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path, secret_settings):
+    manifest, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    snap = await common.config_snapshot(
+        db,
+        runner="retrieval",
+        cli_args={"golden": golden_path, "smoke": True, "no_trace": False},
+        golden_path=golden_path,
+        manifest_path=manifest_path,
+    )
+    assert SNAPSHOT_KEYS <= set(snap)
+    assert "live_tools" not in snap and "model" not in snap
+    assert snap["runner"] == "retrieval"
+    assert snap["smoke"] is True
+    assert snap["embedding_model"] == "text-embedding-3-small"
+    assert snap["HYBRID_SEARCH_ALPHA"] == settings.HYBRID_SEARCH_ALPHA
+    assert snap["RERANK_ENABLED"] == settings.RERANK_ENABLED
+    assert snap["document_count"] == 2
+    assert snap["chunk_count"] == 6
+    assert snap["golden_question_count"] == 3
+    assert snap["golden_sha256"] == common.file_sha256(golden_path)
+    assert snap["manifest_sha256"] == common.file_sha256(manifest_path)
+    assert snap["corpus_sha256"] == manifest["corpus_sha256"]
+    assert isinstance(snap["git_dirty"], (bool, type(None)))
+    assert snap["langsmith_version"] == "0.16.8"
+    assert snap["pgvector_version"] and not str(snap["pgvector_version"]).startswith("error")
+    assert snap["hnsw_ef_search"] is not None
+    assert snap["cli_args"]["golden"] == golden_path.as_posix()
+    # The whole snapshot is JSON-serialisable.
+    json.dumps(snap)
+
+
+async def test_config_snapshot_explain(db, test_user, tmp_path, secret_settings):
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    explain = snap["explain"]
+    assert set(explain) == {"top_k_5", "top_k_50", "uses_hnsw"}
+    # Plain EXPLAIN text of a LIMIT query (the LIMIT values are covered by
+    # test_vector_statement_mirrors_retrieval_limit).
+    assert explain["top_k_5"].startswith("Limit") and explain["top_k_50"].startswith("Limit")
+    assert "ANALYZE" not in explain["top_k_5"] and "actual time" not in explain["top_k_5"]
+    # The test schema comes from create_all, so the HNSW index does not exist (F22).
+    assert explain["uses_hnsw"] is False
+    # The 1536-float literal is not stored.
+    assert "0.0,0.0,0.0" not in explain["top_k_5"]
+
+
+def test_vector_statement_mirrors_retrieval_limit():
+    stmt = common.vector_statement(uuid.uuid4(), uuid.uuid4(), 5)
+    assert stmt._limit_clause.value == 15
+    assert common.vector_statement(uuid.uuid4(), uuid.uuid4(), 50)._limit_clause.value == 150
+
+
+async def test_config_snapshot_answers_tool_fields(db, test_user, tmp_path, secret_settings):
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    cli_args = {
+        "model": "gpt-4o",
+        "judge_model": "gpt-4o",
+        "live_tools": True,
+        "smoke": False,
+        "stubbed_tools": {"document_finder"},
+        "not_registered": ["news_fetch"],
+    }
+    snap = await common.config_snapshot(
+        db, runner="answers", cli_args=cli_args, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert snap["model"] == "gpt-4o" and snap["judge_model"] == "gpt-4o"
+    assert snap["live_tools"] is True
+    assert snap["stubbed_tools"] == ["document_finder"]
+    assert snap["not_registered"] == ["news_fetch"]
+    assert snap["smoke"] is False
+
+
+async def test_config_snapshot_contains_no_secrets(db, test_user, tmp_path, secret_settings):
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    # A secret value smuggled in through the CLI args must be redacted too.
+    leaky_args = {
+        "ls_project": secret_settings["LANGSMITH_API_KEY"],
+        "note": f"db={secret_settings['DATABASE_URL']}",
+    }
+    for runner in ("retrieval", "answers"):
+        snap = await common.config_snapshot(
+            db, runner=runner, cli_args=leaky_args, golden_path=golden_path, manifest_path=manifest_path
+        )
+        dumped = json.dumps(snap)
+        for value in secret_settings.values():
+            assert value not in dumped
+        assert snap["cli_args"]["ls_project"] == common.REDACTED
+        assert snap["cli_args"]["note"] == f"db={common.REDACTED}"
+
+
+async def test_config_snapshot_missing_golden_and_bad_runner(db, test_user, tmp_path):
+    _, manifest_path, _ = await _snapshot_inputs(db, test_user, tmp_path)
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=tmp_path / "nope.jsonl", manifest_path=manifest_path
+    )
+    assert snap["golden_sha256"] is None and snap["golden_question_count"] is None
+    with pytest.raises(ValueError):
+        await common.config_snapshot(
+            db, runner="bogus", cli_args={}, golden_path=tmp_path, manifest_path=manifest_path
+        )
+
+
+async def test_config_snapshot_records_ef_search_error_and_continues(db, test_user, tmp_path, monkeypatch):
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    real = common._scalar_or_error
+
+    async def broken_show(session, sql):
+        if sql.startswith("SHOW"):
+            sql = "SHOW no_such_extension.no_such_setting"
+        return await real(session, sql)
+
+    monkeypatch.setattr(common, "_scalar_or_error", broken_show)
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert str(snap["hnsw_ef_search"]).startswith("error:")
+    # The failed SHOW ran in a savepoint, so the later queries still worked.
+    assert snap["document_count"] == 2
+
+
+def test_redact_secrets_walks_nested_values(secret_settings):
+    key = secret_settings["OPENAI_API_KEY"]
+    out = common.redact_secrets({"a": [f"x{key}y", ("t", key)], "b": 3, key: None})
+    assert out == {"a": [f"x{common.REDACTED}y", ["t", common.REDACTED]], "b": 3, common.REDACTED: None}
