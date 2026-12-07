@@ -11,9 +11,13 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 # ── Exit codes (spec req 2) ────────────────────────────────────────────────
 EXIT_OK = 0  # success
@@ -98,6 +102,68 @@ def load_manifest(path: str | Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
     if manifest["version"] != 1:
         fail(f"manifest {path} has unsupported version {manifest['version']!r}")
     return manifest
+
+
+async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[str]:
+    """Check that the database still holds the seeded corpus the manifest describes.
+
+    Returns one message per problem; an empty list means the DB matches. Runners
+    exit 2 on any problem, before making an OpenAI call (spec edge case "manifest
+    missing, or DB does not match it"). Per manifest document it checks that the
+    row exists in the manifest's user and conversation, has status ``ready``, has
+    ``chunk_count`` equal to the manifest's count, and has exactly that many chunk
+    rows in the manifest conversation.
+    """
+    from sqlalchemy import func, select
+
+    from app.models.document import Document, DocumentChunk, DocumentStatus
+
+    documents = manifest.get("documents") or {}
+    chunk_counts = manifest.get("chunk_counts") or {}
+    if not documents:
+        return ["manifest lists no documents"]
+    errors: list[str] = []
+    if set(documents) != set(chunk_counts):
+        errors.append("manifest documents and chunk_counts list different filenames")
+
+    try:
+        user_id = uuid.UUID(str(manifest["user_id"]))
+        conversation_id = uuid.UUID(str(manifest["conversation_id"]))
+        doc_ids = {name: uuid.UUID(str(doc_id)) for name, doc_id in documents.items()}
+    except (KeyError, ValueError) as exc:
+        return errors + [f"manifest has an invalid id: {exc}"]
+
+    rows = await db.execute(select(Document).where(Document.id.in_(list(doc_ids.values()))))
+    found = {doc.id: doc for doc in rows.scalars()}
+    count_rows = await db.execute(
+        select(DocumentChunk.document_id, func.count())
+        .where(
+            DocumentChunk.document_id.in_(list(doc_ids.values())),
+            DocumentChunk.conversation_id == conversation_id,
+            DocumentChunk.user_id == user_id,
+        )
+        .group_by(DocumentChunk.document_id)
+    )
+    actual_counts = {doc_id: n for doc_id, n in count_rows.all()}
+
+    for name in sorted(doc_ids):
+        doc_id = doc_ids[name]
+        doc = found.get(doc_id)
+        if doc is None:
+            errors.append(f"{name}: document {doc_id} not found")
+            continue
+        if doc.user_id != user_id or doc.conversation_id != conversation_id:
+            errors.append(f"{name}: document {doc_id} is not in the manifest user/conversation")
+        if doc.status != DocumentStatus.ready:
+            status = getattr(doc.status, "value", doc.status)
+            errors.append(f"{name}: status is {status}, expected ready")
+        expected = chunk_counts.get(name)
+        if doc.chunk_count != expected:
+            errors.append(f"{name}: chunk_count is {doc.chunk_count}, manifest says {expected}")
+        actual = actual_counts.get(doc_id, 0)
+        if actual != expected:
+            errors.append(f"{name}: {actual} chunk rows in the conversation, manifest says {expected}")
+    return errors
 
 
 def git_sha() -> str:

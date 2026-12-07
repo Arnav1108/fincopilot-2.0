@@ -3,14 +3,18 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import delete
 
 import evals
 from app.config import settings
+from app.models.conversation import Conversation
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from evals import common
 
 BACKEND_DIR = Path(evals.__file__).resolve().parent.parent
@@ -220,3 +224,105 @@ def test_results_path_default_sha_is_real_git_sha(tmp_path):
     sha7 = stem.name.rsplit("-", 1)[1]
     full = common.git_sha()
     assert sha7 == (full[:7] if full != "unknown" else "unknown")
+
+
+# ── verify_manifest (test 8, DB-backed) ────────────────────────────────────
+
+async def _seed_corpus(db, user, n_docs=2, chunks_per_doc=2):
+    """One conversation with ``n_docs`` ready documents of ``chunks_per_doc`` chunks each."""
+    conv = Conversation(user_id=user.id, title="verify_manifest test")
+    db.add(conv)
+    await db.commit()
+    docs = {}
+    for d in range(n_docs):
+        doc = Document(
+            user_id=user.id,
+            conversation_id=conv.id,
+            filename=f"DOC{d}_10-K_2024-09-28.htm",
+            doc_type=DocumentType.filing_10k,
+            status=DocumentStatus.ready,
+            chunk_count=chunks_per_doc,
+        )
+        db.add(doc)
+        await db.commit()
+        for i in range(chunks_per_doc):
+            db.add(DocumentChunk(
+                document_id=doc.id,
+                user_id=user.id,
+                conversation_id=conv.id,
+                chunk_index=i,
+                content=f"doc {d} chunk {i}",
+            ))
+        await db.commit()
+        docs[doc.filename] = doc
+    manifest = _manifest(
+        user_id=str(user.id),
+        conversation_id=str(conv.id),
+        documents={name: str(doc.id) for name, doc in docs.items()},
+        chunk_counts={name: chunks_per_doc for name in docs},
+    )
+    return conv, docs, manifest
+
+
+async def test_verify_manifest_matching_db(db, test_user):
+    _, _, manifest = await _seed_corpus(db, test_user)
+    assert await common.verify_manifest(db, manifest) == []
+
+
+async def test_verify_manifest_missing_document(db, test_user):
+    _, _, manifest = await _seed_corpus(db, test_user)
+    manifest["documents"]["GONE_10-Q_2024-12-28.htm"] = str(uuid.uuid4())
+    manifest["chunk_counts"]["GONE_10-Q_2024-12-28.htm"] = 3
+    errors = await common.verify_manifest(db, manifest)
+    assert len(errors) == 1
+    assert "GONE_10-Q_2024-12-28.htm" in errors[0] and "not found" in errors[0]
+
+
+async def test_verify_manifest_status_not_ready(db, test_user):
+    _, docs, manifest = await _seed_corpus(db, test_user)
+    doc = docs["DOC1_10-K_2024-09-28.htm"]
+    doc.status = DocumentStatus.failed
+    await db.commit()
+    errors = await common.verify_manifest(db, manifest)
+    assert len(errors) == 1
+    assert "DOC1_10-K_2024-09-28.htm" in errors[0] and "failed" in errors[0]
+
+
+async def test_verify_manifest_chunk_count_mismatch(db, test_user):
+    _, _, manifest = await _seed_corpus(db, test_user)
+    manifest["chunk_counts"]["DOC0_10-K_2024-09-28.htm"] = 3
+    errors = await common.verify_manifest(db, manifest)
+    # Both the recorded chunk_count and the chunk-row count disagree with the manifest.
+    assert len(errors) == 2
+    assert all("DOC0_10-K_2024-09-28.htm" in e for e in errors)
+
+
+async def test_verify_manifest_chunk_rows_differ_from_chunk_count(db, test_user):
+    _, docs, manifest = await _seed_corpus(db, test_user)
+    doc = docs["DOC0_10-K_2024-09-28.htm"]
+    await db.execute(
+        delete(DocumentChunk).where(DocumentChunk.document_id == doc.id, DocumentChunk.chunk_index == 0)
+    )
+    await db.commit()
+    errors = await common.verify_manifest(db, manifest)
+    assert errors == ["DOC0_10-K_2024-09-28.htm: 1 chunk rows in the conversation, manifest says 2"]
+
+
+async def test_verify_manifest_document_in_other_conversation(db, test_user):
+    _, docs, manifest = await _seed_corpus(db, test_user)
+    other = Conversation(user_id=test_user.id, title="other")
+    db.add(other)
+    await db.commit()
+    manifest["conversation_id"] = str(other.id)
+    errors = await common.verify_manifest(db, manifest)
+    # Each document is outside the conversation, and none of its chunks are in it.
+    assert len(errors) == 4
+    assert any("not in the manifest user/conversation" in e for e in errors)
+
+
+async def test_verify_manifest_empty_or_invalid(db):
+    assert await common.verify_manifest(db, _manifest(documents={}, chunk_counts={})) == [
+        "manifest lists no documents"
+    ]
+    errors = await common.verify_manifest(db, _manifest(user_id="not-a-uuid"))
+    assert len(errors) == 1 and "invalid id" in errors[0]
