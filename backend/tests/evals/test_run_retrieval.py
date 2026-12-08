@@ -1,0 +1,323 @@
+"""Tests for evals.run_retrieval (spec tests 9, 11).
+
+DB-backed against ``fincopilot_test`` through the root conftest (plan A2). Query
+embeddings are mocked as in ``test_retrieval_service.py``: every chunk gets a one-hot
+embedding, and each golden question's query embedding points at its evidence chunks.
+"""
+import argparse
+import json
+import math
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.config import settings
+from app.models.conversation import Conversation
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.user import User
+from app.services.retrieval import retrieval_service
+from evals import run_retrieval
+
+_base, _ = settings.DATABASE_URL.rsplit("/", 1)
+TEST_URL = f"{_base}/fincopilot_test"
+
+N_DOCS = 3
+CHUNKS_PER_DOC = 10
+DIMS = 1536
+
+# Evidence quotes planted in specific chunks: (doc index, chunk index) -> quote.
+QUOTES = {
+    (0, 3): "Total net sales were 391,035 million dollars for the fiscal year ended September",
+    (1, 7): "Microsoft cloud revenue increased to 135 billion driven by Azure growth this year",
+    (2, 5): "Risk factors include supply chain disruption affecting chip manufacturing capacity",
+}
+FILENAMES = ["AAPL_10-K_2024-09-28.htm", "MSFT_10-K_2024-06-30.htm", "NVDA_10-K_2025-01-26.htm"]
+
+
+def _one_hot(index: int) -> list[float]:
+    vec = [0.0] * DIMS
+    vec[index] = 1.0
+    return vec
+
+
+def _towards(*indices: int) -> list[float]:
+    vec = [0.0] * DIMS
+    for i in indices:
+        vec[i] = 1.0 / math.sqrt(len(indices))
+    return vec
+
+
+def _slot(doc: int, chunk: int) -> int:
+    return doc * CHUNKS_PER_DOC + chunk
+
+
+GOLDEN = [
+    {
+        "id": "q001", "question": "What were Apple total net sales?", "category": "figure_text",
+        "answerable": True,
+        "evidence": [{"document": FILENAMES[0], "answer_quote": QUOTES[(0, 3)], "answer_pages": None}],
+        "reference_answer": "391,035 million", "key_figures": [],
+    },
+    {
+        "id": "q002", "question": "Compare Apple net sales with Microsoft cloud revenue.",
+        "category": "cross_company", "answerable": True,
+        "evidence": [
+            {"document": FILENAMES[0], "answer_quote": QUOTES[(0, 3)], "answer_pages": None},
+            {"document": FILENAMES[1], "answer_quote": QUOTES[(1, 7)], "answer_pages": None},
+        ],
+        "reference_answer": "...", "key_figures": [],
+    },
+    {
+        "id": "q003", "question": "What supply chain risks does Nvidia describe?", "category": "narrative",
+        "answerable": True,
+        "evidence": [{"document": FILENAMES[2], "answer_quote": QUOTES[(2, 5)], "answer_pages": None}],
+        "reference_answer": "...", "key_figures": [],
+    },
+    {
+        "id": "q004", "question": "What is Apple's dividend policy for 2031?", "category": "unanswerable",
+        "answerable": False, "evidence": [], "reference_answer": "Not in the filings.", "key_figures": [],
+    },
+]
+
+# Query text -> mocked query embedding.
+QUERY_VECTORS = {
+    GOLDEN[0]["question"]: _one_hot(_slot(0, 3)),
+    GOLDEN[1]["question"]: _towards(_slot(0, 3), _slot(1, 7)),
+    GOLDEN[2]["question"]: _one_hot(_slot(2, 5)),
+}
+
+
+@pytest.fixture
+async def session_factory():
+    engine = create_async_engine(TEST_URL, poolclass=NullPool)
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def corpus(session_factory, tmp_path):
+    """3 ready documents x 10 chunks in one conversation, plus manifest and golden files."""
+    async with session_factory() as db:
+        user = User(clerk_user_id=f"test_{uuid.uuid4()}")
+        db.add(user)
+        await db.commit()
+        conv = Conversation(user_id=user.id, title="run_retrieval test")
+        db.add(conv)
+        await db.commit()
+        documents = {}
+        for d, name in enumerate(FILENAMES):
+            doc = Document(
+                user_id=user.id, conversation_id=conv.id, filename=name,
+                doc_type=DocumentType.filing_10k, status=DocumentStatus.ready, chunk_count=CHUNKS_PER_DOC,
+            )
+            db.add(doc)
+            await db.commit()
+            documents[name] = doc.id
+            for c in range(CHUNKS_PER_DOC):
+                content = QUOTES.get((d, c), f"Filler paragraph {d} {c} about unrelated accounting policy text.")
+                db.add(DocumentChunk(
+                    document_id=doc.id, user_id=user.id, conversation_id=conv.id,
+                    chunk_index=c, content=content, embedding=_one_hot(_slot(d, c)),
+                ))
+            await db.commit()
+        user_id, conv_id = user.id, conv.id
+
+    manifest = {
+        "version": 1, "corpus_sha256": "0" * 64, "clerk_user_id": "eval:test",
+        "user_id": str(user_id), "conversation_id": str(conv_id), "seeded_at": "2026-12-09T00:00:00Z",
+        "documents": {name: str(i) for name, i in documents.items()},
+        "chunk_counts": {name: CHUNKS_PER_DOC for name in documents},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    golden_path = tmp_path / "golden.jsonl"
+    golden_path.write_text("".join(json.dumps(q) + "\n" for q in GOLDEN), encoding="utf-8")
+    yield {"manifest": manifest, "manifest_path": manifest_path, "golden_path": golden_path,
+           "documents": documents, "user_id": user_id, "conversation_id": conv_id}
+
+    async with session_factory() as db:
+        await db.execute(delete(User).where(User.id == user_id))
+        await db.commit()
+
+
+def _mock_openai():
+    async def create(model, input):  # noqa: A002 - mirrors the OpenAI signature
+        response = MagicMock()
+        response.data = [MagicMock(embedding=QUERY_VECTORS.get(input[0], _one_hot(DIMS - 1)))]
+        return response
+
+    client = MagicMock()
+    client.embeddings.create = AsyncMock(side_effect=create)
+    return client
+
+
+@pytest.fixture
+def openai_mock():
+    with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=_mock_openai()) as m:
+        yield m
+
+
+@pytest.fixture
+def spy(monkeypatch):
+    """Records every retrieve call's (query, kwargs) and forwards to the real method."""
+    calls: list[tuple[str, dict]] = []
+    original = retrieval_service.retrieve
+
+    async def wrapper(db, user_id, conversation_id, query, *args, **kwargs):
+        calls.append((query, {**kwargs, "_positional": args}))
+        return await original(db, user_id, conversation_id, query, *args, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "retrieve", wrapper)
+    monkeypatch.setattr(run_retrieval, "_sleep", AsyncMock())
+    return calls
+
+
+def _args(corpus, tmp_path, **overrides):
+    ns = run_retrieval.build_parser().parse_args([
+        "--golden", str(corpus["golden_path"]), "--manifest", str(corpus["manifest_path"]),
+        "--out", str(tmp_path / "results"),
+    ])
+    for key, value in overrides.items():
+        setattr(ns, key, value)
+    return ns
+
+
+def _only_json(tmp_path) -> dict:
+    files = sorted((tmp_path / "results").glob("retrieval-*.json"))
+    assert len(files) == 1, files
+    return json.loads(files[0].read_text(encoding="utf-8"))
+
+
+# ── test 9 (k=5 parts) ─────────────────────────────────────────────────────
+
+async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    code = await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert code == 0
+    out = _only_json(tmp_path)
+
+    assert out["kind"] == "retrieval" and out["schema_version"] == 1 and out["mode"] == "golden"
+    uuid.UUID(out["run_id"])
+    assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
+    summary = out["summary"]
+    assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
+    assert set(summary["headline_k5"]) == {"hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit"}
+    assert summary["headline_k5"]["hit"] == 1.0
+    assert summary["headline_k5"]["doc_matched_hit"] == 1.0
+    assert out["skipped_unanswerable"] == {"count": 1, "ids": ["q004"]}
+    assert set(out["by_category"]) == {"figure_text", "cross_company", "narrative"}
+    assert out["by_category"]["cross_company"]["n"] == 1
+    assert out["by_category"]["cross_company"]["headline_k5"]["hit"] == 1.0
+
+    by_id = {q["id"]: q for q in out["questions"]}
+    assert set(by_id) == {"q001", "q002", "q003"}  # unanswerable never scored
+    q1 = by_id["q001"]
+    assert q1["error"] is None
+    assert q1["k5"]["first_ranks"] == [1] and q1["k5"]["hit"] == 1 and q1["k5"]["mrr"] == 1.0
+    assert q1["k5"]["ndcg"] == 1.0 and q1["k5"]["any_hit"] == 1
+    assert len(q1["k5"]["returned"]) == 5
+    top = q1["k5"]["returned"][0]
+    assert set(top) == {"chunk_id", "document_id", "score", "relevant_to"}
+    assert top["relevant_to"] == [0]
+    assert top["document_id"] == str(corpus["documents"][FILENAMES[0]])
+    assert sorted(by_id["q002"]["k5"]["first_ranks"]) == [1, 2]
+
+    # No chunk content is ever written to results (spec req 48).
+    text = json.dumps(out)
+    assert not any(quote in text for quote in QUOTES.values())
+    assert "Filler paragraph" not in text
+    assert "hit@5" in capsys.readouterr().out
+
+
+async def test_unanswerable_never_sent_to_retrieve(session_factory, corpus, openai_mock, spy, tmp_path):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    queries = [q for q, _ in spy]
+    assert GOLDEN[3]["question"] not in queries
+    k5 = [(q, kw) for q, kw in spy if kw.get("top_k") == 5]
+    assert sorted(q for q, _ in k5) == sorted(g["question"] for g in GOLDEN[:3])
+    for _, kw in k5:
+        assert "doc_ids" not in kw and "return_trace" not in kw and kw["_positional"] == ()
+
+
+async def test_manifest_mismatch_exits_2_before_any_openai_call(
+    session_factory, corpus, openai_mock, spy, tmp_path
+):
+    manifest = dict(corpus["manifest"])
+    manifest["chunk_counts"] = {name: CHUNKS_PER_DOC + 1 for name in manifest["chunk_counts"]}
+    corpus["manifest_path"].write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert exc.value.code == 2
+    assert spy == []
+    openai_mock.assert_not_called()
+
+
+def test_missing_golden_exits_2(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        run_retrieval.load_golden(tmp_path / "nope.jsonl")
+    assert exc.value.code == 2
+
+
+def test_relevant_sets_collapse_duplicates():
+    a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    quote = QUOTES[(0, 3)]
+    from evals.metrics import normalise
+
+    chunks = [(a, uuid.uuid4(), normalise(quote)), (b, uuid.uuid4(), normalise("x " + quote)), (c, uuid.uuid4(), "zzz")]
+    assert run_retrieval.relevant_sets([{"answer_quote": quote}], chunks) == [{a, b}]
+
+
+# ── test 11 ────────────────────────────────────────────────────────────────
+
+async def test_retrieve_error_is_retried_recorded_and_exits_1(
+    session_factory, corpus, openai_mock, tmp_path, monkeypatch
+):
+    original = retrieval_service.retrieve
+    attempts: list[str] = []
+
+    async def flaky(db, user_id, conversation_id, query, *args, **kwargs):
+        if query == GOLDEN[0]["question"]:
+            attempts.append(query)
+            raise RuntimeError("openai exploded")
+        return await original(db, user_id, conversation_id, query, *args, **kwargs)
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(retrieval_service, "retrieve", flaky)
+    monkeypatch.setattr(run_retrieval, "_sleep", sleep)
+
+    code = await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert code == 1
+    assert len(attempts) == 1 + run_retrieval.RETRIES  # first try plus 3 retries
+    assert [c.args for c in sleep.await_args_list] == [(2.0,)] * run_retrieval.RETRIES
+
+    out = _only_json(tmp_path)
+    assert out["summary"]["complete"] is False and out["summary"]["n_errors"] == 1
+    by_id = {q["id"]: q for q in out["questions"]}
+    assert by_id["q001"]["error"] == "RuntimeError: openai exploded"
+    assert by_id["q001"]["k5"] is None
+    # The other questions still ran, and the errored one is excluded from the means.
+    assert by_id["q002"]["error"] is None and by_id["q003"]["error"] is None
+    assert out["by_category"]["figure_text"]["n"] == 0
+    assert out["by_category"]["figure_text"]["n_errors"] == 1
+    assert out["summary"]["headline_k5"]["hit"] == 1.0
+
+
+async def test_retrieve_recovers_after_one_failure(session_factory, corpus, openai_mock, tmp_path, monkeypatch):
+    original = retrieval_service.retrieve
+    failed: list[str] = []
+
+    async def once(db, user_id, conversation_id, query, *args, **kwargs):
+        if query not in failed:
+            failed.append(query)
+            raise RuntimeError("transient")
+        return await original(db, user_id, conversation_id, query, *args, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "retrieve", once)
+    monkeypatch.setattr(run_retrieval, "_sleep", AsyncMock())
+    code = await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert code == 0
+    assert _only_json(tmp_path)["summary"]["complete"] is True

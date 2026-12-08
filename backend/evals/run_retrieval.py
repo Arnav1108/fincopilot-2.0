@@ -1,0 +1,296 @@
+"""Retrieval eval: score ``RetrievalService.retrieve`` over the golden set (spec reqs 42-50).
+
+Run from ``backend/`` as ``python -m evals.run_retrieval``. Only ``app.config`` may be
+imported before ``bootstrap()`` (spec req 3), so every other ``app.*`` import happens
+inside the functions below.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import structlog
+
+from evals import metrics
+from evals.common import (
+    DEFAULT_MANIFEST_PATH,
+    EXIT_FAILURE,
+    EXIT_OK,
+    bootstrap,
+    config_snapshot,
+    fail,
+    load_manifest,
+    redact_secrets,
+    results_path,
+    verify_manifest,
+)
+
+log = structlog.get_logger("evals.run_retrieval")
+
+DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+HEADLINE_K = 5
+SCHEMA_VERSION = 1
+# A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
+RETRIES = 3
+RETRY_DELAY_S = 2.0
+_sleep = asyncio.sleep  # module-level so tests can skip the back-off
+
+HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
+
+
+# ── Inputs ─────────────────────────────────────────────────────────────────
+
+def load_golden(path: str | Path) -> list[dict[str, Any]]:
+    """Read a golden ``.jsonl`` file. Exits 2 if it is missing or not valid JSON lines.
+
+    Schema checks belong to ``python -m evals.golden.validate``; the runner only needs
+    each line's ``id``, ``question``, ``category``, ``answerable`` and ``evidence``.
+    """
+    path = Path(path)
+    if not path.is_file():
+        fail(f"golden file not found: {path}")
+    questions: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        fail(f"golden file unreadable: {path}: {exc}")
+    for lineno, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail(f"{path}:{lineno}: invalid JSON ({exc}); run python -m evals.golden.validate")
+        missing = [k for k in ("id", "question", "category", "answerable", "evidence") if k not in item]
+        if missing:
+            fail(f"{path}:{lineno}: missing {', '.join(missing)}; run python -m evals.golden.validate")
+        questions.append(item)
+    if not questions:
+        fail(f"golden file has no questions: {path}")
+    return questions
+
+
+async def load_chunks(db: Any, conversation_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID, str]]:
+    """Every ``(chunk_id, document_id, normalised content)`` of the manifest conversation."""
+    from sqlalchemy import select
+
+    from app.models.document import DocumentChunk
+
+    rows = await db.execute(
+        select(DocumentChunk.id, DocumentChunk.document_id, DocumentChunk.content).where(
+            DocumentChunk.conversation_id == conversation_id
+        )
+    )
+    return [(cid, did, metrics.normalise(content or "")) for cid, did, content in rows.all()]
+
+
+def relevant_sets(
+    evidence: list[dict[str, Any]], chunks: list[tuple[uuid.UUID, uuid.UUID, str]]
+) -> list[set[uuid.UUID]]:
+    """Chunk ids relevant to each evidence item (spec reqs 34, 42)."""
+    sets: list[set[uuid.UUID]] = []
+    for item in evidence:
+        windows = metrics.quote_windows(item["answer_quote"])
+        sets.append({cid for cid, _, text in chunks if metrics.matches_windows(text, windows)})
+    return sets
+
+
+# ── retrieve with retries ──────────────────────────────────────────────────
+
+class RetrieveFailed(Exception):
+    """``retrieve`` still raised after every retry."""
+
+
+def _error_text(exc: BaseException) -> str:
+    """First line of an error, at most 300 characters, with secrets redacted."""
+    text = f"{type(exc).__name__}: {exc}".split("\n", 1)[0][:300]
+    return redact_secrets(text)
+
+
+async def call_retrieve(
+    session_factory: Any,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    query: str,
+    *,
+    top_k: int,
+    doc_ids: list[uuid.UUID] | None = None,
+    return_trace: bool = False,
+) -> Any:
+    """``retrieval_service.retrieve`` in a fresh session, retried up to 3 times 2 s apart."""
+    from app.services.retrieval import retrieval_service
+
+    kwargs: dict[str, Any] = {"top_k": top_k}
+    if doc_ids is not None:
+        kwargs["doc_ids"] = doc_ids
+    if return_trace:
+        kwargs["return_trace"] = True
+    last: BaseException | None = None
+    for attempt in range(1 + RETRIES):
+        if attempt:
+            await _sleep(RETRY_DELAY_S)
+        try:
+            async with session_factory() as db:
+                return await retrieval_service.retrieve(db, user_id, conversation_id, query, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - recorded per question (spec edge case)
+            last = exc
+    raise RetrieveFailed(_error_text(last)) from last
+
+
+# ── Scoring ────────────────────────────────────────────────────────────────
+
+def score_k5(
+    results: list[Any], sets: list[set[uuid.UUID]], evidence_doc_ids: list[uuid.UUID | None]
+) -> dict[str, Any]:
+    """Headline metrics for one ``top_k=5`` call (spec reqs 36-40, 43)."""
+    ids = [r.chunk_id for r in results]
+    scored = metrics.score_at_k(ids, sets, HEADLINE_K)
+    scored["doc_matched_hit"] = metrics.doc_matched_hit_at_k(
+        [(r.chunk_id, r.document_id) for r in results], sets, evidence_doc_ids, HEADLINE_K
+    )
+    scored["returned"] = [
+        {
+            "chunk_id": str(r.chunk_id),
+            "document_id": str(r.document_id),
+            "score": float(r.similarity_score),
+            "relevant_to": [i for i, s in enumerate(sets) if r.chunk_id in s],
+        }
+        for r in results
+    ]
+    return scored
+
+
+# ── Output ─────────────────────────────────────────────────────────────────
+
+def summarise(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``headline_k5`` overall and per category (spec reqs 41, 48)."""
+    flat = [
+        {"category": r["category"], "error": r["error"], **{k: (r["k5"] or {}).get(k) for k in HEADLINE_KEYS}}
+        for r in records
+    ]
+    agg = metrics.aggregate(flat, HEADLINE_KEYS)
+
+    def section(group: dict[str, Any]) -> dict[str, Any]:
+        return {"n": group["n"], "n_errors": group["n_errors"], "headline_k5": {k: group[k] for k in HEADLINE_KEYS}}
+
+    return section(agg["overall"]), {cat: section(g) for cat, g in agg["by_category"].items()}
+
+
+def print_headline(summary: dict[str, Any]) -> None:
+    print(f"answerable: {summary['n_answerable']}  errors: {summary['n_errors']}  complete: {summary['complete']}")
+    for key in HEADLINE_KEYS:
+        value = summary["headline_k5"][key]
+        label = f"{key}@5" + (" (diagnostic)" if key in ("any_hit", "doc_matched_hit") else "")
+        print(f"  {label:<28} {'n/a' if value is None else f'{value:.3f}'}")
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+# ── Golden mode ────────────────────────────────────────────────────────────
+
+async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
+    """Run the golden-set retrieval eval and write the results. Returns the exit code."""
+    manifest = load_manifest(args.manifest)
+    golden = load_golden(args.golden)
+    user_id = uuid.UUID(str(manifest["user_id"]))
+    conversation_id = uuid.UUID(str(manifest["conversation_id"]))
+    doc_ids = {name: uuid.UUID(str(i)) for name, i in manifest["documents"].items()}
+
+    async with session_factory() as db:
+        problems = await verify_manifest(db, manifest)
+        if problems:
+            for problem in problems:
+                print(f"  {problem}", file=sys.stderr)
+            fail("database does not match the manifest; reseed with python -m evals.seed_corpus seed --reset")
+        config = await config_snapshot(
+            db, runner="retrieval", cli_args=args, golden_path=args.golden, manifest_path=args.manifest
+        )
+        chunks = await load_chunks(db, conversation_id)
+
+    answerable = [q for q in golden if q["answerable"]]
+    skipped = [q["id"] for q in golden if not q["answerable"]]
+    run_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    log.info("eval_run_started", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=0.0)
+
+    records: list[dict[str, Any]] = []
+    for q in answerable:
+        sets = relevant_sets(q["evidence"], chunks)
+        evidence_doc_ids = [doc_ids.get(e["document"]) for e in q["evidence"]]
+        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None, "k5": None}
+        try:
+            results = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"], top_k=HEADLINE_K
+            )
+            record["k5"] = score_k5(results, sets, evidence_doc_ids)
+        except RetrieveFailed as exc:
+            record["error"] = str(exc)
+            log.error("eval_question_failed", id=q["id"], error=str(exc))
+        records.append(record)
+
+    overall, by_category = summarise(records)
+    n_errors = overall["n_errors"]
+    duration_s = round(time.perf_counter() - started, 3)
+    output = {
+        "kind": "retrieval",
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "mode": "golden",
+        "config": config,
+        "duration_s": duration_s,
+        "summary": {
+            "n_answerable": len(answerable),
+            "n_errors": n_errors,
+            "complete": n_errors == 0,
+            "headline_k5": overall["headline_k5"],
+        },
+        "skipped_unanswerable": {"count": len(skipped), "ids": skipped},
+        "by_category": by_category,
+        "questions": records,
+    }
+    stem = results_path("retrieval", out_dir=args.out, sha=config["git_sha"])
+    json_path = stem.with_suffix(".json")
+    write_json(json_path, output)
+    log.info("eval_run_completed", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=duration_s)
+    print_headline(output["summary"])
+    print(f"wrote {json_path}")
+    return EXIT_FAILURE if n_errors else EXIT_OK
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.run_retrieval", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_PATH, help="golden .jsonl file")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="seed manifest")
+    parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
+    parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
+    parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
+    return parser
+
+
+async def _main(args: argparse.Namespace) -> int:
+    from app.database import AsyncSessionFactory, engine
+
+    try:
+        return await run(args, session_factory=AsyncSessionFactory)
+    finally:
+        await engine.dispose()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
+    return asyncio.run(_main(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
