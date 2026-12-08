@@ -1,0 +1,221 @@
+"""Check a retrieval and an answers result file before they count as a smoke or baseline run.
+
+Run from ``backend/`` as::
+
+    python -m evals.check_results --retrieval PATH --answers PATH [--smoke] [--no-langsmith]
+
+Spec req 79e plus plan A9: both runs complete, every key of spec reqs 48 and 72
+present, every non-null rate or score within [0, 1], a LangSmith URL unless
+``--no-langsmith``, no ``partial`` run, and ``config.smoke`` equal to ``--smoke``.
+Exit 0 when every check passes, 1 when any fails (each one is printed), and 2 when a
+file is missing or unreadable.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail
+
+# ── Required keys ──────────────────────────────────────────────────────────
+
+# Config snapshot keys (spec reqs 74-78) shared by both runners.
+CONFIG_KEYS = (
+    "timestamp_utc", "git_sha", "git_dirty", "python_version", "langsmith_version",
+    "HYBRID_SEARCH_ALPHA", "RERANK_ENABLED", "ROUTER_MODEL", "PLANNER_MODEL", "TOOL_SELECTOR_MODEL",
+    "SYNTHESIZER_MODEL", "embedding_model", "smoke", "hnsw_ef_search", "pgvector_version",
+    "document_count", "chunk_count", "explain", "golden_sha256", "golden_question_count",
+    "manifest_sha256", "corpus_sha256",
+)
+ANSWERS_CONFIG_KEYS = ("model", "judge_model", "live_tools", "stubbed_tools")
+EXPLAIN_KEYS = ("top_k_5", "top_k_50", "uses_hnsw")
+
+# Retrieval (spec req 48).
+RETRIEVAL_TOP_KEYS = ("kind", "schema_version", "run_id", "mode", "config", "summary", "by_category", "questions")
+HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
+DIAGNOSTIC_RATE_KEYS = ("pool_recall", "vector_stage_coverage", "fts_stage_coverage", "merged_stage_coverage")
+DIAGNOSTIC_KEYS = DIAGNOSTIC_RATE_KEYS + ("ann_truncated_count",)
+K5_KEYS = ("first_ranks", "hit", "any_hit", "mrr", "ndcg", "returned")
+K5_RATE_KEYS = ("hit", "any_hit", "mrr", "ndcg", "evidence_coverage", "doc_matched_hit")
+RETURNED_KEYS = ("chunk_id", "document_id", "score", "relevant_to")
+K50_KEYS = ("first_ranks", "pool_recall", "stage_coverage", "ann_truncated", "counts")
+STAGES = ("vector", "fts", "merged")
+COUNT_KEYS = ("vector", "fts", "merged", "final")
+
+# Answers (spec reqs 63, 72).
+ANSWERS_TOP_KEYS = ("kind", "schema_version", "run_id", "config", "langsmith", "summary", "by_category", "examples")
+LANGSMITH_KEYS = ("dataset", "experiment_name", "url")
+ANSWER_RATE_KEYS = (
+    "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
+    "false_abstention_rate", "rag_used_rate_answerable", "routed_away_rate", "retrieval_empty_rate",
+    "retrieval_miss_rate", "retrieval_hit_rate", "retrieval_miss_rate_given_routed",
+)
+ANSWER_SUMMARY_KEYS = ("n", "n_errors", "complete") + ANSWER_RATE_KEYS + (
+    "router_override_hits", "filters_used_count", "stubbed_tool_calls", "live_tools",
+    "citations_out_of_range_total", "judge_errors",
+)
+EXAMPLE_KEYS = (
+    "id", "classification", "router_override_hit", "plan", "retrieval_queries", "filters_used",
+    "tools_called", "stubbed_tool_calls", "retrieval_outcome", "rag_used", "synth_chunks",
+    "final_output", "citations", "citations_out_of_range", "error", "latency_ms", "scores", "judge_raw",
+)
+SCORE_RATE_KEYS = ("figure_match", "figure_recall", "faithfulness", "abstention_correct")
+SCORE_KEYS = SCORE_RATE_KEYS + ("citations_out_of_range",)
+
+
+class Checker:
+    """Collects failed checks for one file."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.problems: list[str] = []
+
+    def add(self, message: str) -> None:
+        self.problems.append(f"{self.label}: {message}")
+
+    def keys(self, obj: Any, keys: tuple[str, ...], where: str) -> bool:
+        """Report each missing key; False when ``obj`` is not a dict at all."""
+        if not isinstance(obj, dict):
+            self.add(f"{where} is missing or not an object")
+            return False
+        for key in keys:
+            if key not in obj:
+                self.add(f"missing key {where}.{key}")
+        return True
+
+    def rates(self, obj: Any, keys: tuple[str, ...], where: str) -> None:
+        """Every non-null value of ``keys`` lies within [0, 1]."""
+        if not isinstance(obj, dict):
+            return
+        for key in keys:
+            value = obj.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                value = int(value)
+            if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+                self.add(f"{where}.{key} = {obj.get(key)!r} is outside [0, 1]")
+
+
+def _common(c: Checker, data: dict[str, Any], kind: str, smoke: bool, config_keys: tuple[str, ...]) -> None:
+    if data.get("kind") != kind:
+        c.add(f"kind is {data.get('kind')!r}, expected {kind!r}")
+    summary = data.get("summary")
+    if isinstance(summary, dict) and summary.get("complete") is not True:
+        c.add(f"summary.complete is {summary.get('complete')!r}, expected true")
+    if data.get("partial"):
+        c.add("partial is true: a --limit run is never a smoke or baseline run (plan A9)")
+    config = data.get("config")
+    if c.keys(config, config_keys, "config"):
+        c.keys(config.get("explain"), EXPLAIN_KEYS, "config.explain")
+        if config.get("smoke") is not smoke:
+            c.add(f"config.smoke is {config.get('smoke')!r} but --smoke is {smoke}")
+
+
+def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
+    """Checks for a ``run_retrieval`` JSON file (spec req 48)."""
+    c = Checker("retrieval")
+    if not c.keys(data, RETRIEVAL_TOP_KEYS, "file"):
+        return c.problems
+    _common(c, data, "retrieval", smoke, CONFIG_KEYS)
+
+    sections = [("summary", data["summary"])]
+    if isinstance(data["by_category"], dict):
+        sections += [(f"by_category.{cat}", sec) for cat, sec in data["by_category"].items()]
+    for where, section in sections:
+        if not c.keys(section, ("headline_k5", "diagnostic_k50"), where):
+            continue
+        if where == "summary":
+            c.keys(section, ("n_answerable", "n_errors", "complete"), where)
+        else:
+            c.keys(section, ("n",), where)
+        if "headline_k5" in section and c.keys(section["headline_k5"], HEADLINE_KEYS, f"{where}.headline_k5"):
+            c.rates(section["headline_k5"], HEADLINE_KEYS, f"{where}.headline_k5")
+        if "diagnostic_k50" in section and c.keys(
+            section["diagnostic_k50"], DIAGNOSTIC_KEYS, f"{where}.diagnostic_k50"
+        ):
+            c.rates(section["diagnostic_k50"], DIAGNOSTIC_RATE_KEYS, f"{where}.diagnostic_k50")
+
+    for i, q in enumerate(data["questions"] if isinstance(data["questions"], list) else []):
+        where = f"questions[{i}]"
+        if not c.keys(q, ("id", "category", "error", "k5", "k50"), where) or q.get("error"):
+            continue
+        if "k5" in q and c.keys(q["k5"], K5_KEYS, f"{where}.k5"):
+            c.rates(q["k5"], K5_RATE_KEYS, f"{where}.k5")
+            for j, item in enumerate(q["k5"].get("returned") or []):
+                c.keys(item, RETURNED_KEYS, f"{where}.k5.returned[{j}]")
+        if "k50" in q and c.keys(q["k50"], K50_KEYS, f"{where}.k50"):
+            c.rates(q["k50"], ("pool_recall",), f"{where}.k50")
+            coverage = q["k50"].get("stage_coverage")
+            if coverage is not None and c.keys(coverage, STAGES, f"{where}.k50.stage_coverage"):
+                c.rates(coverage, STAGES, f"{where}.k50.stage_coverage")
+            if q["k50"].get("counts") is not None:
+                c.keys(q["k50"]["counts"], COUNT_KEYS, f"{where}.k50.counts")
+    return c.problems
+
+
+def check_answers(data: Any, *, smoke: bool, no_langsmith: bool) -> list[str]:
+    """Checks for a ``run_answers`` JSON file (spec req 72)."""
+    c = Checker("answers")
+    if not c.keys(data, ANSWERS_TOP_KEYS, "file"):
+        return c.problems
+    _common(c, data, "answers", smoke, CONFIG_KEYS + ANSWERS_CONFIG_KEYS)
+
+    if c.keys(data["langsmith"], LANGSMITH_KEYS, "langsmith") and not no_langsmith:
+        if not data["langsmith"].get("url"):
+            c.add("langsmith.url is null; the run printed no experiment URL (pass --no-langsmith if intended)")
+    if c.keys(data["summary"], ANSWER_SUMMARY_KEYS, "summary"):
+        c.rates(data["summary"], ANSWER_RATE_KEYS, "summary")
+    if isinstance(data["by_category"], dict):
+        for cat, section in data["by_category"].items():
+            c.rates(section, ANSWER_RATE_KEYS, f"by_category.{cat}")
+    for i, example in enumerate(data["examples"] if isinstance(data["examples"], list) else []):
+        where = f"examples[{i}]"
+        if c.keys(example, EXAMPLE_KEYS, where) and "scores" in example:
+            if c.keys(example["scores"], SCORE_KEYS, f"{where}.scores"):
+                c.rates(example["scores"], SCORE_RATE_KEYS, f"{where}.scores")
+    return c.problems
+
+
+def load(path: Path) -> Any:
+    """Parse a result file; exits 2 if it is missing or unreadable."""
+    if not path.is_file():
+        fail(f"result file not found: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"result file unreadable: {path}: {exc}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.check_results", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--retrieval", type=Path, required=True, help="retrieval-*.json file")
+    parser.add_argument("--answers", type=Path, required=True, help="answers-*.json file")
+    parser.add_argument("--smoke", action="store_true", help="both files must be smoke runs")
+    parser.add_argument("--no-langsmith", action="store_true", help="the answers run used --no-langsmith")
+    return parser
+
+
+def run(args: argparse.Namespace) -> int:
+    retrieval, answers = load(args.retrieval), load(args.answers)
+    problems = check_retrieval(retrieval, smoke=args.smoke)
+    problems += check_answers(answers, smoke=args.smoke, no_langsmith=args.no_langsmith)
+    for problem in problems:
+        print(f"FAIL {problem}")
+    if problems:
+        print(f"{len(problems)} check(s) failed")
+        return EXIT_FAILURE
+    print(f"OK: {args.retrieval.name} and {args.answers.name} pass every check")
+    return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    bootstrap()
+    return run(build_parser().parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

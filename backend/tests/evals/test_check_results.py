@@ -1,0 +1,173 @@
+"""Tests for evals.check_results (plan test X3, spec req 79e, plan A9).
+
+The valid pair is built with the runners' own scoring and summary code, so the
+checker's key lists are tested against what the runners actually write.
+"""
+import copy
+import json
+import uuid
+from unittest.mock import MagicMock
+
+import pytest
+
+from evals import check_results, run_answers, run_retrieval
+
+
+def _config(*, smoke=False, answers=False):
+    config = {key: f"value-{key}" for key in check_results.CONFIG_KEYS}
+    config.update(smoke=smoke, explain={"top_k_5": "plan", "top_k_50": "plan", "uses_hnsw": True})
+    if answers:
+        config.update(model="gpt-4o", judge_model="gpt-4o", live_tools=False, stubbed_tools=["document_finder"])
+    return config
+
+
+def _retrieval_output(smoke=False):
+    a, b, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    doc = uuid.uuid4()
+    sets = [{a}, {b}]
+    results = [MagicMock(chunk_id=cid, document_id=doc, similarity_score=0.8) for cid in (a, other, b)]
+    trace = MagicMock(vector=[MagicMock(chunk_id=c) for c in (a, other, b)], fts=[MagicMock(chunk_id=a)],
+                      merged=[MagicMock(chunk_id=c) for c in (a, other, b)], candidate_k=150)
+    records = [{
+        "id": "q001", "category": "cross_company", "error": None,
+        "k5": run_retrieval.score_k5(results, sets, [doc, doc]),
+        "k50": run_retrieval.score_k50(results, trace, sets, 30),
+    }]
+    overall, by_category = run_retrieval.summarise(records)
+    return {
+        "kind": "retrieval", "schema_version": 1, "run_id": str(uuid.uuid4()), "mode": "golden",
+        "config": _config(smoke=smoke), "duration_s": 1.0,
+        "summary": {"n_answerable": 1, "n_errors": 0, "complete": True,
+                    "headline_k5": overall["headline_k5"], "diagnostic_k50": overall["diagnostic_k50"]},
+        "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
+    }
+
+
+def _answers_output(smoke=False, url="https://smith.langchain.com/x"):
+    example = {
+        "id": "q001", "category": "figure_text", "answerable": True, "question": "What were sales?",
+        "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
+        "filters_used": False, "tools_called": [{"step_key": "step_0", "tool_name": "document_retrieval",
+                                                 "status": "ok"}],
+        "stubbed_tool_calls": {}, "retrieval_outcome": "retrieval_hit", "rag_used": True, "synth_chunks": [],
+        "final_output": "Sales were $391B [1].", "citations": [1], "citations_out_of_range": 1, "error": None,
+        "latency_ms": 12.0,
+        "scores": {"figure_match": 1, "figure_recall": 1.0, "faithfulness": 0.75, "abstention_correct": True,
+                   "citations_out_of_range": 1},
+        "judge_raw": {"faithfulness": None, "abstention": None}, "judge_errors": {}, "abstained": False,
+    }
+    return run_answers.build_output(
+        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True), examples=[example], duration_s=1.0,
+        langsmith={"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-x", "url": url},
+        partial=False,
+    )
+
+
+def _files(tmp_path, retrieval, answers):
+    r, a = tmp_path / "retrieval.json", tmp_path / "answers.json"
+    r.write_text(json.dumps(retrieval), encoding="utf-8")
+    a.write_text(json.dumps(answers), encoding="utf-8")
+    return r, a
+
+
+def _run(tmp_path, retrieval, answers, *extra):
+    r, a = _files(tmp_path, retrieval, answers)
+    args = check_results.build_parser().parse_args(["--retrieval", str(r), "--answers", str(a), *extra])
+    return check_results.run(args)
+
+
+def test_valid_pair_passes(tmp_path, capsys):
+    assert _run(tmp_path, _retrieval_output(), _answers_output()) == 0
+    assert "pass every check" in capsys.readouterr().out
+
+
+def test_valid_smoke_pair_and_no_langsmith(tmp_path):
+    assert _run(tmp_path, _retrieval_output(smoke=True), _answers_output(smoke=True), "--smoke") == 0
+    assert _run(tmp_path, _retrieval_output(), _answers_output(url=None), "--no-langsmith") == 0
+
+
+def _break(target, path, value=..., delete=False):
+    data = copy.deepcopy(target)
+    node = data
+    for key in path[:-1]:
+        node = node[key]
+    if delete:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return data
+
+
+@pytest.mark.parametrize("which, path, value, delete, fragment", [
+    ("retrieval", ("summary", "diagnostic_k50"), None, True, "missing key summary.diagnostic_k50"),
+    ("retrieval", ("questions", 0, "k50", "counts", "fts"), None, True, "missing key questions[0].k50.counts.fts"),
+    ("answers", ("summary", "retrieval_miss_rate_given_routed"), None, True,
+     "missing key summary.retrieval_miss_rate_given_routed"),
+    ("answers", ("examples", 0, "synth_chunks"), None, True, "missing key examples[0].synth_chunks"),
+    ("answers", ("config", "stubbed_tools"), None, True, "missing key config.stubbed_tools"),
+    ("retrieval", ("summary", "complete"), False, False, "summary.complete is False"),
+    ("answers", ("summary", "complete"), False, False, "summary.complete is False"),
+    ("retrieval", ("summary", "headline_k5", "mrr"), 1.2, False, "summary.headline_k5.mrr = 1.2 is outside [0, 1]"),
+    ("answers", ("summary", "faithfulness_mean"), 1.2, False, "summary.faithfulness_mean = 1.2 is outside [0, 1]"),
+    ("answers", ("examples", 0, "scores", "figure_recall"), -0.1, False, "is outside [0, 1]"),
+    ("answers", ("langsmith", "url"), None, False, "langsmith.url is null"),
+    ("answers", ("partial",), True, False, "partial is true"),
+    ("retrieval", ("partial",), True, False, "partial is true"),
+    ("retrieval", ("config", "smoke"), True, False, "config.smoke is True but --smoke is False"),
+    ("answers", ("kind",), "retrieval", False, "kind is 'retrieval', expected 'answers'"),
+])
+def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete, fragment):
+    retrieval, answers = _retrieval_output(), _answers_output()
+    if which == "retrieval":
+        retrieval = _break(retrieval, path, value, delete)
+    else:
+        answers = _break(answers, path, value, delete)
+    assert _run(tmp_path, retrieval, answers) == 1
+    out = capsys.readouterr().out
+    assert f"FAIL {which}: " in out and fragment in out
+
+
+def test_counts_are_not_treated_as_rates(tmp_path):
+    answers = _answers_output()
+    answers["summary"]["citations_out_of_range_total"] = 7
+    answers["examples"][0]["scores"]["citations_out_of_range"] = 7
+    retrieval = _retrieval_output()
+    retrieval["summary"]["diagnostic_k50"]["ann_truncated_count"] = 3
+    assert _run(tmp_path, retrieval, answers) == 0
+
+
+def test_smoke_flag_rejects_full_run(tmp_path, capsys):
+    assert _run(tmp_path, _retrieval_output(), _answers_output(), "--smoke") == 1
+    out = capsys.readouterr().out
+    assert "retrieval: config.smoke is False but --smoke is True" in out
+    assert "answers: config.smoke is False but --smoke is True" in out
+
+
+def test_replay_file_is_not_a_baseline_retrieval_file(tmp_path, capsys):
+    retrieval = _retrieval_output()
+    retrieval["mode"] = "replay"
+    del retrieval["summary"]["diagnostic_k50"]
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+
+
+def test_missing_or_unreadable_file_exits_2(tmp_path):
+    r, a = _files(tmp_path, _retrieval_output(), _answers_output())
+    args = check_results.build_parser().parse_args(["--retrieval", str(tmp_path / "nope.json"), "--answers", str(a)])
+    with pytest.raises(SystemExit) as exc:
+        check_results.run(args)
+    assert exc.value.code == 2
+    a.write_text("{not json", encoding="utf-8")
+    args = check_results.build_parser().parse_args(["--retrieval", str(r), "--answers", str(a)])
+    with pytest.raises(SystemExit) as exc:
+        check_results.run(args)
+    assert exc.value.code == 2
+
+
+def test_main_calls_bootstrap_first(tmp_path, monkeypatch):
+    order = []
+    monkeypatch.setattr(check_results, "bootstrap", lambda: order.append("bootstrap"))
+    r, a = _files(tmp_path, _retrieval_output(), _answers_output())
+    original = check_results.run
+    monkeypatch.setattr(check_results, "run", lambda args: order.append("run") or original(args))
+    assert check_results.main(["--retrieval", str(r), "--answers", str(a)]) == 0
+    assert order == ["bootstrap", "run"]
