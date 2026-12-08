@@ -444,7 +444,7 @@ RECORD_KEYS = {
 
 
 def _args(env, *extra):
-    return run_answers.build_parser().parse_args([
+    return run_answers.parse_args([
         "--golden", str(env["golden_path"]), "--manifest", str(env["manifest_path"]),
         "--out", str(env["out"]), "--no-langsmith", *extra,
     ])
@@ -583,11 +583,11 @@ async def test_manifest_mismatch_exits_2_before_openai(session_factory, answers_
 
 
 def test_cli_defaults():
-    args = run_answers.build_parser().parse_args([])
+    args = run_answers.parse_args([])
     assert (args.model, args.judge_model, args.concurrency) == ("gpt-4o", "gpt-4o", 2)
     assert args.limit is None and args.live_tools is False and args.no_langsmith is False
     with pytest.raises(SystemExit):
-        run_answers.build_parser().parse_args(["--limit", "0"])
+        run_answers.parse_args(["--limit", "0"])
 
 
 # ── Summary, rates and output files (test 27, JSON shape and rates) ────────
@@ -759,7 +759,7 @@ def test_ls_evaluators_report_precomputed_scores():
 
 async def test_missing_langsmith_key_exits_2(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "LANGSMITH_API_KEY", "")
-    args = run_answers.build_parser().parse_args(["--golden", str(tmp_path / "g.jsonl")])
+    args = run_answers.parse_args(["--golden", str(tmp_path / "g.jsonl")])
     with pytest.raises(SystemExit) as exc:
         await run_answers.run(args, session_factory=None)
     assert exc.value.code == 2
@@ -793,7 +793,7 @@ async def test_langsmith_path_runs_target_through_aevaluate(
             rows.append({"run": MagicMock(outputs=outputs), "example": example})
         return FakeResults(rows)
 
-    args = run_answers.build_parser().parse_args([
+    args = run_answers.parse_args([
         "--golden", str(answers_env["golden_path"]), "--manifest", str(answers_env["manifest_path"]),
         "--out", str(answers_env["out"]), "--concurrency", "3", "--limit", "2",
     ])
@@ -822,7 +822,7 @@ async def test_langsmith_missing_row_recorded_as_error(
         first = kwargs["data"][0]
         return FakeResults([{"run": MagicMock(outputs=await target(first.inputs)), "example": first}])
 
-    args = run_answers.build_parser().parse_args([
+    args = run_answers.parse_args([
         "--golden", str(answers_env["golden_path"]), "--manifest", str(answers_env["manifest_path"]),
         "--out", str(answers_env["out"]),
     ])
@@ -832,3 +832,55 @@ async def test_langsmith_missing_row_recorded_as_error(
     examples = _result(answers_env)["examples"]
     assert examples[0]["error"] is None
     assert [e["error"] for e in examples[1:]] == ["no result from LangSmith experiment"] * 2
+
+
+# ── --smoke (test 26b) ─────────────────────────────────────────────────────
+
+def test_smoke_defaults():
+    smoke = run_answers.parse_args(["--smoke"])
+    assert smoke.golden == run_answers.SMOKE_GOLDEN_PATH == run_answers.Path("evals/golden/smoke.jsonl")
+    assert smoke.manifest.as_posix() == "evals/golden/manifest.smoke.json"
+    full = run_answers.parse_args([])
+    assert full.golden.as_posix() == "evals/golden/v1.jsonl" and full.manifest.as_posix() == "evals/golden/manifest.json"
+    assert full.smoke is False
+
+
+async def test_smoke_uses_smoke_dataset_prefix_and_file_names(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network, monkeypatch
+):
+    monkeypatch.setattr(settings, "LANGSMITH_API_KEY", "test-key")
+    client = FakeLSClient()
+    seen = {}
+
+    async def fake_aevaluate(target, /, *, data, experiment_prefix, **kwargs):
+        seen["prefix"] = experiment_prefix
+        return FakeResults([{"run": MagicMock(outputs=await target(d.inputs)), "example": d} for d in data])
+
+    args = run_answers.parse_args([
+        "--smoke", "--golden", str(answers_env["golden_path"]), "--manifest", str(answers_env["manifest_path"]),
+        "--out", str(answers_env["out"]),
+    ])
+    code = await run_answers.run(args, session_factory=session_factory, judge_client=_judge_client(),
+                                 ls_client=client, aevaluate_fn=fake_aevaluate)
+    assert code == 0
+    assert seen["prefix"] == "rag-p0-smoke"
+    assert set(client.datasets) == {"fincopilot-rag-golden-v1-smoke"}
+    (json_path,) = answers_env["out"].glob("answers-*.json")
+    (md_path,) = answers_env["out"].glob("answers-*.md")
+    assert json_path.name.startswith("answers-smoke-") and md_path.stem == json_path.stem
+    out = json.loads(json_path.read_text(encoding="utf-8"))
+    assert out["config"]["smoke"] is True
+    assert out["langsmith"]["dataset"] == "fincopilot-rag-golden-v1-smoke"
+    assert "(smoke)" in md_path.read_text(encoding="utf-8").splitlines()[0]
+
+
+async def test_smoke_no_langsmith_writes_smoke_files(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network
+):
+    args = run_answers.parse_args([
+        "--smoke", "--no-langsmith", "--golden", str(answers_env["golden_path"]),
+        "--manifest", str(answers_env["manifest_path"]), "--out", str(answers_env["out"]),
+    ])
+    assert await run_answers.run(args, session_factory=session_factory, judge_client=_judge_client()) == 0
+    (json_path,) = answers_env["out"].glob("answers-smoke-*.json")
+    assert json.loads(json_path.read_text(encoding="utf-8"))["config"]["smoke"] is True

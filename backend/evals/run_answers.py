@@ -26,6 +26,7 @@ from evals.common import (
     DEFAULT_MANIFEST_PATH,
     EXIT_FAILURE,
     EXIT_OK,
+    SMOKE_MANIFEST_PATH,
     bootstrap,
     config_snapshot,
     fail,
@@ -42,6 +43,7 @@ log = structlog.get_logger("evals.run_answers")
 
 DEFAULT_MODEL = "gpt-4o"  # matches chat.py's Form default
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 DEFAULT_CONCURRENCY = 2
 SCHEMA_VERSION = 1
 FILTER_KEYS = ("ticker", "doc_type", "fiscal_year")
@@ -414,6 +416,8 @@ async def run_local(questions: list[dict[str, Any]], ctx: RunContext, concurrenc
 
 DATASET_NAME = "fincopilot-rag-golden-v1"
 EXPERIMENT_PREFIX = "rag-p0"
+SMOKE_DATASET_NAME = "fincopilot-rag-golden-v1-smoke"  # spec req 79d
+SMOKE_EXPERIMENT_PREFIX = "rag-p0-smoke"
 LS_SCORE_KEYS = ("figure_match", "figure_recall", "faithfulness", "abstention_correct", "citations_out_of_range")
 
 
@@ -708,6 +712,8 @@ async def run(
             examples, ls_info = await run_langsmith(
                 golden, questions, ctx, concurrency=args.concurrency, config=config,
                 client=ls_client, aevaluate_fn=aevaluate_fn,
+                dataset=SMOKE_DATASET_NAME if args.smoke else DATASET_NAME,
+                prefix=SMOKE_EXPERIMENT_PREFIX if args.smoke else EXPERIMENT_PREFIX,
             )
     duration_s = round(time.perf_counter() - started, 3)
 
@@ -715,7 +721,7 @@ async def run(
         run_id=run_id, config=config, examples=examples, duration_s=duration_s,
         langsmith=ls_info, partial=bool(args.limit),
     )
-    stem = results_path("answers", out_dir=args.out, sha=config["git_sha"])
+    stem = results_path("answers", smoke=args.smoke, out_dir=args.out, sha=config["git_sha"])
     json_path, md_path = write_outputs(output, stem)
     log.info("eval_run_completed", run_id=run_id, kind="answers", n=len(questions), duration_s=duration_s)
     print_summary(output["summary"])
@@ -737,12 +743,15 @@ def _positive_int(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.run_answers", description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_PATH, help="golden .jsonl file")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="seed manifest")
+    parser.add_argument("--golden", type=Path, default=None,
+                        help=f"golden .jsonl file (default {DEFAULT_GOLDEN_PATH}, or {SMOKE_GOLDEN_PATH} with --smoke)")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help=f"seed manifest (default {DEFAULT_MANIFEST_PATH}, or {SMOKE_MANIFEST_PATH} with --smoke)")
     parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="agent model (default gpt-4o)")
     parser.add_argument("--judge-model", default=evaluators.DEFAULT_JUDGE_MODEL, help="judge model (default gpt-4o)")
     parser.add_argument("--concurrency", type=_positive_int, default=DEFAULT_CONCURRENCY, help="parallel examples")
+    parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--live-tools", action="store_true", help="un-stub the live-data tools (not document_finder)")
     parser.add_argument("--no-langsmith", action="store_true", help="run locally; write only local files")
     parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
@@ -750,6 +759,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=_positive_int, default=None,
                         help="first N questions only (debugging; output marked partial)")
     return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the CLI and fill the ``--golden``/``--manifest`` defaults for ``--smoke``."""
+    args = build_parser().parse_args(argv)
+    if args.golden is None:
+        args.golden = SMOKE_GOLDEN_PATH if args.smoke else DEFAULT_GOLDEN_PATH
+    if args.manifest is None:
+        args.manifest = SMOKE_MANIFEST_PATH if args.smoke else DEFAULT_MANIFEST_PATH
+    return args
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -762,7 +781,7 @@ async def _main(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
     return asyncio.run(_main(args))
 
