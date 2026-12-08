@@ -553,6 +553,18 @@ async def test_graph_errors_recorded_and_exit_1(session_factory, answers_env, ag
     assert q3["error"] is None
     assert q1["scores"]["figure_match"] == 0 and q1["scores"]["faithfulness"] is None  # fail, excluded
     assert q2["scores"]["figure_match"] is None and q2["scores"]["abstention_correct"] is None
+    # Plan A19: error_count and error_rate are reported, and the Markdown lists the
+    # errored examples above the summary.
+    s = _result(answers_env)["summary"]
+    assert (s["error_count"], s["n_errors"], s["complete"]) == (2, 2, False)
+    assert s["error_rate"] == pytest.approx(2 / 3)
+    (md_path,) = answers_env["out"].glob("answers-*.md")
+    md = md_path.read_text(encoding="utf-8")
+    assert "- **errors: 2 of 3 examples (error_rate 0.667)**" in md.splitlines()[:4]
+    assert [l for l in md.splitlines() if l.startswith("## ")][:2] == ["## Errored examples", "## Summary"]
+    errored = md.split("## Errored examples", 1)[1].split("## Summary", 1)[0]
+    assert "| q001 |" in errored and "RuntimeError: graph blew up" in errored
+    assert "| q002 |" in errored and "q003" not in errored
     # Only the non-errored example reached the judges.
     judged = [c.kwargs["messages"][1]["content"] for c in judge.chat.completions.create.await_args_list]
     assert all(GOLDEN_3[2]["question"] in text for text in judged)
@@ -593,7 +605,7 @@ def test_cli_defaults():
 # ── Summary, rates and output files (test 27, JSON shape and rates) ────────
 
 SUMMARY_KEYS = {
-    "n", "n_errors", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
+    "n", "n_errors", "error_count", "error_rate", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
     "correct_abstention_rate", "false_abstention_rate", "rag_used_rate_answerable",
     "routed_away_rate", "retrieval_empty_rate", "retrieval_miss_rate", "retrieval_hit_rate",
     "retrieval_miss_rate_given_routed", "router_override_hits", "filters_used_count", "stubbed_tool_calls",
@@ -613,6 +625,7 @@ async def test_no_langsmith_json_shape_rates_and_markdown(
     s = out["summary"]
     assert set(s) == SUMMARY_KEYS
     assert (s["n"], s["n_errors"], s["complete"]) == (3, 0, True)
+    assert (s["error_count"], s["error_rate"]) == (0, 0.0)
     assert s["figure_match_rate"] == 1.0 and s["figure_recall"] == 1.0
     assert s["faithfulness_mean"] == 0.75
     assert s["correct_abstention_rate"] == 0.0 and s["false_abstention_rate"] == 0.0
@@ -631,13 +644,15 @@ async def test_no_langsmith_json_shape_rates_and_markdown(
     (json_path,) = answers_env["out"].glob("answers-*.json")
     assert md_path.stem == json_path.stem and not md_path.stem.startswith("answers-smoke")
     md = md_path.read_text(encoding="utf-8")
+    assert "- **errors: 0 of 3 examples (error_rate 0.000)**" in md
     assert [l for l in md.splitlines() if l.startswith("## ")] == [
         "## Summary", "## By category", "## Failed figure match or abstention"]
     rows = [l.split("|")[1].strip() for l in md.splitlines() if l.startswith("| ")]
     assert rows.index("routed_away_rate") + 1 == rows.index("retrieval_miss_rate")
     failed = md.split("## Failed figure match or abstention", 1)[1]
     assert "| q003 | unanswerable | abstention |" in failed and "q001" not in failed
-    assert "figure_match_rate" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "figure_match_rate" in printed and "errors: 0 of 3 examples (error_rate 0.000)" in printed
 
 
 def _example(i, category="narrative", *, answerable=True, error=None, outcome="retrieval_hit", fm=None,
@@ -665,6 +680,7 @@ def test_summarise_errors_rates_and_counts():
     ]
     s = run_answers.summarise(examples)
     assert s["n"] == 6 and s["n_errors"] == 1
+    assert s["error_count"] == 1 and s["error_rate"] == pytest.approx(1 / 6)
     assert s["figure_match_rate"] == 0.5  # the errored example counts as a fail
     assert s["faithfulness_mean"] == 0.75
     assert s["routed_away_rate"] == pytest.approx(1 / 3)  # q003 of q001/q003/q004; q002 errored
@@ -682,6 +698,9 @@ def test_summarise_empty_groups_are_null():
     s = run_answers.summarise([_example(1, "unanswerable", answerable=False, abstained=True)])
     assert s["false_abstention_rate"] is None and s["routed_away_rate"] is None
     assert s["figure_match_rate"] is None and s["correct_abstention_rate"] == 1.0
+    assert (s["error_count"], s["error_rate"]) == (0, 0.0)
+    empty = run_answers.summarise([])
+    assert (empty["error_count"], empty["error_rate"]) == (0, None)
 
 
 # ── LangSmith dataset and experiment (test 28; plan X5) ────────────────────

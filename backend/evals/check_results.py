@@ -6,7 +6,8 @@ Run from ``backend/`` as::
 
 Spec req 79e plus plan A9: both runs complete, every key of spec reqs 48 and 72
 present, every non-null rate or score within [0, 1], a LangSmith URL unless
-``--no-langsmith``, no ``partial`` run, and ``config.smoke`` equal to ``--smoke``.
+``--no-langsmith``, no ``partial`` run, ``config.smoke`` equal to ``--smoke``, and
+(plan A19) no errored answer example: ``summary.error_count`` must be 0.
 Exit 0 when every check passes, 1 when any fails (each one is printed), and 2 when a
 file is missing or unreadable.
 """
@@ -49,11 +50,11 @@ COUNT_KEYS = ("vector", "fts", "merged", "final")
 ANSWERS_TOP_KEYS = ("kind", "schema_version", "run_id", "config", "langsmith", "summary", "by_category", "examples")
 LANGSMITH_KEYS = ("dataset", "experiment_name", "url")
 ANSWER_RATE_KEYS = (
-    "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
+    "error_rate", "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
     "false_abstention_rate", "rag_used_rate_answerable", "routed_away_rate", "retrieval_empty_rate",
     "retrieval_miss_rate", "retrieval_hit_rate", "retrieval_miss_rate_given_routed",
 )
-ANSWER_SUMMARY_KEYS = ("n", "n_errors", "complete") + ANSWER_RATE_KEYS + (
+ANSWER_SUMMARY_KEYS = ("n", "n_errors", "error_count", "complete") + ANSWER_RATE_KEYS + (
     "router_override_hits", "filters_used_count", "stubbed_tool_calls", "live_tools",
     "citations_out_of_range_total", "judge_errors",
 )
@@ -172,7 +173,14 @@ def check_answers(data: Any, *, smoke: bool, no_langsmith: bool) -> list[str]:
     if isinstance(data["by_category"], dict):
         for cat, section in data["by_category"].items():
             c.rates(section, ANSWER_RATE_KEYS, f"by_category.{cat}")
-    for i, example in enumerate(data["examples"] if isinstance(data["examples"], list) else []):
+    examples = data["examples"] if isinstance(data["examples"], list) else []
+    # Plan A19: errored examples leave most rates, so no run with one counts.
+    error_count = data["summary"].get("error_count") if isinstance(data["summary"], dict) else None
+    errored = [str(e.get("id")) for e in examples if isinstance(e, dict) and e.get("error")]
+    if (isinstance(error_count, int) and error_count > 0) or errored:
+        c.add(f"summary.error_count is {error_count!r} (errored examples: {', '.join(errored) or 'none listed'}); "
+              "a run with errored examples is never a smoke or baseline run (plan A19)")
+    for i, example in enumerate(examples):
         where = f"examples[{i}]"
         if c.keys(example, EXAMPLE_KEYS, where) and "scores" in example:
             if c.keys(example["scores"], SCORE_KEYS, f"{where}.scores"):

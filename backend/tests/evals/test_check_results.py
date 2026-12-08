@@ -43,7 +43,7 @@ def _retrieval_output(smoke=False):
     }
 
 
-def _answers_output(smoke=False, url="https://smith.langchain.com/x"):
+def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0):
     example = {
         "id": "q001", "category": "figure_text", "answerable": True, "question": "What were sales?",
         "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
@@ -56,8 +56,16 @@ def _answers_output(smoke=False, url="https://smith.langchain.com/x"):
                    "citations_out_of_range": 1},
         "judge_raw": {"faithfulness": None, "abstention": None}, "judge_errors": {}, "abstained": False,
     }
+    examples = [example]
+    for i in range(errored):  # shaped as run_answers.score_example writes an errored example
+        examples.append({
+            **example, "id": f"q{i + 2:03d}", "final_output": "", "citations": [], "citations_out_of_range": 0,
+            "error": "RuntimeError: graph blew up", "abstained": None,
+            "scores": {"figure_match": 0, "figure_recall": 0.0, "faithfulness": None, "abstention_correct": None,
+                       "citations_out_of_range": 0},
+        })
     return run_answers.build_output(
-        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True), examples=[example], duration_s=1.0,
+        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True), examples=examples, duration_s=1.0,
         langsmith={"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-x", "url": url},
         partial=False,
     )
@@ -105,6 +113,9 @@ def _break(target, path, value=..., delete=False):
      "missing key summary.retrieval_miss_rate_given_routed"),
     ("answers", ("examples", 0, "synth_chunks"), None, True, "missing key examples[0].synth_chunks"),
     ("answers", ("config", "stubbed_tools"), None, True, "missing key config.stubbed_tools"),
+    ("answers", ("summary", "error_count"), None, True, "missing key summary.error_count"),
+    ("answers", ("summary", "error_rate"), None, True, "missing key summary.error_rate"),
+    ("answers", ("summary", "error_rate"), 1.5, False, "summary.error_rate = 1.5 is outside [0, 1]"),
     ("retrieval", ("summary", "complete"), False, False, "summary.complete is False"),
     ("answers", ("summary", "complete"), False, False, "summary.complete is False"),
     ("retrieval", ("summary", "headline_k5", "mrr"), 1.2, False, "summary.headline_k5.mrr = 1.2 is outside [0, 1]"),
@@ -134,6 +145,26 @@ def test_counts_are_not_treated_as_rates(tmp_path):
     retrieval = _retrieval_output()
     retrieval["summary"]["diagnostic_k50"]["ann_truncated_count"] = 3
     assert _run(tmp_path, retrieval, answers) == 0
+
+
+@pytest.mark.parametrize("extra", [(), ("--smoke",)])
+def test_errored_examples_reject_smoke_and_baseline_runs(tmp_path, capsys, extra):
+    """Plan A19: error_count > 0 fails the check on its own, not only through ``complete``."""
+    smoke = bool(extra)
+    answers = _answers_output(smoke=smoke, errored=2)
+    assert (answers["summary"]["error_count"], answers["summary"]["error_rate"]) == (2, pytest.approx(2 / 3))
+    answers["summary"]["complete"] = True  # isolate the error_count check
+    assert _run(tmp_path, _retrieval_output(smoke=smoke), answers, *extra) == 1
+    out = capsys.readouterr().out
+    assert "FAIL answers: summary.error_count is 2 (errored examples: q002, q003)" in out
+    assert "1 check(s) failed" in out
+
+
+def test_errored_example_rejected_even_if_summary_says_zero(tmp_path, capsys):
+    answers = _answers_output(errored=1)
+    answers["summary"].update(error_count=0, error_rate=0.0, n_errors=0, complete=True)
+    assert _run(tmp_path, _retrieval_output(), answers) == 1
+    assert "summary.error_count is 0 (errored examples: q002)" in capsys.readouterr().out
 
 
 def test_smoke_flag_rejects_full_run(tmp_path, capsys):

@@ -537,7 +537,8 @@ def summarise(examples: list[dict[str, Any]]) -> dict[str, Any]:
 
     Errored examples are excluded from every rate and mean (spec req 41), except
     ``figure_match_rate``, where an errored example with key figures counts as a fail.
-    Rates over an empty set are ``None``.
+    Rates over an empty set are ``None``. ``error_count`` and ``error_rate`` (plan A19)
+    report the errored examples; ``n_errors`` is the same count under the spec req 72 name.
     """
     ok = [e for e in examples if not e["error"]]
     answerable = [e for e in ok if e["answerable"]]
@@ -550,6 +551,8 @@ def summarise(examples: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "n": len(examples),
         "n_errors": len(examples) - len(ok),
+        "error_count": len(examples) - len(ok),
+        "error_rate": (len(examples) - len(ok)) / len(examples) if examples else None,
         "figure_match_rate": _mean([float(v) for v in scores(examples, "figure_match")]),
         "figure_recall": _mean(scores(ok, "figure_recall")),
         "faithfulness_mean": _mean(scores(ok, "faithfulness")),
@@ -593,14 +596,14 @@ def build_output(
 # Summary rows in Markdown order: routed_away_rate sits on its own row above the
 # retrieval miss rate (spec req 72).
 SUMMARY_ROWS = (
-    "n", "n_errors", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
+    "n", "error_count", "error_rate", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
     "correct_abstention_rate", "false_abstention_rate", "rag_used_rate_answerable",
     "routed_away_rate", "retrieval_miss_rate", "retrieval_miss_rate_given_routed",
     "retrieval_empty_rate", "retrieval_hit_rate", "router_override_hits", "filters_used_count",
     "stubbed_tool_calls", "live_tools", "citations_out_of_range_total", "judge_errors",
 )
 CATEGORY_COLUMNS = (
-    "n", "n_errors", "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
+    "n", "error_count", "error_rate", "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
     "false_abstention_rate", "rag_used_rate_answerable", "routed_away_rate", "retrieval_miss_rate",
     "retrieval_hit_rate",
 )
@@ -617,12 +620,27 @@ def _fmt(value: Any) -> str:
 
 
 def render_markdown(output: dict[str, Any]) -> str:
-    """Summary and per-category tables, then the examples that failed figure match or abstention."""
+    """Errors line, errored examples, summary and per-category tables, then the examples
+    that failed figure match or abstention.
+
+    The error count and rate sit at the top, and any errored example is listed before
+    the summary, because errored examples leave most rates (plan A19).
+    """
     config, summary, ls = output["config"], output["summary"], output["langsmith"]
     title = "Answer eval" + (" (smoke)" if config.get("smoke") else "") + (" (partial)" if output.get("partial") else "")
-    lines = [f"# {title}", "", f"- run_id: `{output['run_id']}`", f"- git_sha: `{config.get('git_sha')}`",
+    lines = [f"# {title}", "", f"- **errors: {summary['error_count']} of {summary['n']} examples "
+             f"(error_rate {_fmt(summary['error_rate'])})**",
+             f"- run_id: `{output['run_id']}`", f"- git_sha: `{config.get('git_sha')}`",
              f"- model: {config.get('model')}, judge_model: {config.get('judge_model')}",
-             f"- langsmith: {ls.get('url') or 'not used'}", "", "## Summary", "", "| metric | value |", "|---|---|"]
+             f"- langsmith: {ls.get('url') or 'not used'}", ""]
+    errored = [e for e in output["examples"] if e["error"]]
+    if errored:
+        lines += ["## Errored examples", "",
+                  "Excluded from every rate and mean except figure_match_rate (counted as a fail).", "",
+                  "| id | category | error |", "|---|---|---|"]
+        lines += [f"| {e['id']} | {e['category']} | {_fmt(e['error'])} |" for e in errored]
+        lines.append("")
+    lines += ["## Summary", "", "| metric | value |", "|---|---|"]
     lines += [f"| {key} | {_fmt(summary.get(key))} |" for key in SUMMARY_ROWS]
     lines += ["", "## By category", "", "| category | " + " | ".join(CATEGORY_COLUMNS) + " |",
               "|" + "---|" * (len(CATEGORY_COLUMNS) + 1)]
@@ -652,6 +670,7 @@ def write_outputs(output: dict[str, Any], stem: Path) -> tuple[Path, Path]:
 
 
 def print_summary(summary: dict[str, Any]) -> None:
+    print(f"errors: {summary['error_count']} of {summary['n']} examples (error_rate {_fmt(summary['error_rate'])})")
     for key in SUMMARY_ROWS:
         print(f"  {key:<34} {_fmt(summary.get(key))}")
 
