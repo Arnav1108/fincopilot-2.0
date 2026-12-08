@@ -519,6 +519,49 @@ async def test_replay_one_item_found_gives_hit_0_any_hit_1(
     assert (q2["hit"], q2["any_hit"]) == (0, 1)
 
 
+async def test_replay_question_with_no_queries_is_excluded_and_counted(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path, capsys
+):
+    """Plan A19: no captured queries -> out of the hit/any_hit denominators, counted as no_queries."""
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [_rq(APPLE_Q)]},  # hit
+        {"id": "q002", "retrieval_queries": [_rq(NOTHING_Q)]},  # miss
+        {"id": "q003", "retrieval_queries": []},  # the agent never retrieved
+    ])
+    assert await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory) == 0
+    assert [q for q, _ in spy] == [APPLE_Q, NOTHING_Q]
+
+    out = _only_json(tmp_path)
+    by_id = {q["id"]: q for q in out["questions"]}
+    q3 = by_id["q003"]
+    assert q3["no_queries"] is True and (q3["hit"], q3["any_hit"]) == (None, None) and q3["n_queries"] == 0
+    assert q3["error"] is None and by_id["q001"]["no_queries"] is False
+    s = out["summary"]
+    assert (s["n_answerable"], s["n_scored"], s["no_queries"], s["no_queries_ids"]) == (3, 2, 1, ["q003"])
+    assert s["complete"] is True and s["n_errors"] == 0
+    # 1 of 2 scored questions, not 1 of 3.
+    assert s["headline_k5"] == {"hit": 0.5, "any_hit": 0.5}
+    narrative = out["by_category"]["narrative"]
+    assert narrative == {"n": 0, "n_errors": 0, "no_queries": 1, "headline_k5": {"hit": None, "any_hit": None}}
+    assert out["by_category"]["figure_text"]["no_queries"] == 0
+
+    md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
+    assert "- no captured queries: 1 (excluded from hit/any_hit): q003" in md
+    misses = md.split("## Questions with hit@5 = 0", 1)[1]
+    assert "q002" in misses and "q003" not in misses
+    assert "no captured queries: 1 (excluded from hit/any_hit)" in capsys.readouterr().out
+
+
+async def test_replay_all_questions_without_queries_gives_null_rates(
+    session_factory, corpus, openai_mock, spy, tmp_path
+):
+    replay = _replay_file(tmp_path, [{"id": "q001", "retrieval_queries": []}])
+    assert await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory) == 0
+    s = _only_json(tmp_path)["summary"]
+    assert spy == [] and (s["n_scored"], s["no_queries"]) == (0, 1)
+    assert s["headline_k5"] == {"hit": None, "any_hit": None} and s["pairs_k5"] is None
+
+
 async def test_replay_without_retrieval_queries_exits_2(session_factory, corpus, openai_mock, spy, tmp_path):
     replay = _replay_file(tmp_path, [{"id": "q001", "final_output": "x"}])
     with pytest.raises(SystemExit) as exc:

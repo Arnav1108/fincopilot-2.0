@@ -461,6 +461,10 @@ async def run_replay(
     Captured ``doc_ids`` that are not manifest documents are dropped (as the executor
     does) and recorded; an empty remainder means no filter. The ticker, doc_type and
     fiscal_year filters are not re-applied (audit F6).
+
+    A question with no captured queries (the agent never called ``document_retrieval``)
+    has ``hit`` and ``any_hit`` of ``None``, is left out of their denominators, and is
+    counted in ``no_queries`` instead (plan A19).
     """
     manifest_ids = {str(i) for i in doc_ids.values()}
     questions = [q for q in golden if q["id"] in replay and q["answerable"]]
@@ -492,13 +496,21 @@ async def run_replay(
                 log.error("eval_question_failed", id=q["id"], error=str(exc))
             pairs.append(pair)
         scored = [p for p in pairs if p["k5"] is not None]
-        record.update(_replay_question(q, scored, sets))
+        record["no_queries"] = not pairs
+        record.update({"hit": None, "any_hit": None} if not pairs else _replay_question(q, scored, sets))
         record["n_queries"] = len(pairs)
         record["dropped_doc_ids"] = sorted({d for p in pairs for d in p["dropped_doc_ids"]})
         record["queries"] = pairs
         records.append(record)
 
-    question_level = metrics.aggregate(records, ("hit", "any_hit"))
+    no_queries = [r for r in records if r["no_queries"]]
+    question_level = metrics.aggregate([r for r in records if not r["no_queries"]], ("hit", "any_hit"))
+    empty_group = {"n": 0, "n_errors": 0, "hit": None, "any_hit": None}
+    by_category = {
+        cat: {**question_level["by_category"].get(cat, empty_group),
+              "no_queries": sum(1 for r in no_queries if r["category"] == cat)}
+        for cat in sorted({r["category"] for r in records})
+    }
     pair_rows = [{"category": r["category"], "error": p["error"], **{k: (p["k5"] or {}).get(k) for k in HEADLINE_KEYS}}
                  for r in records for p in r["queries"]]
     pair_level = metrics.aggregate(pair_rows, HEADLINE_KEYS)["overall"] if pair_rows else None
@@ -514,6 +526,9 @@ async def run_replay(
         "duration_s": duration_s,
         "summary": {
             "n_answerable": len(questions),
+            "n_scored": question_level["overall"]["n"],
+            "no_queries": len(no_queries),
+            "no_queries_ids": [r["id"] for r in no_queries],
             "n_queries": len(pair_rows),
             "n_errors": n_errors,
             "complete": n_errors == 0,
@@ -523,8 +538,9 @@ async def run_replay(
         },
         "skipped_unanswerable": {"count": len(skipped), "ids": skipped},
         "by_category": {
-            cat: {"n": g["n"], "n_errors": g["n_errors"], "headline_k5": {k: g[k] for k in ("hit", "any_hit")}}
-            for cat, g in question_level["by_category"].items()
+            cat: {"n": g["n"], "n_errors": g["n_errors"], "no_queries": g["no_queries"],
+                  "headline_k5": {k: g[k] for k in ("hit", "any_hit")}}
+            for cat, g in by_category.items()
         },
         "questions": records,
     }
@@ -534,7 +550,8 @@ async def run_replay(
     md_path.write_text(render_replay_markdown(output, {q["id"]: q["question"] for q in golden}), encoding="utf-8")
     log.info("eval_run_completed", run_id=run_id, kind="retrieval", n=len(questions), duration_s=duration_s)
     head = output["summary"]["headline_k5"]
-    print(f"replay: {len(questions)} questions, {len(pair_rows)} queries, errors: {n_errors}")
+    print(f"replay: {len(questions)} questions, {len(pair_rows)} queries, errors: {n_errors}, "
+          f"no captured queries: {len(no_queries)} (excluded from hit/any_hit)")
     print(f"  hit@5 (question level)       {_fmt(head['hit'])}")
     print(f"  any_hit@5 (question level)   {_fmt(head['any_hit'])}")
     print(f"wrote {json_path}")
@@ -548,13 +565,15 @@ def render_replay_markdown(output: dict[str, Any], questions: dict[str, str]) ->
     lines = [f"# Retrieval eval: replay of {output['replay_source']}", "", f"- run_id: `{output['run_id']}`",
              f"- questions: {summary['n_answerable']}, queries: {summary['n_queries']}, "
              f"errors: {summary['n_errors']}, complete: {summary['complete']}",
+             f"- no captured queries: {summary['no_queries']} (excluded from hit/any_hit)"
+             + (f": {', '.join(summary['no_queries_ids'])}" if summary["no_queries_ids"] else ""),
              f"- dropped doc_ids: {summary['dropped_doc_ids_count']} (filters are not re-applied)", ""]
     lines += ["## Config", ""] + _table(["setting", "value"], config_rows(output["config"])) + [""]
     lines += ["## Question level (top_k=5, any captured query)", ""] + _table(
-        ["scope", "n", "hit@5", "any_hit@5"],
-        [["overall", summary["n_answerable"] - summary["n_errors"], summary["headline_k5"]["hit"],
+        ["scope", "n", "no_queries", "hit@5", "any_hit@5"],
+        [["overall", summary["n_scored"], summary["no_queries"], summary["headline_k5"]["hit"],
           summary["headline_k5"]["any_hit"]]]
-        + [[cat, sec["n"], sec["headline_k5"]["hit"], sec["headline_k5"]["any_hit"]]
+        + [[cat, sec["n"], sec["no_queries"], sec["headline_k5"]["hit"], sec["headline_k5"]["any_hit"]]
            for cat, sec in output["by_category"].items()],
     ) + [""]
     pairs = summary["pairs_k5"] or {}
