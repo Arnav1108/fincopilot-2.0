@@ -378,3 +378,103 @@ def test_cross_period_mix_counts_distinct_documents_not_items(tmp_path):
     for q in questions[XP:XP + 4]:
         q.evidence.append(validate.Evidence(document=AAPL_K, answer_quote=QUOTE, answer_pages=None))
     assert len(validate.check_cross_period_mix(questions)) == 8
+
+
+# ── --smoke (test 13b; plan X4 smoke half) ────────────────────────────────
+
+SMOKE_CATEGORIES = ("figure_text", "figure_table", "narrative", "cross_period", "unanswerable")
+
+
+def _smoke_lines():
+    lines = [_q(f"q{n:03d}", category) for n, category in enumerate(SMOKE_CATEGORIES, start=1)]
+    lines[3]["evidence"] = [_ev(AAPL_K)]  # single-item cross_period, under rule 27a
+    return lines
+
+
+@pytest.fixture
+def smoke_files(corpus, tmp_path, monkeypatch):
+    """A smoke manifest holding only the AAPL 10-K, and a v1.jsonl holding the smoke lines."""
+    manifest = json.loads(corpus["manifest_path"].read_text(encoding="utf-8"))
+    manifest["documents"] = {AAPL_K: corpus["documents"][AAPL_K]}
+    manifest["chunk_counts"] = {AAPL_K: manifest["chunk_counts"][AAPL_K]}
+    smoke_manifest = tmp_path / "manifest.smoke.json"
+    smoke_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    v1 = _write(tmp_path, _smoke_lines() + [_q("q099", "narrative")], name="v1.jsonl")
+    monkeypatch.setattr(validate, "V1_PATH", v1)
+    return {"manifest": smoke_manifest, "v1": v1}
+
+
+async def _run_smoke(session_factory, smoke_files, tmp_path, lines):
+    golden = _write(tmp_path, lines, name="smoke.jsonl")
+    args = validate.parse_args(["--smoke", "--golden", str(golden), "--manifest", str(smoke_files["manifest"])])
+    return await validate.run(args, session_factory=session_factory)
+
+
+def test_smoke_default_paths():
+    smoke = validate.parse_args(["--smoke"])
+    assert smoke.golden.as_posix() == "evals/golden/smoke.jsonl"
+    assert smoke.manifest.as_posix() == "evals/golden/manifest.smoke.json"
+    full = validate.parse_args([])
+    assert full.golden.as_posix() == "evals/golden/v1.jsonl" and full.manifest.as_posix() == "evals/golden/manifest.json"
+
+
+async def test_smoke_valid_five_lines_pass(session_factory, smoke_files, tmp_path, capsys):
+    # One single-document cross_period question: the A10 mix rule is not applied under --smoke.
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, _smoke_lines()) == 0
+    assert "5 questions valid" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mutate, fragment", [
+    (lambda lines: lines[:4], "has 4 questions, expected 5"),
+    (lambda lines: lines + [_q("q006", "cross_company")], "has 6 questions, expected 5"),
+    (lambda lines: [lines[0], _q("q002", "figure_text"), *lines[2:]], "has 2 figure_text questions, expected 1"),
+    (lambda lines: [lines[0], _q("q002", "figure_text"), *lines[2:]], "has 0 figure_table questions, expected 1"),
+])
+async def test_smoke_counts(session_factory, smoke_files, tmp_path, capsys, mutate, fragment):
+    lines = mutate(_smoke_lines())
+    smoke_files["v1"].write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, lines) == 1
+    assert fragment in capsys.readouterr().out
+
+
+async def test_smoke_evidence_outside_aapl_10k_fails(session_factory, smoke_files, tmp_path, capsys):
+    lines = _smoke_lines()
+    lines[2]["evidence"] = [_ev(AAPL_Q, QUOTE_Q)]
+    smoke_files["v1"].write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, lines) == 1
+    assert f"FAIL q003 evidence[0]: smoke evidence must come from the AAPL 10-K, not {AAPL_Q}" in capsys.readouterr().out
+
+
+async def test_smoke_cross_period_with_two_items_fails(session_factory, smoke_files, tmp_path, capsys):
+    lines = _smoke_lines()
+    lines[3]["evidence"] = [_ev(AAPL_K), _ev(AAPL_K, SHARED)]
+    smoke_files["v1"].write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, lines) == 1
+    assert "smoke cross_period question needs exactly 1 evidence item" in capsys.readouterr().out
+
+
+async def test_smoke_line_one_byte_off_v1_fails(session_factory, smoke_files, tmp_path, capsys):
+    v1_lines = _smoke_lines()
+    v1_lines[1]["reference_answer"] = "Reference answer!"
+    smoke_files["v1"].write_text("".join(json.dumps(line) + "\n" for line in v1_lines), encoding="utf-8")
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, _smoke_lines()) == 1
+    out = capsys.readouterr().out
+    assert "FAIL q002: line differs from the v1.jsonl line with the same id" in out
+    assert "FAIL q001" not in out
+
+
+async def test_smoke_id_missing_from_v1_fails(session_factory, smoke_files, tmp_path, capsys):
+    smoke_files["v1"].write_text("".join(json.dumps(line) + "\n" for line in _smoke_lines()[:4]), encoding="utf-8")
+    assert await _run_smoke(session_factory, smoke_files, tmp_path, _smoke_lines()) == 1
+    assert "FAIL q005: id not found in v1.jsonl" in capsys.readouterr().out
+
+
+def test_byte_identity_ignores_line_endings_only(tmp_path):
+    lines = [json.dumps(line) for line in _smoke_lines()]
+    smoke = tmp_path / "smoke.jsonl"
+    smoke.write_bytes(("\n".join(lines) + "\n").encode())
+    v1 = tmp_path / "v1.jsonl"
+    v1.write_bytes(("\r\n".join(lines) + "\r\n").encode())
+    assert validate.check_byte_identity(smoke, v1) == []
+    v1.write_bytes(("\r\n".join(lines).replace('"q003", ', '"q003",  ') + "\r\n").encode())
+    assert [p.id for p in validate.check_byte_identity(smoke, v1)] == ["q003"]

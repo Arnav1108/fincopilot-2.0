@@ -20,11 +20,22 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from evals import metrics
-from evals.common import DEFAULT_MANIFEST_PATH, EXIT_FAILURE, EXIT_OK, bootstrap, fail, load_manifest
+from evals.common import (
+    DEFAULT_MANIFEST_PATH,
+    EXIT_FAILURE,
+    EXIT_OK,
+    SMOKE_MANIFEST_PATH,
+    bootstrap,
+    fail,
+    load_manifest,
+)
 
 log = structlog.get_logger("evals.golden.validate")
 
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
+# Every smoke line must be byte-identical to the v1.jsonl line with the same id (spec req 79b).
+V1_PATH = DEFAULT_GOLDEN_PATH
 
 Category = Literal["figure_text", "figure_table", "narrative", "cross_period", "cross_company", "unanswerable"]
 Unit = Literal["usd", "usd_per_share", "pct", "shares", "count", "ratio"]
@@ -38,6 +49,16 @@ FULL_COUNTS: dict[str, int] = {
     "cross_company": 8,
     "unanswerable": 8,
 }
+# Smoke set: exactly one question of each of these categories (spec req 79b).
+SMOKE_COUNTS: dict[str, int] = {
+    "figure_text": 1,
+    "figure_table": 1,
+    "narrative": 1,
+    "cross_period": 1,
+    "cross_company": 0,
+    "unanswerable": 1,
+}
+SMOKE_DOCUMENT_PREFIX = "AAPL_10-K_"  # the one smoke filing (spec req 79a)
 FIGURE_CATEGORIES = ("figure_text", "figure_table")
 SINGLE_ITEM_CATEGORIES = ("figure_text", "figure_table", "narrative")
 MIN_QUOTE_CHARS = 30  # after metrics.normalise (spec req 29)
@@ -202,6 +223,51 @@ def validate_file(
     return questions, problems
 
 
+# ── Smoke rules (spec reqs 79b, 79c) ───────────────────────────────────────
+
+def check_smoke_questions(questions: list[GoldenQuestion]) -> list[Problem]:
+    """Every evidence document is the AAPL 10-K; the cross_period question has one item."""
+    problems: list[Problem] = []
+    for q in questions:
+        for i, item in enumerate(q.evidence):
+            if not item.document.startswith(SMOKE_DOCUMENT_PREFIX):
+                problems.append(Problem(q.id, f"smoke evidence must come from the AAPL 10-K, not {item.document}", i))
+        if q.category == "cross_period" and len(q.evidence) != 1:
+            problems.append(Problem(q.id, "smoke cross_period question needs exactly 1 evidence item (rule 27a)"))
+    return problems
+
+
+def _lines_by_id(path: Path) -> dict[str, list[bytes]]:
+    """Raw bytes of each line (without its line ending), keyed by the line's ``id``."""
+    by_id: dict[str, list[bytes]] = {}
+    for raw in path.read_bytes().split(b"\n"):
+        line = raw[:-1] if raw.endswith(b"\r") else raw
+        if not line.strip():
+            continue
+        try:
+            qid = json.loads(line).get("id")
+        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            continue
+        if isinstance(qid, str):
+            by_id.setdefault(qid, []).append(line)
+    return by_id
+
+
+def check_byte_identity(smoke_path: Path, v1_path: Path) -> list[Problem]:
+    """Each smoke line equals, byte for byte, the ``v1.jsonl`` line with the same id."""
+    if not v1_path.is_file():
+        fail(f"{v1_path} not found; smoke lines are checked against it (spec req 79c)")
+    v1 = _lines_by_id(v1_path)
+    problems: list[Problem] = []
+    for qid, lines in sorted(_lines_by_id(smoke_path).items()):
+        reference = v1.get(qid)
+        if not reference:
+            problems.append(Problem(qid, f"id not found in {v1_path.name}"))
+        elif any(line != reference[0] for line in lines):
+            problems.append(Problem(qid, f"line differs from the {v1_path.name} line with the same id"))
+    return problems
+
+
 # ── Corpus rules (reqs 27a, 30, 31; plan A10) ──────────────────────────────
 
 Chunk = tuple[uuid.UUID, uuid.UUID, str]  # (chunk_id, document_id, normalised content)
@@ -299,15 +365,35 @@ def report(problems: list[Problem]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.golden.validate", description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_PATH, help="golden .jsonl file")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="seed manifest")
+    parser.add_argument("--golden", type=Path, default=None,
+                        help=f"golden .jsonl file (default {DEFAULT_GOLDEN_PATH}, or {SMOKE_GOLDEN_PATH} with --smoke)")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help=f"seed manifest (default {DEFAULT_MANIFEST_PATH}, or {SMOKE_MANIFEST_PATH} with --smoke)")
+    parser.add_argument("--smoke", action="store_true", help="validate the 5-question smoke set (spec req 79c)")
     return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the CLI and fill the ``--golden``/``--manifest`` defaults for ``--smoke``."""
+    args = build_parser().parse_args(argv)
+    if args.golden is None:
+        args.golden = SMOKE_GOLDEN_PATH if args.smoke else DEFAULT_GOLDEN_PATH
+    if args.manifest is None:
+        args.manifest = SMOKE_MANIFEST_PATH if args.smoke else DEFAULT_MANIFEST_PATH
+    return args
 
 
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     manifest = load_manifest(args.manifest)
-    questions, problems = validate_file(args.golden, manifest)
-    problems += check_cross_period_mix(questions)
+    smoke = bool(getattr(args, "smoke", False))
+    questions, problems = validate_file(
+        args.golden, manifest, expected_counts=SMOKE_COUNTS if smoke else FULL_COUNTS
+    )
+    if smoke:
+        problems += check_smoke_questions(questions)
+        problems += check_byte_identity(args.golden, V1_PATH)
+    else:
+        problems += check_cross_period_mix(questions)  # plan A10 applies to the full set only
     async with session_factory() as db:
         chunks = await load_chunks(db, uuid.UUID(str(manifest["conversation_id"])))
     corpus_problems, counts = check_corpus(questions, manifest["documents"], chunks)
@@ -332,7 +418,7 @@ async def _main(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     bootstrap()
-    return asyncio.run(_main(build_parser().parse_args(argv)))
+    return asyncio.run(_main(parse_args(argv)))
 
 
 if __name__ == "__main__":
