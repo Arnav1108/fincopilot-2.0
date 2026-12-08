@@ -256,6 +256,69 @@ async def test_manifest_mismatch_exits_2_before_any_openai_call(
     openai_mock.assert_not_called()
 
 
+# ── test 9 (k=50 diagnostic pass) ──────────────────────────────────────────
+
+async def test_one_k5_and_one_k50_trace_call_per_answerable_question(
+    session_factory, corpus, openai_mock, spy, tmp_path
+):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert len(spy) == 2 * 3
+    for question in (g["question"] for g in GOLDEN[:3]):
+        calls = [kw for q, kw in spy if q == question]
+        k5 = [kw for kw in calls if kw.get("top_k") == 5]
+        k50 = [kw for kw in calls if kw.get("top_k") == 50]
+        assert len(k5) == 1 and len(k50) == 1 and len(calls) == 2
+        assert "return_trace" not in k5[0]
+        assert k50[0]["return_trace"] is True and "doc_ids" not in k50[0]
+
+
+async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    out = _only_json(tmp_path)
+    diag = out["summary"]["diagnostic_k50"]
+    assert set(diag) == {
+        "pool_recall", "vector_stage_coverage", "fts_stage_coverage", "merged_stage_coverage",
+        "ann_truncated_count",
+    }
+    assert diag["pool_recall"] == 1.0 and diag["vector_stage_coverage"] == 1.0
+    assert diag["merged_stage_coverage"] == 1.0
+    assert 0.0 <= diag["fts_stage_coverage"] <= 1.0
+    # 30 chunks < candidate_k 150, so a short vector stage is not ANN truncation.
+    assert diag["ann_truncated_count"] == 0
+    assert set(out["by_category"]["narrative"]["diagnostic_k50"]) == set(diag)
+
+    q1 = {q["id"]: q for q in out["questions"]}["q001"]["k50"]
+    assert set(q1) == {"first_ranks", "pool_recall", "stage_coverage", "ann_truncated", "counts"}
+    assert q1["first_ranks"] == [1]
+    assert set(q1["stage_coverage"]) == {"vector", "fts", "merged"}
+    assert q1["counts"]["vector"] == 30 and q1["counts"]["final"] == 30
+    assert q1["counts"]["merged"] >= 30 and set(q1["counts"]) == {"vector", "fts", "merged", "final"}
+    assert "(diagnostic)" in capsys.readouterr().out
+
+
+def _trace(vector, fts, merged, candidate_k):
+    def cands(ids):
+        return [MagicMock(chunk_id=i) for i in ids]
+
+    return MagicMock(vector=cands(vector), fts=cands(fts), merged=cands(merged), candidate_k=candidate_k)
+
+
+def test_score_k50_stage_coverage_and_ann_truncation():
+    a, b, c, d = (uuid.uuid4() for _ in range(4))
+    sets = [{a}, {b}]
+    results = [MagicMock(chunk_id=i) for i in (c, a)]
+    trace = _trace(vector=[c, a], fts=[b], merged=[c, a], candidate_k=150)
+    scored = run_retrieval.score_k50(results, trace, sets, conversation_chunks=200)
+    assert scored["first_ranks"] == [2, None]
+    assert scored["pool_recall"] == 0.5
+    assert scored["stage_coverage"] == {"vector": 0.5, "fts": 0.5, "merged": 0.5}
+    assert scored["ann_truncated"] is True  # 2 vector rows < 150 with 200 chunks available
+    assert scored["counts"] == {"vector": 2, "fts": 1, "merged": 2, "final": 2}
+    assert run_retrieval.score_k50(results, trace, sets, conversation_chunks=149)["ann_truncated"] is False
+    full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, candidate_k=150)
+    assert run_retrieval.score_k50(results, full, sets, conversation_chunks=500)["ann_truncated"] is False
+
+
 def test_missing_golden_exits_2(tmp_path):
     with pytest.raises(SystemExit) as exc:
         run_retrieval.load_golden(tmp_path / "nope.jsonl")
@@ -299,6 +362,7 @@ async def test_retrieve_error_is_retried_recorded_and_exits_1(
     by_id = {q["id"]: q for q in out["questions"]}
     assert by_id["q001"]["error"] == "RuntimeError: openai exploded"
     assert by_id["q001"]["k5"] is None
+    assert by_id["q001"]["k50"] is None
     # The other questions still ran, and the errored one is excluded from the means.
     assert by_id["q002"]["error"] is None and by_id["q003"]["error"] is None
     assert out["by_category"]["figure_text"]["n"] == 0

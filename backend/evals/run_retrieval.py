@@ -35,6 +35,7 @@ log = structlog.get_logger("evals.run_retrieval")
 
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 HEADLINE_K = 5
+DIAGNOSTIC_K = 50
 SCHEMA_VERSION = 1
 # A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
 RETRIES = 3
@@ -42,6 +43,9 @@ RETRY_DELAY_S = 2.0
 _sleep = asyncio.sleep  # module-level so tests can skip the back-off
 
 HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
+STAGES = ("vector", "fts", "merged")
+# Per-question k=50 values averaged into ``diagnostic_k50`` (``ann_truncated`` is summed).
+DIAGNOSTIC_KEYS = ("pool_recall", "vector_stage_coverage", "fts_stage_coverage", "merged_stage_coverage")
 
 
 # ── Inputs ─────────────────────────────────────────────────────────────────
@@ -166,20 +170,71 @@ def score_k5(
     return scored
 
 
+def _stage_coverage(ids: set[uuid.UUID], sets: list[set[uuid.UUID]]) -> float:
+    """Fraction of evidence items with at least one relevant id in ``ids``."""
+    return sum(1 for s in sets if s & ids) / len(sets)
+
+
+def score_k50(
+    results: list[Any], trace: Any, sets: list[set[uuid.UUID]], conversation_chunks: int
+) -> dict[str, Any]:
+    """Diagnostic metrics for one ``top_k=50, return_trace=True`` call (spec req 44).
+
+    ``merged`` is the actual pre-rerank pool (plan A12): the vector candidates when FTS
+    found nothing or raised. ``ann_truncated`` flags a vector stage that returned fewer
+    than ``candidate_k`` rows although the conversation holds at least that many chunks
+    (audit F4).
+    """
+    ids = [r.chunk_id for r in results]
+    ranks = metrics.first_ranks(ids[:DIAGNOSTIC_K], sets)
+    stages = {
+        "vector": [c.chunk_id for c in trace.vector],
+        "fts": [c.chunk_id for c in trace.fts],
+        "merged": [c.chunk_id for c in trace.merged],
+    }
+    return {
+        "first_ranks": ranks,
+        "pool_recall": metrics.evidence_coverage_at_k(ranks, DIAGNOSTIC_K),
+        "stage_coverage": {name: _stage_coverage(set(stage), sets) for name, stage in stages.items()},
+        "ann_truncated": len(trace.vector) < trace.candidate_k and conversation_chunks >= trace.candidate_k,
+        "counts": {**{name: len(stage) for name, stage in stages.items()}, "final": len(results)},
+    }
+
+
 # ── Output ─────────────────────────────────────────────────────────────────
 
 def summarise(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """``headline_k5`` overall and per category (spec reqs 41, 48)."""
-    flat = [
-        {"category": r["category"], "error": r["error"], **{k: (r["k5"] or {}).get(k) for k in HEADLINE_KEYS}}
-        for r in records
-    ]
-    agg = metrics.aggregate(flat, HEADLINE_KEYS)
+    """``headline_k5`` and ``diagnostic_k50``, overall and per category (spec reqs 41, 48)."""
+    flat = []
+    for r in records:
+        k5, k50 = r["k5"] or {}, r["k50"] or {}
+        coverage = k50.get("stage_coverage") or {}
+        flat.append({
+            "category": r["category"],
+            "error": r["error"],
+            **{k: k5.get(k) for k in HEADLINE_KEYS},
+            "pool_recall": k50.get("pool_recall"),
+            **{f"{stage}_stage_coverage": coverage.get(stage) for stage in STAGES},
+            "ann_truncated": k50.get("ann_truncated"),
+        })
+    agg = metrics.aggregate(flat, HEADLINE_KEYS + DIAGNOSTIC_KEYS)
 
-    def section(group: dict[str, Any]) -> dict[str, Any]:
-        return {"n": group["n"], "n_errors": group["n_errors"], "headline_k5": {k: group[k] for k in HEADLINE_KEYS}}
+    def section(group: dict[str, Any], category: str | None) -> dict[str, Any]:
+        members = [f for f in flat if not f["error"] and category in (None, f["category"])]
+        return {
+            "n": group["n"],
+            "n_errors": group["n_errors"],
+            "headline_k5": {k: group[k] for k in HEADLINE_KEYS},
+            "diagnostic_k50": {
+                **{k: group[k] for k in DIAGNOSTIC_KEYS},
+                "ann_truncated_count": sum(1 for f in members if f["ann_truncated"]),
+            },
+        }
 
-    return section(agg["overall"]), {cat: section(g) for cat, g in agg["by_category"].items()}
+    return (
+        section(agg["overall"], None),
+        {cat: section(g, cat) for cat, g in agg["by_category"].items()},
+    )
 
 
 def print_headline(summary: dict[str, Any]) -> None:
@@ -188,6 +243,9 @@ def print_headline(summary: dict[str, Any]) -> None:
         value = summary["headline_k5"][key]
         label = f"{key}@5" + (" (diagnostic)" if key in ("any_hit", "doc_matched_hit") else "")
         print(f"  {label:<28} {'n/a' if value is None else f'{value:.3f}'}")
+    for key, value in summary["diagnostic_k50"].items():
+        shown = "n/a" if value is None else (str(value) if isinstance(value, int) else f"{value:.3f}")
+        print(f"  {key + ' (diagnostic)':<28} {shown}")
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
@@ -225,12 +283,18 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     for q in answerable:
         sets = relevant_sets(q["evidence"], chunks)
         evidence_doc_ids = [doc_ids.get(e["document"]) for e in q["evidence"]]
-        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None, "k5": None}
+        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None, "k5": None, "k50": None}
         try:
+            # One call per k: a k=50 list is never sliced to score k=5 (spec reqs 43-45, audit F3).
             results = await call_retrieve(
                 session_factory, user_id, conversation_id, q["question"], top_k=HEADLINE_K
             )
             record["k5"] = score_k5(results, sets, evidence_doc_ids)
+            results50, trace = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"],
+                top_k=DIAGNOSTIC_K, return_trace=True,
+            )
+            record["k50"] = score_k50(results50, trace, sets, len(chunks))
         except RetrieveFailed as exc:
             record["error"] = str(exc)
             log.error("eval_question_failed", id=q["id"], error=str(exc))
@@ -251,6 +315,7 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
             "n_errors": n_errors,
             "complete": n_errors == 0,
             "headline_k5": overall["headline_k5"],
+            "diagnostic_k50": overall["diagnostic_k50"],
         },
         "skipped_unanswerable": {"count": len(skipped), "ids": skipped},
         "by_category": by_category,
