@@ -7,8 +7,10 @@ and 2 when an input file is missing.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,6 +199,77 @@ def validate_file(
     return questions, problems
 
 
+# ── Corpus rules (reqs 27a, 30, 31) ──────────────────────────────
+
+Chunk = tuple[uuid.UUID, uuid.UUID, str]  # (chunk_id, document_id, normalised content)
+
+
+async def load_chunks(db: Any, conversation_id: uuid.UUID) -> list[Chunk]:
+    """Every chunk of the manifest conversation, with its content normalised once."""
+    from sqlalchemy import select
+
+    from app.models.document import DocumentChunk
+
+    rows = await db.execute(
+        select(DocumentChunk.id, DocumentChunk.document_id, DocumentChunk.content).where(
+            DocumentChunk.conversation_id == conversation_id
+        )
+    )
+    return [(cid, did, metrics.normalise(content or "")) for cid, did, content in rows.all()]
+
+
+@dataclass(frozen=True)
+class MatchCount:
+    """Relevant-chunk counts for one evidence item (spec req 31)."""
+
+    id: str
+    evidence_index: int
+    document: str
+    own_document: int
+    corpus: int
+
+
+def check_corpus(
+    questions: list[GoldenQuestion], manifest_documents: dict[str, Any], chunks: list[Chunk]
+) -> tuple[list[Problem], list[MatchCount]]:
+    """Corpus match (req 30) and the labelling rule (req 27a), plus per-item match counts.
+
+    An item must be relevant (req 34) to at least one chunk of its own labelled document.
+    A question with 2 or more items fails when one chunk is relevant to every item: a
+    single passage answers it, so evidence must list only that passage.
+    """
+    problems: list[Problem] = []
+    counts: list[MatchCount] = []
+    for q in questions:
+        relevant: list[set[uuid.UUID]] = []
+        for i, item in enumerate(q.evidence):
+            windows = metrics.quote_windows(item.answer_quote)
+            hits = [(cid, did) for cid, did, text in chunks if metrics.matches_windows(text, windows)]
+            relevant.append({cid for cid, _ in hits})
+            doc_id = manifest_documents.get(item.document)
+            own = sum(1 for _, did in hits if doc_id is not None and str(did) == str(doc_id))
+            counts.append(MatchCount(q.id, i, item.document, own, len(hits)))
+            if doc_id is not None and own == 0:
+                where = f"; found in {len(hits)} chunk(s) of other documents" if hits else ""
+                problems.append(Problem(q.id, f"answer_quote matches no chunk of {item.document}{where}", i))
+        if len(relevant) >= 2:
+            shared = set.intersection(*relevant)
+            if shared:
+                problems.append(Problem(
+                    q.id,
+                    f"one chunk ({sorted(shared, key=str)[0]}) is relevant to every evidence item; "
+                    "list only that passage (labelling rule 27a)",
+                ))
+    return problems, counts
+
+
+def print_match_counts(counts: list[MatchCount]) -> None:
+    """Per-item duplication diagnostic (spec req 31, audit F5)."""
+    print("id    ev  own  corpus  document")
+    for c in counts:
+        print(f"{c.id:<5} {c.evidence_index:>2} {c.own_document:>4} {c.corpus:>7}  {c.document}")
+
+
 def report(problems: list[Problem]) -> None:
     for problem in problems:
         print(f"FAIL {problem}")
@@ -212,9 +285,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run(args: argparse.Namespace) -> int:
+async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     manifest = load_manifest(args.manifest)
     questions, problems = validate_file(args.golden, manifest)
+    async with session_factory() as db:
+        chunks = await load_chunks(db, uuid.UUID(str(manifest["conversation_id"])))
+    corpus_problems, counts = check_corpus(questions, manifest["documents"], chunks)
+    problems += corpus_problems
+    print_match_counts(counts)
     if problems:
         report(problems)
         print(f"{len(problems)} problem(s) in {args.golden}")
@@ -223,9 +301,18 @@ def run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+async def _main(args: argparse.Namespace) -> int:
+    from app.database import AsyncSessionFactory, engine
+
+    try:
+        return await run(args, session_factory=AsyncSessionFactory)
+    finally:
+        await engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> int:
     bootstrap()
-    return run(build_parser().parse_args(argv))
+    return asyncio.run(_main(build_parser().parse_args(argv)))
 
 
 if __name__ == "__main__":
