@@ -20,6 +20,7 @@ import structlog
 from evals import metrics
 from evals.common import (
     DEFAULT_MANIFEST_PATH,
+    SMOKE_MANIFEST_PATH,
     EXIT_FAILURE,
     EXIT_OK,
     bootstrap,
@@ -34,6 +35,7 @@ from evals.common import (
 log = structlog.get_logger("evals.run_retrieval")
 
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 HEADLINE_K = 5
 DIAGNOSTIC_K = 50
 SCHEMA_VERSION = 1
@@ -252,6 +254,82 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool) or isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, (dict, list)):
+        return "`" + json.dumps(value, sort_keys=True) + "`"
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _table(header: list[str], rows: list[list[Any]]) -> list[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(_fmt(cell) for cell in row) + " |" for row in rows]
+    return lines
+
+
+def config_rows(config: dict[str, Any]) -> list[list[Any]]:
+    """Config snapshot rows; the EXPLAIN plans stay in the JSON, only ``uses_hnsw`` is shown."""
+    rows: list[list[Any]] = []
+    for key, value in config.items():
+        if key == "explain":
+            rows.append(["explain.uses_hnsw", value.get("uses_hnsw")])
+        else:
+            rows.append([key, value])
+    return rows
+
+
+def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
+    """The Markdown report (spec req 49): config, headline, per-category and diagnostics
+    tables, then the questions with ``hit_at_5 == 0``. ``questions`` maps id to text."""
+    summary = output["summary"]
+    title = "Retrieval eval" + (" (smoke)" if output["config"].get("smoke") else "")
+    lines = [f"# {title}: {output['mode']}", "", f"- run_id: `{output['run_id']}`",
+             f"- answerable: {summary['n_answerable']}, errors: {summary['n_errors']}, "
+             f"complete: {summary['complete']}",
+             f"- skipped_unanswerable: {output['skipped_unanswerable']['count']}", ""]
+    lines += ["## Config", ""] + _table(["setting", "value"], config_rows(output["config"])) + [""]
+
+    head = summary["headline_k5"]
+    lines += ["## Headline (top_k=5)", ""] + _table(["metric", "value"], [
+        ["hit@5", head["hit"]], ["mrr@5", head["mrr"]], ["ndcg@5", head["ndcg"]],
+        ["evidence_coverage@5", head["evidence_coverage"]],
+        ["any_hit@5 (diagnostic)", head["any_hit"]],
+        ["doc_matched_hit@5 (diagnostic)", head["doc_matched_hit"]],
+    ]) + [""]
+
+    lines += ["## By category (top_k=5)", ""] + _table(
+        ["category", "n", "errors", *(f"{k}@5" for k in HEADLINE_KEYS)],
+        [[cat, sec["n"], sec["n_errors"], *(sec["headline_k5"][k] for k in HEADLINE_KEYS)]
+         for cat, sec in output["by_category"].items()],
+    ) + [""]
+
+    diag_keys = list(summary["diagnostic_k50"])
+    lines += ["## Diagnostics (top_k=50, diagnostic)", ""] + _table(
+        ["scope", "n", *diag_keys],
+        [["overall", summary["n_answerable"] - summary["n_errors"], *summary["diagnostic_k50"].values()]]
+        + [[cat, sec["n"], *(sec["diagnostic_k50"][k] for k in diag_keys)]
+           for cat, sec in output["by_category"].items()],
+    ) + [""]
+
+    misses = [q for q in output["questions"] if not q["error"] and q["k5"] and q["k5"]["hit"] == 0]
+    lines += ["## Questions with hit@5 = 0", ""]
+    if misses:
+        lines += _table(["id", "category", "question"], [[q["id"], q["category"], questions.get(q["id"], "")]
+                                                         for q in misses])
+    else:
+        lines.append("None.")
+    errored = [q for q in output["questions"] if q["error"]]
+    if errored:
+        lines += ["", "## Errored questions", ""] + _table(["id", "category", "error"],
+                                                           [[q["id"], q["category"], q["error"]] for q in errored])
+    return "\n".join(lines) + "\n"
+
+
 # ── Golden mode ────────────────────────────────────────────────────────────
 
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
@@ -321,12 +399,14 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
         "by_category": by_category,
         "questions": records,
     }
-    stem = results_path("retrieval", out_dir=args.out, sha=config["git_sha"])
-    json_path = stem.with_suffix(".json")
+    stem = results_path("retrieval", smoke=args.smoke, out_dir=args.out, sha=config["git_sha"])
+    json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
     write_json(json_path, output)
+    md_path.write_text(render_markdown(output, {q["id"]: q["question"] for q in golden}), encoding="utf-8")
     log.info("eval_run_completed", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=duration_s)
     print_headline(output["summary"])
     print(f"wrote {json_path}")
+    print(f"wrote {md_path}")
     return EXIT_FAILURE if n_errors else EXIT_OK
 
 
@@ -334,12 +414,25 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.run_retrieval", description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_PATH, help="golden .jsonl file")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="seed manifest")
+    parser.add_argument("--golden", type=Path, default=None,
+                        help=f"golden .jsonl file (default {DEFAULT_GOLDEN_PATH}, or {SMOKE_GOLDEN_PATH} with --smoke)")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help=f"seed manifest (default {DEFAULT_MANIFEST_PATH}, or {SMOKE_MANIFEST_PATH} with --smoke)")
     parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
+    parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
     parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
     return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the CLI and fill the ``--golden``/``--manifest`` defaults for ``--smoke``."""
+    args = build_parser().parse_args(argv)
+    if args.golden is None:
+        args.golden = SMOKE_GOLDEN_PATH if args.smoke else DEFAULT_GOLDEN_PATH
+    if args.manifest is None:
+        args.manifest = SMOKE_MANIFEST_PATH if args.smoke else DEFAULT_MANIFEST_PATH
+    return args
 
 
 async def _main(args: argparse.Namespace) -> int:
@@ -352,7 +445,7 @@ async def _main(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
     return asyncio.run(_main(args))
 

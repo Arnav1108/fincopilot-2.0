@@ -178,7 +178,7 @@ def spy(monkeypatch):
 
 
 def _args(corpus, tmp_path, **overrides):
-    ns = run_retrieval.build_parser().parse_args([
+    ns = run_retrieval.parse_args([
         "--golden", str(corpus["golden_path"]), "--manifest", str(corpus["manifest_path"]),
         "--out", str(tmp_path / "results"),
     ])
@@ -317,6 +317,61 @@ def test_score_k50_stage_coverage_and_ann_truncation():
     assert run_retrieval.score_k50(results, trace, sets, conversation_chunks=149)["ann_truncated"] is False
     full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, candidate_k=150)
     assert run_retrieval.score_k50(results, full, sets, conversation_chunks=500)["ann_truncated"] is False
+
+
+# ── test 10a and req 49 (Markdown, --smoke) ───────────────────────────────
+
+def test_smoke_defaults_and_explicit_paths():
+    smoke = run_retrieval.parse_args(["--smoke"])
+    assert smoke.golden == Path("evals/golden/smoke.jsonl")
+    assert smoke.manifest == Path("evals/golden/manifest.smoke.json")
+    full = run_retrieval.parse_args([])
+    assert full.golden == Path("evals/golden/v1.jsonl") and full.manifest == Path("evals/golden/manifest.json")
+    assert full.smoke is False
+    explicit = run_retrieval.parse_args(["--smoke", "--golden", "g.jsonl", "--manifest", "m.json"])
+    assert explicit.golden == Path("g.jsonl") and explicit.manifest == Path("m.json")
+
+
+async def test_smoke_run_writes_smoke_files(session_factory, corpus, openai_mock, spy, tmp_path):
+    code = await run_retrieval.run(_args(corpus, tmp_path, smoke=True), session_factory=session_factory)
+    assert code == 0
+    results = tmp_path / "results"
+    json_files = list(results.glob("retrieval-smoke-*.json"))
+    md_files = list(results.glob("retrieval-smoke-*.md"))
+    assert len(json_files) == 1 and len(md_files) == 1
+    assert json_files[0].stem == md_files[0].stem
+    out = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert out["config"]["smoke"] is True
+
+
+async def test_markdown_sections_in_order(session_factory, corpus, openai_mock, monkeypatch, tmp_path):
+    # Make q003 miss: its query embedding points at a filler chunk, and FTS cannot find it.
+    monkeypatch.setitem(QUERY_VECTORS, GOLDEN[2]["question"], _one_hot(_slot(1, 1)))
+    original = retrieval_service.retrieve
+
+    async def no_hit_for_q003(db, user_id, conversation_id, query, *args, **kwargs):
+        out = await original(db, user_id, conversation_id, query, *args, **kwargs)
+        if query != GOLDEN[2]["question"]:
+            return out
+        results, trace = out if isinstance(out, tuple) else (out, None)
+        target = corpus["documents"][FILENAMES[2]]
+        kept = [r for r in results if r.document_id != target]
+        return (kept, trace) if trace is not None else kept
+
+    monkeypatch.setattr(retrieval_service, "retrieve", no_hit_for_q003)
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
+    headings = [line for line in md.splitlines() if line.startswith("## ")]
+    assert headings == [
+        "## Config", "## Headline (top_k=5)", "## By category (top_k=5)",
+        "## Diagnostics (top_k=50, diagnostic)", "## Questions with hit@5 = 0",
+    ]
+    assert "any_hit@5 (diagnostic)" in md and "doc_matched_hit@5 (diagnostic)" in md
+    assert "| explain.uses_hnsw |" in md
+    miss_section = md.split("## Questions with hit@5 = 0", 1)[1]
+    assert "| q003 | narrative | What supply chain risks does Nvidia describe? |" in miss_section
+    assert "q001" not in miss_section
+    assert not any(quote in md for quote in QUOTES.values())
 
 
 def test_missing_golden_exits_2(tmp_path):
