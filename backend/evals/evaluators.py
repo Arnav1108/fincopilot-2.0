@@ -6,6 +6,8 @@ functions that need them, so importing this module never runs ahead of
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -197,3 +199,136 @@ def router_override_predicate(query: str) -> bool:
     fetch_keywords = {"fetch", "get", "download", "retrieve", "pull"}
     doc_keywords = {"10-k", "10k", "annual report", "earnings transcript", "sec", "edgar", "filing"}
     return any(f in query_lower for f in fetch_keywords) and any(d in query_lower for d in doc_keywords)
+
+
+# ── LLM judges (spec reqs 66-68) ───────────────────────────────────────────
+
+DEFAULT_JUDGE_MODEL = "gpt-4o"
+JUDGE_ATTEMPTS = 2  # one retry on unparsable JSON (spec edge case)
+
+# The synthesizer's hard-coded no-docs reply (synthesizer.py:178). An answer equal to it
+# is an abstention without a judge call (spec req 67).
+NO_DOCS_MESSAGE = "No documents uploaded yet. Please attach a file to get started."
+
+FAITHFULNESS_PROMPT = """\
+You are grading whether an answer from a financial research assistant is supported by the numbered source chunks it was given.
+
+Split the answer into its atomic factual claims (figures, dates, comparisons, statements about the company). Ignore greetings, hedges, formatting and citation markers such as [1]. For each claim, decide whether the source chunks support it. A claim is supported only if the chunks state it or it follows by simple arithmetic from figures in the chunks. Do not use outside knowledge.
+
+Respond with a JSON object and nothing else:
+{"supported_claims": <int>, "unsupported_claims": <int>, "unsupported": [<short quote of each unsupported claim>]}
+If the answer makes no factual claims, return 0 for both counts."""
+
+ABSTENTION_PROMPT = """\
+You are grading whether a financial research assistant declined to answer a question.
+
+The assistant abstained if its answer says it cannot find, does not have, or cannot determine the requested information, or only asks the user for documents or clarification, without giving a substantive answer to the question. An answer that gives the requested facts or figures, even with caveats, did not abstain.
+
+Respond with a JSON object and nothing else:
+{"abstained": <true or false>}"""
+
+JUDGE_PROMPTS = {"faithfulness": FAITHFULNESS_PROMPT, "abstention": ABSTENTION_PROMPT}
+
+
+def judge_prompt_sha256() -> dict[str, str]:
+    """SHA-256 of each judge prompt, for the config snapshot (spec req 68)."""
+    return {name: hashlib.sha256(prompt.encode("utf-8")).hexdigest() for name, prompt in JUDGE_PROMPTS.items()}
+
+
+def _nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _check_faithfulness(data: Any) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("judge reply is not a JSON object")
+    if not (_nonneg_int(data.get("supported_claims")) and _nonneg_int(data.get("unsupported_claims"))):
+        raise ValueError("supported_claims and unsupported_claims must be non-negative integers")
+    unsupported = data.get("unsupported", [])
+    if not isinstance(unsupported, list) or not all(isinstance(x, str) for x in unsupported):
+        raise ValueError("unsupported must be a list of strings")
+
+
+def _check_abstention(data: Any) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("abstained"), bool):
+        raise ValueError('judge reply must be {"abstained": bool}')
+
+
+async def _judge(system: str, user: str, check: Any, *, model: str, client: Any) -> tuple[dict | None, str | None]:
+    """Ask the judge for JSON; retry once when the reply is unparsable or invalid.
+
+    Returns ``(data, None)`` or, after the retry, ``(None, judge_error)``. API errors
+    are treated like unparsable replies, so one bad call never stops the run.
+    """
+    if client is None:
+        from app.services.openai_client import openai_client
+
+        client = openai_client
+    error = "no judge attempt made"
+    for _ in range(JUDGE_ATTEMPTS):
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                temperature=0,
+                response_format={"type": "json_object"},
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            )
+            data = json.loads(response.choices[0].message.content or "")
+            check(data)
+            return data, None
+        except Exception as exc:  # noqa: BLE001 - recorded as judge_error (spec edge case)
+            error = f"{type(exc).__name__}: {exc}"[:300]
+    return None, error
+
+
+async def faithfulness(
+    question: str,
+    final_output: str,
+    reranked_chunks: Sequence[Mapping[str, Any]],
+    rag_used: bool,
+    *,
+    model: str = DEFAULT_JUDGE_MODEL,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Share of the answer's claims supported by the synthesizer's chunks (spec req 66).
+
+    Runs only when ``rag_used`` and the answer is non-empty; otherwise ``score`` is
+    ``None`` with no judge call. ``score`` is ``None`` too when the answer makes no
+    claims, or when the judge failed twice (then ``judge_error`` is set).
+    """
+    if not rag_used or not (final_output or "").strip():
+        return {"score": None, "judge_error": None, "raw": None}
+    user = (
+        f"Question:\n{question}\n\nNumbered source chunks:\n{build_judge_context(reranked_chunks)}"
+        f"\n\nAnswer:\n{final_output}"
+    )
+    data, error = await _judge(FAITHFULNESS_PROMPT, user, _check_faithfulness, model=model, client=client)
+    if data is None:
+        return {"score": None, "judge_error": error, "raw": None}
+    total = data["supported_claims"] + data["unsupported_claims"]
+    return {"score": data["supported_claims"] / total if total else None, "judge_error": None, "raw": data}
+
+
+async def abstention(
+    question: str,
+    final_output: str,
+    answerable: bool,
+    *,
+    model: str = DEFAULT_JUDGE_MODEL,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Binary abstention judge over the question and answer only (spec req 67).
+
+    ``abstention_correct`` is ``abstained`` for unanswerable questions and
+    ``not abstained`` for answerable ones; both are ``None`` when the judge failed.
+    """
+    if final_output == NO_DOCS_MESSAGE:
+        abstained: bool | None = True
+        data, error = {"abstained": True, "short_circuit": "no_docs_message"}, None
+    else:
+        user = f"Question:\n{question}\n\nAnswer:\n{final_output}"
+        data, error = await _judge(ABSTENTION_PROMPT, user, _check_abstention, model=model, client=client)
+        abstained = data["abstained"] if data is not None else None
+    correct = None if abstained is None else (abstained if not answerable else not abstained)
+    return {"abstained": abstained, "abstention_correct": correct, "judge_error": error, "raw": data}
+

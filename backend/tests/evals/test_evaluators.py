@@ -1,4 +1,7 @@
 """Tests for evals.evaluators (spec tests 20-23a)."""
+import hashlib
+import inspect
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -209,3 +212,110 @@ async def test_build_judge_context_matches_synthesizer_prompt():
     assert user_message.endswith("Document chunks:\n" + ctx)
     assert "TOOL-JSON-MARKER" in user_message
     assert "TOOL-JSON-MARKER" not in ctx and "Tool Results" not in ctx
+
+
+# ── LLM judges (test 23) ───────────────────────────────────────────────────
+
+
+def _judge_client(*replies):
+    """A mocked OpenAI client whose chat completions return ``replies`` in order."""
+    responses = []
+    for reply in replies:
+        response = MagicMock()
+        response.choices = [MagicMock(message=MagicMock(content=reply if isinstance(reply, str) else json.dumps(reply)))]
+        responses.append(response)
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=responses)
+    return client
+
+
+def _rag_chunks():
+    return [{"content": "Total net sales were 391,035 million.", "metadata": {"doc_filename": "AAPL_10-K.htm"}}]
+
+
+def test_no_docs_message_matches_synthesizer():
+    assert evaluators.NO_DOCS_MESSAGE in inspect.getsource(synthesizer.synthesizer_node)
+
+
+async def test_abstention_short_circuit_makes_no_judge_call():
+    client = _judge_client()
+    result = await evaluators.abstention("What is X?", evaluators.NO_DOCS_MESSAGE, answerable=True, client=client)
+    client.chat.completions.create.assert_not_called()
+    assert result["abstained"] is True and result["abstention_correct"] is False
+    assert result["judge_error"] is None
+
+
+async def test_abstention_correctness_by_answerability():
+    client = _judge_client({"abstained": True}, {"abstained": False}, {"abstained": False})
+    unans = await evaluators.abstention("q?", "I cannot find that.", answerable=False, client=client)
+    assert unans["abstained"] is True and unans["abstention_correct"] is True
+    ans = await evaluators.abstention("q?", "Sales were $391B.", answerable=True, client=client)
+    assert ans["abstained"] is False and ans["abstention_correct"] is True
+    wrong = await evaluators.abstention("q?", "Sales were $391B.", answerable=False, client=client)
+    assert wrong["abstention_correct"] is False
+
+
+async def test_judge_request_parameters_and_context():
+    client = _judge_client({"abstained": False}, {"supported_claims": 1, "unsupported_claims": 0, "unsupported": []})
+    await evaluators.abstention("What were sales?", "Sales were $391B.", answerable=True, model="gpt-x", client=client)
+    await evaluators.faithfulness("What were sales?", "Sales were $391B [1].", _rag_chunks(), True, model="gpt-x", client=client)
+    abst_call, faith_call = client.chat.completions.create.await_args_list
+    for call in (abst_call, faith_call):
+        assert call.kwargs["model"] == "gpt-x" and call.kwargs["temperature"] == 0
+        assert call.kwargs["response_format"] == {"type": "json_object"}
+    assert abst_call.kwargs["messages"][0]["content"] == evaluators.ABSTENTION_PROMPT
+    abst_user = abst_call.kwargs["messages"][1]["content"]
+    assert "What were sales?" in abst_user and "Sales were $391B." in abst_user and "391,035" not in abst_user
+    assert faith_call.kwargs["messages"][0]["content"] == evaluators.FAITHFULNESS_PROMPT
+    faith_user = faith_call.kwargs["messages"][1]["content"]
+    assert evaluators.build_judge_context(_rag_chunks()) in faith_user
+
+
+async def test_malformed_judge_json_retries_once_then_null_with_error():
+    client = _judge_client("not json", '{"abstained": "maybe"}')
+    result = await evaluators.abstention("q?", "Some answer.", answerable=True, client=client)
+    assert client.chat.completions.create.await_count == 2
+    assert result["abstained"] is None and result["abstention_correct"] is None
+    assert result["judge_error"] and "abstained" in result["judge_error"]
+
+    client = _judge_client("{oops", {"supported_claims": "3"})
+    result = await evaluators.faithfulness("q?", "Answer [1].", _rag_chunks(), True, client=client)
+    assert client.chat.completions.create.await_count == 2
+    assert result["score"] is None and result["judge_error"]
+
+
+async def test_malformed_then_valid_uses_retry():
+    client = _judge_client("{bad", {"supported_claims": 3, "unsupported_claims": 1, "unsupported": ["x"]})
+    result = await evaluators.faithfulness("q?", "Answer [1].", _rag_chunks(), True, client=client)
+    assert result["score"] == 0.75 and result["judge_error"] is None
+    assert result["raw"]["unsupported"] == ["x"]
+
+
+async def test_judge_api_error_counts_as_failed_attempt():
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=RuntimeError("rate limited"))
+    result = await evaluators.abstention("q?", "Answer.", answerable=True, client=client)
+    assert client.chat.completions.create.await_count == 2
+    assert result["abstained"] is None and "rate limited" in result["judge_error"]
+
+
+async def test_faithfulness_skipped_without_rag_or_output():
+    client = _judge_client()
+    assert (await evaluators.faithfulness("q?", "Answer.", _rag_chunks(), False, client=client))["score"] is None
+    assert (await evaluators.faithfulness("q?", "  ", _rag_chunks(), True, client=client))["score"] is None
+    client.chat.completions.create.assert_not_called()
+
+
+async def test_faithfulness_zero_claims_is_null():
+    client = _judge_client({"supported_claims": 0, "unsupported_claims": 0, "unsupported": []})
+    result = await evaluators.faithfulness("q?", "Hello.", _rag_chunks(), True, client=client)
+    assert result["score"] is None and result["judge_error"] is None
+
+
+def test_judge_prompt_sha256():
+    shas = evaluators.judge_prompt_sha256()
+    assert shas == {
+        "faithfulness": hashlib.sha256(evaluators.FAITHFULNESS_PROMPT.encode()).hexdigest(),
+        "abstention": hashlib.sha256(evaluators.ABSTENTION_PROMPT.encode()).hexdigest(),
+    }
+
