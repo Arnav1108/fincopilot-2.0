@@ -41,6 +41,9 @@ FULL_COUNTS: dict[str, int] = {
 FIGURE_CATEGORIES = ("figure_text", "figure_table")
 SINGLE_ITEM_CATEGORIES = ("figure_text", "figure_table", "narrative")
 MIN_QUOTE_CHARS = 30  # after metrics.normalise (spec req 29)
+# Plan A10: in full validation, at least this many cross_period questions need evidence
+# from 2 distinct documents, so 10-K-vs-10-Q retrieval is tested.
+MIN_TWO_DOCUMENT_CROSS_PERIOD = 4
 
 
 class Evidence(BaseModel):
@@ -199,7 +202,7 @@ def validate_file(
     return questions, problems
 
 
-# ── Corpus rules (reqs 27a, 30, 31) ──────────────────────────────
+# ── Corpus rules (reqs 27a, 30, 31; plan A10) ──────────────────────────────
 
 Chunk = tuple[uuid.UUID, uuid.UUID, str]  # (chunk_id, document_id, normalised content)
 
@@ -263,6 +266,22 @@ def check_corpus(
     return problems, counts
 
 
+def check_cross_period_mix(questions: list[GoldenQuestion]) -> list[Problem]:
+    """Plan A10: at least 4 cross_period questions with evidence from 2 distinct documents.
+
+    When the rule fails, every cross_period question without two documents is listed.
+    """
+    cross = [q for q in questions if q.category == "cross_period"]
+    two_doc = [q for q in cross if len({item.document for item in q.evidence}) >= 2]
+    if len(two_doc) >= MIN_TWO_DOCUMENT_CROSS_PERIOD:
+        return []
+    reason = (
+        f"only {len(two_doc)} of {len(cross)} cross_period questions use 2 distinct documents; "
+        f"at least {MIN_TWO_DOCUMENT_CROSS_PERIOD} must (plan A10)"
+    )
+    return [Problem(q.id, reason) for q in cross if q not in two_doc]
+
+
 def print_match_counts(counts: list[MatchCount]) -> None:
     """Per-item duplication diagnostic (spec req 31, audit F5)."""
     print("id    ev  own  corpus  document")
@@ -288,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     manifest = load_manifest(args.manifest)
     questions, problems = validate_file(args.golden, manifest)
+    problems += check_cross_period_mix(questions)
     async with session_factory() as db:
         chunks = await load_chunks(db, uuid.UUID(str(manifest["conversation_id"])))
     corpus_problems, counts = check_corpus(questions, manifest["documents"], chunks)

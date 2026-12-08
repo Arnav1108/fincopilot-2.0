@@ -1,4 +1,4 @@
-"""Tests for evals.golden.validate (spec tests 12, 13, 13a).
+"""Tests for evals.golden.validate (spec tests 12, 13, 13a; plan X4).
 
 The corpus tests are DB-backed against ``fincopilot_test`` through the root conftest
 (plan A2).
@@ -244,7 +244,7 @@ def test_ticker_of():
     assert validate.ticker_of("AAPL_10-K_2024-09-28.htm") == "AAPL"
 
 
-# ── DB-backed corpus checks (tests 13, 13a) ──────────────────────
+# ── DB-backed corpus checks (tests 13, 13a; plan X4) ──────────────────────
 
 OTHER_QUOTE = "Operating expenses increased primarily due to higher research and development headcount"
 SHARED = OTHER_QUOTE + " and " + QUOTE_2  # one chunk relevant to both quotes
@@ -356,3 +356,25 @@ async def test_labelling_rule_one_chunk_holding_every_quote_fails(session_factor
 async def test_labelling_rule_quotes_in_different_chunks_pass(session_factory, corpus, tmp_path):
     lines = _with(XC, evidence=[_ev(AAPL_K, QUOTE), _ev(MSFT_K, QUOTE_2)])
     assert await _run(session_factory, corpus, tmp_path, lines) == 0
+
+
+# plan X4 (A10); the --smoke half is in the smoke tests
+async def test_three_two_document_cross_period_questions_fail(session_factory, corpus, tmp_path, capsys):
+    assert await _run(session_factory, corpus, tmp_path, _valid_set(two_document_cross_period=3)) == 1
+    out = capsys.readouterr().out
+    listed = sorted(line.split(":", 1)[0][5:] for line in out.splitlines()
+                    if line.startswith("FAIL ") and "plan A10" in line)
+    assert listed == [f"q{n:03d}" for n in range(40, 45)]  # the 5 single-document ones
+    assert "only 3 of 8 cross_period questions use 2 distinct documents" in out
+
+
+async def test_four_two_document_cross_period_questions_pass(session_factory, corpus, tmp_path):
+    assert await _run(session_factory, corpus, tmp_path, _valid_set(two_document_cross_period=4)) == 0
+
+
+def test_cross_period_mix_counts_distinct_documents_not_items(tmp_path):
+    lines = _valid_set(two_document_cross_period=0)
+    questions, _ = validate.parse_golden(_write(tmp_path, lines))
+    for q in questions[XP:XP + 4]:
+        q.evidence.append(validate.Evidence(document=AAPL_K, answer_quote=QUOTE, answer_pages=None))
+    assert len(validate.check_cross_period_mix(questions)) == 8
