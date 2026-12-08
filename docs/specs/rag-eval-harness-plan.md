@@ -610,6 +610,15 @@ Tests not in the spec's testing plan:
   - **Corpus accepted as resolved.** The 10 filings `resolve` picked are pinned in `corpus.json`. NVDA's and XOM's newest 10-Qs are a quarter behind (NVDA filed an `NT 10-Q` on 2026-12-04), and we do not wait for newer ones.
   - **Follow-up: circular import.** `app.services.sec_edgar` imports `app.tools`, whose `document_finder` imports `app.services.sec_edgar` again (`sec_edgar` → `app.tools` → `document_finder` → `sec_edgar`). Importing `sec_edgar` first fails. The harness imports `app.tools` first as a workaround. The cycle is an app bug and is not fixed in Phase 0.
   - **T2-3 scope addition.** EDGAR retries also cover connection and DNS errors, with the same 2/4/8 s back-off and a test. T2-3 also adds a test that an empty `tickers` list (as for XOM) is accepted by `resolve`.
+- **A19 (decided after G-W2, 2026-12-09; step F1, before S1):**
+  - **Errored answer examples.**
+    - `run_answers` writes `error_count` and `error_rate` (`error_count / n`, `null` when `n = 0`) in `summary` and in each `by_category` section. `n_errors` stays as the req 72 name for the same count.
+    - The Markdown puts `errors: X of N examples (error_rate …)` first, above run_id, and when any example errored, lists the errored examples (id, category, error) in an `## Errored examples` section above `## Summary`. The console summary prints the same errors line first.
+    - `check_results` requires `summary.error_count` and `summary.error_rate`, treats `error_rate` as a rate, and fails any answers file with `error_count > 0` or with an example whose `error` is set, whatever `complete` says. So no smoke or baseline run can contain an errored example.
+  - **Replay questions with no captured queries.**
+    - A question whose `retrieval_queries` is empty (the agent never called `document_retrieval`) gets `hit` and `any_hit` of `null` and `no_queries: true`. It is left out of the question-level `hit`/`any_hit` denominators, so it is neither a hit nor a miss there.
+    - The replay summary reports `n_scored` (questions in the denominators), `no_queries` (count) and `no_queries_ids`. Each `by_category` section carries `no_queries`; a category with only such questions has `n = 0` and null rates. The Markdown and console show the count next to the error count.
+    - It is not an error: `complete` and the exit code are unchanged.
 
 ## Remaining open points (resolved at STOP-1; see A16)
 - **O1. `MergedCandidate` values for the FTS-empty pool (A12).** The plan sets `bm25_norm=None`, so that field becomes `float | None`. `vector_score` is the cosine, and `hybrid_score` is the cosine actually used for ranking. Is that the shape you want?
