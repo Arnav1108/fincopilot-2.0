@@ -405,6 +405,140 @@ async def run_local(questions: list[dict[str, Any]], ctx: RunContext, concurrenc
     return list(await asyncio.gather(*(one(q) for q in questions)))
 
 
+# ── Summary and output (spec reqs 63a, 72) ─────────────────────────────────
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _rate(flags: list[bool]) -> float | None:
+    return sum(1 for f in flags if f) / len(flags) if flags else None
+
+
+def summarise(examples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rates, means and counts over a set of examples.
+
+    Errored examples are excluded from every rate and mean (spec req 41), except
+    ``figure_match_rate``, where an errored example with key figures counts as a fail.
+    Rates over an empty set are ``None``.
+    """
+    ok = [e for e in examples if not e["error"]]
+    answerable = [e for e in ok if e["answerable"]]
+    unanswerable = [e for e in ok if not e["answerable"]]
+    scores = lambda rows, key: [e["scores"][key] for e in rows if e["scores"][key] is not None]  # noqa: E731
+    stub_calls: dict[str, int] = {}
+    for e in examples:
+        for name, n in e["stubbed_tool_calls"].items():
+            stub_calls[name] = stub_calls.get(name, 0) + n
+    return {
+        "n": len(examples),
+        "n_errors": len(examples) - len(ok),
+        "figure_match_rate": _mean([float(v) for v in scores(examples, "figure_match")]),
+        "figure_recall": _mean(scores(ok, "figure_recall")),
+        "faithfulness_mean": _mean(scores(ok, "faithfulness")),
+        "correct_abstention_rate": _rate([e["abstained"] for e in unanswerable if e["abstained"] is not None]),
+        "false_abstention_rate": _rate([e["abstained"] for e in answerable if e["abstained"] is not None]),
+        "rag_used_rate_answerable": _rate([e["rag_used"] for e in answerable]),
+        **evaluators.outcome_rates([e["retrieval_outcome"] for e in answerable]),
+        "router_override_hits": sum(1 for e in examples if e["router_override_hit"]),
+        "filters_used_count": sum(1 for e in examples if e["filters_used"]),
+        "stubbed_tool_calls": dict(sorted(stub_calls.items())),
+        "citations_out_of_range_total": sum(e["citations_out_of_range"] for e in examples),
+        "judge_errors": sum(len(e["judge_errors"]) for e in examples),
+    }
+
+
+def build_output(
+    *, run_id: str, config: dict[str, Any], examples: list[dict[str, Any]], duration_s: float,
+    langsmith: dict[str, Any], partial: bool,
+) -> dict[str, Any]:
+    """The answers JSON document (spec req 72; plan A9 for ``partial``)."""
+    summary = summarise(examples)
+    summary["complete"] = summary["n_errors"] == 0
+    summary["live_tools"] = bool(config.get("live_tools"))
+    categories = sorted({e["category"] for e in examples})
+    output: dict[str, Any] = {
+        "kind": "answers",
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "config": config,
+        "langsmith": langsmith,
+        "duration_s": duration_s,
+        "summary": summary,
+        "by_category": {c: summarise([e for e in examples if e["category"] == c]) for c in categories},
+        "examples": examples,
+    }
+    if partial:
+        output["partial"] = True  # never a baseline run (plan A9)
+    return output
+
+
+# Summary rows in Markdown order: routed_away_rate sits on its own row above the
+# retrieval miss rate (spec req 72).
+SUMMARY_ROWS = (
+    "n", "n_errors", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
+    "correct_abstention_rate", "false_abstention_rate", "rag_used_rate_answerable",
+    "routed_away_rate", "retrieval_miss_rate", "retrieval_miss_rate_given_routed",
+    "retrieval_empty_rate", "retrieval_hit_rate", "router_override_hits", "filters_used_count",
+    "stubbed_tool_calls", "live_tools", "citations_out_of_range_total", "judge_errors",
+)
+CATEGORY_COLUMNS = (
+    "n", "n_errors", "figure_match_rate", "figure_recall", "faithfulness_mean", "correct_abstention_rate",
+    "false_abstention_rate", "rag_used_rate_answerable", "routed_away_rate", "retrieval_miss_rate",
+    "retrieval_hit_rate",
+)
+
+
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, dict):
+        return ", ".join(f"{k}: {v}" for k, v in value.items()) or "none"
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def render_markdown(output: dict[str, Any]) -> str:
+    """Summary and per-category tables, then the examples that failed figure match or abstention."""
+    config, summary, ls = output["config"], output["summary"], output["langsmith"]
+    title = "Answer eval" + (" (smoke)" if config.get("smoke") else "") + (" (partial)" if output.get("partial") else "")
+    lines = [f"# {title}", "", f"- run_id: `{output['run_id']}`", f"- git_sha: `{config.get('git_sha')}`",
+             f"- model: {config.get('model')}, judge_model: {config.get('judge_model')}",
+             f"- langsmith: {ls.get('url') or 'not used'}", "", "## Summary", "", "| metric | value |", "|---|---|"]
+    lines += [f"| {key} | {_fmt(summary.get(key))} |" for key in SUMMARY_ROWS]
+    lines += ["", "## By category", "", "| category | " + " | ".join(CATEGORY_COLUMNS) + " |",
+              "|" + "---|" * (len(CATEGORY_COLUMNS) + 1)]
+    for category, sec in output["by_category"].items():
+        lines.append(f"| {category} | " + " | ".join(_fmt(sec.get(k)) for k in CATEGORY_COLUMNS) + " |")
+    failed = [
+        (e, [name for name, bad in (("figure_match", e["scores"]["figure_match"] == 0),
+                                     ("abstention", e["scores"]["abstention_correct"] is False)) if bad])
+        for e in output["examples"]
+    ]
+    failed = [(e, reasons) for e, reasons in failed if reasons]
+    lines += ["", "## Failed figure match or abstention", ""]
+    if failed:
+        lines += ["| id | category | failed | error | question |", "|---|---|---|---|---|"]
+        lines += [f"| {e['id']} | {e['category']} | {', '.join(r)} | {_fmt(e['error'])} | {_fmt(e['question'])} |"
+                  for e, r in failed]
+    else:
+        lines.append("None.")
+    return "\n".join(lines) + "\n"
+
+
+def write_outputs(output: dict[str, Any], stem: Path) -> tuple[Path, Path]:
+    json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
+    json_path.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(render_markdown(output), encoding="utf-8")
+    return json_path, md_path
+
+
+def print_summary(summary: dict[str, Any]) -> None:
+    for key in SUMMARY_ROWS:
+        print(f"  {key:<34} {_fmt(summary.get(key))}")
+
+
 # ── Run ────────────────────────────────────────────────────────────────────
 
 async def run(
@@ -446,17 +580,16 @@ async def run(
         examples = await run_local(questions, ctx, args.concurrency)
     duration_s = round(time.perf_counter() - started, 3)
 
-    output: dict[str, Any] = {
-        "kind": "answers", "schema_version": SCHEMA_VERSION, "run_id": run_id,
-        "config": config, "duration_s": duration_s, "examples": examples,
-    }
-    if args.limit:
-        output["partial"] = True  # never a baseline run (plan A9)
+    output = build_output(
+        run_id=run_id, config=config, examples=examples, duration_s=duration_s,
+        langsmith={"dataset": None, "experiment_name": None, "url": None}, partial=bool(args.limit),
+    )
     stem = results_path("answers", out_dir=args.out, sha=config["git_sha"])
-    json_path = stem.with_suffix(".json")
-    json_path.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    json_path, md_path = write_outputs(output, stem)
     log.info("eval_run_completed", run_id=run_id, kind="answers", n=len(questions), duration_s=duration_s)
+    print_summary(output["summary"])
     print(f"wrote {json_path}")
+    print(f"wrote {md_path}")
     return EXIT_FAILURE if any(e["error"] for e in examples) else EXIT_OK
 
 

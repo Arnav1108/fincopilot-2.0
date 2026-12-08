@@ -583,3 +583,97 @@ def test_cli_defaults():
     assert args.limit is None and args.live_tools is False and args.no_langsmith is False
     with pytest.raises(SystemExit):
         run_answers.build_parser().parse_args(["--limit", "0"])
+
+
+# ── Summary, rates and output files (test 27, JSON shape and rates) ────────
+
+SUMMARY_KEYS = {
+    "n", "n_errors", "complete", "figure_match_rate", "figure_recall", "faithfulness_mean",
+    "correct_abstention_rate", "false_abstention_rate", "rag_used_rate_answerable",
+    "routed_away_rate", "retrieval_empty_rate", "retrieval_miss_rate", "retrieval_hit_rate",
+    "retrieval_miss_rate_given_routed", "router_override_hits", "filters_used_count", "stubbed_tool_calls",
+    "live_tools", "citations_out_of_range_total", "judge_errors",
+}
+
+
+async def test_no_langsmith_json_shape_rates_and_markdown(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network, capsys
+):
+    code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=_judge_client())
+    assert code == 0
+    out = _result(answers_env)
+    assert {"kind", "schema_version", "run_id", "config", "langsmith", "summary", "by_category", "examples"} <= set(out)
+    uuid.UUID(out["run_id"])
+    assert out["langsmith"] == {"dataset": None, "experiment_name": None, "url": None}
+    s = out["summary"]
+    assert set(s) == SUMMARY_KEYS
+    assert (s["n"], s["n_errors"], s["complete"]) == (3, 0, True)
+    assert s["figure_match_rate"] == 1.0 and s["figure_recall"] == 1.0
+    assert s["faithfulness_mean"] == 0.75
+    assert s["correct_abstention_rate"] == 0.0 and s["false_abstention_rate"] == 0.0
+    assert s["rag_used_rate_answerable"] == 1.0
+    assert s["routed_away_rate"] == 0.0 and s["retrieval_empty_rate"] == 0.0
+    assert s["retrieval_hit_rate"] == 0.5 and s["retrieval_miss_rate"] == 0.5
+    assert s["retrieval_miss_rate_given_routed"] == 0.5
+    assert s["router_override_hits"] == 0 and s["filters_used_count"] == 1
+    assert s["stubbed_tool_calls"] == {} and s["live_tools"] is False
+    assert s["citations_out_of_range_total"] == 3 and s["judge_errors"] == 0
+    assert set(out["by_category"]) == {"figure_text", "narrative", "unanswerable"}
+    assert out["by_category"]["narrative"]["retrieval_miss_rate"] == 1.0
+    assert out["by_category"]["unanswerable"]["correct_abstention_rate"] == 0.0
+
+    (md_path,) = answers_env["out"].glob("answers-*.md")
+    (json_path,) = answers_env["out"].glob("answers-*.json")
+    assert md_path.stem == json_path.stem and not md_path.stem.startswith("answers-smoke")
+    md = md_path.read_text(encoding="utf-8")
+    assert [l for l in md.splitlines() if l.startswith("## ")] == [
+        "## Summary", "## By category", "## Failed figure match or abstention"]
+    rows = [l.split("|")[1].strip() for l in md.splitlines() if l.startswith("| ")]
+    assert rows.index("routed_away_rate") + 1 == rows.index("retrieval_miss_rate")
+    failed = md.split("## Failed figure match or abstention", 1)[1]
+    assert "| q003 | unanswerable | abstention |" in failed and "q001" not in failed
+    assert "figure_match_rate" in capsys.readouterr().out
+
+
+def _example(i, category="narrative", *, answerable=True, error=None, outcome="retrieval_hit", fm=None,
+             faith=None, abstained=False, judge_errors=None, stub=None, cites=0, override=False, filters=False):
+    return {
+        "id": f"q{i:03d}", "category": category, "answerable": answerable, "error": error,
+        "retrieval_outcome": outcome if answerable else None, "rag_used": outcome not in ("routed_away",),
+        "scores": {"figure_match": fm, "figure_recall": None if fm is None else float(fm), "faithfulness": faith,
+                   "abstention_correct": None if abstained is None else (abstained if not answerable else not abstained),
+                   "citations_out_of_range": cites},
+        "abstained": abstained, "judge_errors": judge_errors or {}, "stubbed_tool_calls": stub or {},
+        "citations_out_of_range": cites, "router_override_hit": override, "filters_used": filters,
+    }
+
+
+def test_summarise_errors_rates_and_counts():
+    examples = [
+        _example(1, "figure_text", fm=1, faith=1.0),
+        _example(2, "figure_text", fm=0, error="boom", outcome="routed_away"),  # errored: fail, else excluded
+        _example(3, outcome="routed_away", faith=None, stub={"financial_data": 2}, override=True),
+        _example(4, outcome="retrieval_miss", faith=0.5, judge_errors={"abstention": "bad"}, abstained=None,
+                 stub={"financial_data": 1, "web_search": 1}, cites=2, filters=True),
+        _example(5, "unanswerable", answerable=False, abstained=True),
+        _example(6, "unanswerable", answerable=False, abstained=False),
+    ]
+    s = run_answers.summarise(examples)
+    assert s["n"] == 6 and s["n_errors"] == 1
+    assert s["figure_match_rate"] == 0.5  # the errored example counts as a fail
+    assert s["faithfulness_mean"] == 0.75
+    assert s["routed_away_rate"] == pytest.approx(1 / 3)  # q003 of q001/q003/q004; q002 errored
+    assert s["retrieval_miss_rate"] == pytest.approx(1 / 3)
+    assert s["retrieval_miss_rate_given_routed"] == 0.5  # routed-away never counts as a miss
+    assert s["correct_abstention_rate"] == 0.5
+    assert s["false_abstention_rate"] == 0.0  # q004's judge failed, so it is left out
+    assert s["rag_used_rate_answerable"] == pytest.approx(2 / 3)
+    assert s["stubbed_tool_calls"] == {"financial_data": 3, "web_search": 1}
+    assert s["judge_errors"] == 1 and s["citations_out_of_range_total"] == 2
+    assert s["router_override_hits"] == 1 and s["filters_used_count"] == 1
+
+
+def test_summarise_empty_groups_are_null():
+    s = run_answers.summarise([_example(1, "unanswerable", answerable=False, abstained=True)])
+    assert s["false_abstention_rate"] is None and s["routed_away_rate"] is None
+    assert s["figure_match_rate"] is None and s["correct_abstention_rate"] == 1.0
