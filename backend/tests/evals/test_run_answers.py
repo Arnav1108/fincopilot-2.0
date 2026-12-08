@@ -8,16 +8,25 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import redis.asyncio
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.agent import router
 from app.agent.executor import executor_node
+from app.agent.graph import compiled_graph
 from app.agent.state import AgentState
+from app.config import settings
 from app.models.conversation import Conversation
-from app.models.document import Document, DocumentStatus, DocumentType
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.user import User
+from app.schemas.document import ChunkResult
+from app.schemas.tools.document_retrieval import DocumentRetrievalOutput
+from app.services.openai_client import openai_client
 from app.tools import TOOL_REGISTRY
 from app.tools.base import ToolUpstreamError
 from evals import common, run_answers
-from evals.evaluators import router_override_predicate
+from evals.evaluators import FAITHFULNESS_PROMPT, router_override_predicate
 
 # ── Router parity, crafted strings (test 24, part; plan A5) ────────────────
 # Substring matching makes "target"/"budget" contain "get" and "second"/"sector"/
@@ -294,3 +303,283 @@ async def test_live_tools_keeps_live_data_tools(db, tmp_path):
     )
     assert snap["live_tools"] is True
     assert snap["stubbed_tools"] == ["document_finder"]
+
+
+# ── Headless run, per-example record (test 27, record fields) ──────────────
+
+_base, _ = settings.DATABASE_URL.rsplit("/", 1)
+TEST_URL = f"{_base}/fincopilot_test"
+AAPL_K = "AAPL_10-K_2024-09-28.htm"
+SALES_QUOTE = "Total net sales were 391,035 million for the fiscal year ended September 28, 2024"
+ANSWER = "Apple's total net sales were $391.0 billion [1]. See also [4]."
+
+GOLDEN_3 = [
+    {"id": "q001", "question": "What were Apple's total net sales in fiscal 2024?", "category": "figure_text",
+     "answerable": True, "evidence": [{"document": AAPL_K, "answer_quote": SALES_QUOTE, "answer_pages": None}],
+     "reference_answer": "$391.0 billion", "key_figures": [{"label": "net sales", "value": 391035000000, "unit": "usd"}]},
+    {"id": "q002", "question": "How does Apple describe its supply chain risks?", "category": "narrative",
+     "answerable": True, "evidence": [{"document": AAPL_K, "answer_quote": "Supply chain disruption could adversely affect our business results", "answer_pages": None}],
+     "reference_answer": "...", "key_figures": []},
+    {"id": "q003", "question": "What will Apple's dividend be in 2031?", "category": "unanswerable",
+     "answerable": False, "evidence": [], "reference_answer": "Not in the filings.", "key_figures": []},
+]
+
+
+@pytest.fixture
+async def session_factory():
+    engine = create_async_engine(TEST_URL, poolclass=NullPool)
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def answers_env(session_factory, tmp_path):
+    """A seeded one-document conversation plus manifest and 3-question golden files."""
+    async with session_factory() as db:
+        user = User(clerk_user_id=f"test_{uuid.uuid4()}")
+        db.add(user)
+        await db.commit()
+        conv = Conversation(user_id=user.id, title="run_answers test")
+        db.add(conv)
+        await db.commit()
+        doc = Document(user_id=user.id, conversation_id=conv.id, filename=AAPL_K, ticker="AAPL",
+                       doc_type=DocumentType.filing_10k, status=DocumentStatus.ready, chunk_count=2)
+        db.add(doc)
+        await db.commit()
+        for i, content in enumerate((SALES_QUOTE, "Filler text.")):
+            db.add(DocumentChunk(document_id=doc.id, user_id=user.id, conversation_id=conv.id,
+                                 chunk_index=i, content=content))
+        await db.commit()
+        ids = {"user": user.id, "conv": conv.id, "doc": doc.id}
+    manifest = {
+        "version": 1, "corpus_sha256": "0" * 64, "clerk_user_id": "eval:test", "user_id": str(ids["user"]),
+        "conversation_id": str(ids["conv"]), "seeded_at": "2026-12-09T00:00:00Z",
+        "documents": {AAPL_K: str(ids["doc"])}, "chunk_counts": {AAPL_K: 2},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    golden_path = tmp_path / "golden.jsonl"
+    golden_path.write_text("".join(json.dumps(q) + "\n" for q in GOLDEN_3), encoding="utf-8")
+    yield {"manifest_path": manifest_path, "golden_path": golden_path, "ids": ids, "out": tmp_path / "results"}
+    async with session_factory() as db:
+        await db.execute(delete(User).where(User.id == ids["user"]))
+        await db.commit()
+
+
+def _completion(content):
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content=content))]
+    return response
+
+
+async def _stream(text):
+    for token in (text[: len(text) // 2], text[len(text) // 2:]):
+        chunk = MagicMock()
+        chunk.choices = [MagicMock(delta=MagicMock(content=token))]
+        yield chunk
+
+
+@pytest.fixture
+def agent_llm(monkeypatch):
+    """Graph OpenAI calls: router says simple, selector picks document_retrieval, synthesizer streams ANSWER."""
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("stream"):
+            return _stream(ANSWER)
+        if kwargs.get("max_tokens") == 10:
+            return _completion("simple")
+        query = kwargs["messages"][-1]["content"].splitlines()[-1]
+        tool_input = {"query": query}
+        if "supply chain" in query:
+            tool_input["ticker"] = "AAPL"
+        return _completion(json.dumps({"tool_name": "document_retrieval", "input": tool_input}))
+
+    monkeypatch.setattr(openai_client.chat.completions, "create", AsyncMock(side_effect=create))
+    return calls
+
+
+@pytest.fixture
+def retrieval_tool(monkeypatch, answers_env):
+    """Patched document_retrieval: the evidence chunk plus a filler chunk, no DB or OpenAI."""
+    seen = []
+
+    async def fake(tool_input):
+        seen.append(tool_input)
+        ids = answers_env["ids"]
+        chunks = [
+            ChunkResult(chunk_id=uuid.uuid4(), document_id=ids["doc"], similarity_score=score, content=content,
+                        metadata={"doc_filename": AAPL_K}, document_filename=AAPL_K, document_type="10-K")
+            for score, content in ((0.9, SALES_QUOTE), (0.5, "Filler text."))
+        ]
+        return DocumentRetrievalOutput(chunks=chunks)
+
+    monkeypatch.setitem(TOOL_REGISTRY, "document_retrieval", fake)
+    return seen
+
+
+def _judge_client():
+    async def create(**kwargs):
+        if kwargs["messages"][0]["content"] == FAITHFULNESS_PROMPT:
+            return _completion(json.dumps({"supported_claims": 3, "unsupported_claims": 1, "unsupported": ["x"]}))
+        return _completion(json.dumps({"abstained": False}))
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=create)
+    return client
+
+
+RECORD_KEYS = {
+    "id", "category", "answerable", "question", "classification", "router_override_hit", "plan",
+    "retrieval_queries", "filters_used", "tools_called", "stubbed_tool_calls", "retrieval_outcome", "rag_used",
+    "synth_chunks", "final_output", "citations", "citations_out_of_range", "error", "latency_ms",
+    "scores", "judge_raw", "judge_errors", "abstained",
+}
+
+
+def _args(env, *extra):
+    return run_answers.build_parser().parse_args([
+        "--golden", str(env["golden_path"]), "--manifest", str(env["manifest_path"]),
+        "--out", str(env["out"]), "--no-langsmith", *extra,
+    ])
+
+
+def _result(env):
+    (path,) = env["out"].glob("answers-*.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+async def test_no_langsmith_run_records_path_fields(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network
+):
+    judge = _judge_client()
+    code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
+    assert code == 0
+    out = _result(answers_env)
+    assert out["kind"] == "answers" and out["schema_version"] == 1 and "partial" not in out
+    assert out["config"]["runner"] == "answers" and out["config"]["live_tools"] is False
+    assert out["config"]["stubbed_tools"] == ["company_comparator", "document_finder", "financial_data", "web_search"]
+    assert set(out["config"]["judge_prompt_sha256"]) == {"faithfulness", "abstention"}
+    examples = out["examples"]
+    assert [e["id"] for e in examples] == ["q001", "q002", "q003"]
+    for e in examples:
+        assert set(e) == RECORD_KEYS
+
+    q1, q2, q3 = examples
+    conv = str(answers_env["ids"]["conv"])
+    assert q1["classification"] == "simple" and q1["router_override_hit"] is False
+    assert q1["plan"][0]["tool_name"] == "document_retrieval"
+    assert q1["plan"][0]["input"]["conversation_id"] == conv
+    assert q1["retrieval_queries"] == [{
+        "query": GOLDEN_3[0]["question"], "doc_ids": None,
+        "filters": {"ticker": None, "doc_type": None, "fiscal_year": None},
+    }]
+    assert q1["filters_used"] is False and q2["filters_used"] is True
+    assert q2["retrieval_queries"][0]["filters"]["ticker"] == "AAPL"
+    assert q1["tools_called"] == [{"step_key": "step_0", "tool_name": "document_retrieval", "status": "ok"}]
+    assert q1["stubbed_tool_calls"] == {}
+    assert q1["rag_used"] is True
+    assert [c["n"] for c in q1["synth_chunks"]] == [1, 2]
+    assert set(q1["synth_chunks"][0]) == {"n", "chunk_id", "document_id", "score"}
+    assert q1["synth_chunks"][0]["document_id"] == str(answers_env["ids"]["doc"])
+    assert q1["synth_chunks"][0]["score"] == 0.9
+    assert q1["final_output"] == ANSWER
+    assert q1["citations"] == [1, 4] and q1["citations_out_of_range"] == 1
+    assert q1["error"] is None and q1["latency_ms"] >= 0
+    assert q1["retrieval_outcome"] == "retrieval_hit"
+    assert q2["retrieval_outcome"] == "retrieval_miss"  # its quote is not in the returned chunks
+    assert q3["retrieval_outcome"] is None  # unanswerable
+
+    assert q1["scores"] == {"figure_match": 1, "figure_recall": 1.0, "faithfulness": 0.75,
+                            "abstention_correct": True, "citations_out_of_range": 1}
+    assert q2["scores"]["figure_match"] is None
+    assert q3["scores"]["abstention_correct"] is False  # judge said "not abstained" on an unanswerable
+    assert q1["judge_raw"]["faithfulness"]["supported_claims"] == 3
+    assert q1["judge_raw"]["abstention"] == {"abstained": False}
+    assert q1["judge_errors"] == {} and q1["abstained"] is False
+    # Chunk content never reaches the results file.
+    assert "Filler text." not in json.dumps(out)
+
+
+async def test_stubbed_tool_calls_counted_per_example(
+    session_factory, answers_env, retrieval_tool, no_network, monkeypatch
+):
+    async def create(**kwargs):
+        if kwargs.get("stream"):
+            return _stream("Live data is unavailable.")
+        if kwargs.get("max_tokens") == 10:
+            return _completion("simple")
+        return _completion(json.dumps({"tool_name": "financial_data", "input": {"ticker": "AAPL"}}))
+
+    monkeypatch.setattr(openai_client.chat.completions, "create", AsyncMock(side_effect=create))
+    code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=_judge_client())
+    assert code == 0
+    for e in _result(answers_env)["examples"]:
+        assert e["stubbed_tool_calls"] == {"financial_data": 1}
+        assert e["tools_called"][0]["tool_name"] == "financial_data" and e["tools_called"][0]["status"] == "error"
+        assert e["rag_used"] is False and e["retrieval_queries"] == []
+    assert _result(answers_env)["examples"][0]["retrieval_outcome"] == "routed_away"
+
+
+class _Graph:
+    """Delegates to the real graph, but raises or returns an error state for chosen questions."""
+
+    def __init__(self, raise_for=(), error_for=()):
+        self.raise_for, self.error_for, self.configs = raise_for, error_for, []
+
+    async def ainvoke(self, state, config=None):
+        self.configs.append(config)
+        if state["query"] in self.raise_for:
+            raise RuntimeError("graph blew up")
+        if state["query"] in self.error_for:
+            return {**state, "error": "synthesizer failed"}
+        return await compiled_graph.ainvoke(state, config=config)
+
+
+async def test_graph_errors_recorded_and_exit_1(session_factory, answers_env, agent_llm, retrieval_tool, no_network):
+    graph = _Graph(raise_for={GOLDEN_3[0]["question"]}, error_for={GOLDEN_3[1]["question"]})
+    judge = _judge_client()
+    code = await run_answers.run(_args(answers_env), session_factory=session_factory, graph=graph, judge_client=judge)
+    assert code == 1
+    q1, q2, q3 = _result(answers_env)["examples"]
+    assert q1["error"] == "RuntimeError: graph blew up"
+    assert q2["error"] == "synthesizer failed"
+    assert q3["error"] is None
+    assert q1["scores"]["figure_match"] == 0 and q1["scores"]["faithfulness"] is None  # fail, excluded
+    assert q2["scores"]["figure_match"] is None and q2["scores"]["abstention_correct"] is None
+    # Only the non-errored example reached the judges.
+    judged = [c.kwargs["messages"][1]["content"] for c in judge.chat.completions.create.await_args_list]
+    assert all(GOLDEN_3[2]["question"] in text for text in judged)
+    # Each example gets its own run_id.
+    run_ids = [c["run_id"] for c in graph.configs]
+    assert len(set(run_ids)) == 3 and all(isinstance(r, uuid.UUID) for r in run_ids)
+
+
+async def test_limit_marks_partial(session_factory, answers_env, agent_llm, retrieval_tool, no_network):
+    code = await run_answers.run(_args(answers_env, "--limit", "1"), session_factory=session_factory,
+                                 judge_client=_judge_client())
+    assert code == 0
+    out = _result(answers_env)
+    assert out["partial"] is True and [e["id"] for e in out["examples"]] == ["q001"]
+    assert out["config"]["cli_args"]["limit"] == 1
+
+
+async def test_manifest_mismatch_exits_2_before_openai(session_factory, answers_env, agent_llm, retrieval_tool):
+    manifest = json.loads(answers_env["manifest_path"].read_text(encoding="utf-8"))
+    manifest["chunk_counts"][AAPL_K] = 3
+    answers_env["manifest_path"].write_text(json.dumps(manifest), encoding="utf-8")
+    judge = _judge_client()
+    with pytest.raises(SystemExit) as exc:
+        await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
+    assert exc.value.code == 2
+    assert agent_llm == [] and retrieval_tool == []
+    judge.chat.completions.create.assert_not_called()
+
+
+def test_cli_defaults():
+    args = run_answers.build_parser().parse_args([])
+    assert (args.model, args.judge_model, args.concurrency) == ("gpt-4o", "gpt-4o", 2)
+    assert args.limit is None and args.live_tools is False and args.no_langsmith is False
+    with pytest.raises(SystemExit):
+        run_answers.build_parser().parse_args(["--limit", "0"])

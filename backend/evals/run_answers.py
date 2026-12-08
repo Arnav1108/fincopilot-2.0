@@ -6,17 +6,45 @@ imported at module level; every other ``app.*`` import happens after ``bootstrap
 """
 from __future__ import annotations
 
+import argparse
+import asyncio
 import contextvars
+import json
+import sys
+import time
 import uuid
 from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import structlog
+
+from evals import evaluators
+from evals.common import (
+    DEFAULT_MANIFEST_PATH,
+    EXIT_FAILURE,
+    EXIT_OK,
+    bootstrap,
+    config_snapshot,
+    fail,
+    load_manifest,
+    redact_secrets,
+    results_path,
+    verify_manifest,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+log = structlog.get_logger("evals.run_answers")
+
 DEFAULT_MODEL = "gpt-4o"  # matches chat.py's Form default
+DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+DEFAULT_CONCURRENCY = 2
+SCHEMA_VERSION = 1
+FILTER_KEYS = ("ticker", "doc_type", "fiscal_year")
 
 # ── Tool stubs (spec reqs 62, 62a) ─────────────────────────────────────────
 
@@ -183,3 +211,295 @@ def build_initial_state(
         "portfolio_data": None,
         "chart_data": None,
     }
+
+
+# ── Golden input ───────────────────────────────────────────────────────────
+
+def load_golden(path: str | Path) -> list[dict[str, Any]]:
+    """Read a golden ``.jsonl`` file; exits 2 if it is missing, unreadable or not JSON lines.
+
+    Schema checks belong to ``python -m evals.golden.validate``.
+    """
+    path = Path(path)
+    if not path.is_file():
+        fail(f"golden file not found: {path}")
+    questions: list[dict[str, Any]] = []
+    try:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip():
+                questions.append(json.loads(line))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"golden file unreadable: {path}: {exc}; run python -m evals.golden.validate")
+    if not questions:
+        fail(f"golden file has no questions: {path}")
+    return questions
+
+
+# ── Per-example record (spec req 63) ───────────────────────────────────────
+
+def retrieval_queries(plan: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """One ``{query, doc_ids, filters}`` per ``document_retrieval`` plan step, in plan order."""
+    queries = []
+    for step in plan or []:
+        if step.get("tool_name") != "document_retrieval":
+            continue
+        inp = step.get("input") or {}
+        doc_ids = [str(d) for d in inp.get("doc_ids") or []]
+        queries.append({
+            "query": inp.get("query"),
+            "doc_ids": doc_ids or None,
+            "filters": {key: inp.get(key) for key in FILTER_KEYS},
+        })
+    return queries
+
+
+def tools_called(tool_results: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """``[{step_key, tool_name, status}]`` from the final ``tool_results``."""
+    return [
+        {"step_key": key, "tool_name": env.get("tool_name"), "status": env.get("status")}
+        for key, env in (tool_results or {}).items()
+    ]
+
+
+def synth_chunks(reranked_chunks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """``[{n, chunk_id, document_id, score}]`` for the chunks the synthesizer numbered."""
+    out = []
+    for n, chunk in enumerate((reranked_chunks or [])[: evaluators.SYNTH_CHUNK_LIMIT], start=1):
+        meta = chunk.get("metadata") or {}
+        out.append({"n": n, "chunk_id": meta.get("chunk_id"), "document_id": meta.get("document_id"),
+                    "score": chunk.get("score")})
+    return out
+
+
+def _error_text(error: Any) -> str:
+    return redact_secrets(str(error).split("\n", 1)[0][:300])
+
+
+@dataclass
+class RunContext:
+    """Everything the per-question target needs; shared by every example of a run."""
+
+    user_id: str
+    conversation_id: str
+    available_documents: list[dict[str, Any]]
+    model: str
+    judge_model: str
+    graph: Any
+    judge_client: Any = None
+
+
+async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the graph headless for one question (spec reqs 60, 61, 63).
+
+    Returns the example record (no chunk content) and the final state. A graph
+    exception or a final ``error`` is recorded in ``error``; the run goes on.
+    """
+    from langchain_core.runnables import RunnableConfig
+
+    state = build_initial_state(
+        query=question["question"], user_id=ctx.user_id, conversation_id=ctx.conversation_id,
+        available_documents=ctx.available_documents, model=ctx.model,
+    )
+    started = time.perf_counter()
+    final: dict[str, Any] = {}
+    error: str | None = None
+    with count_stub_calls() as counts:
+        try:
+            final = dict(await ctx.graph.ainvoke(state, config=RunnableConfig(run_id=uuid.uuid4())) or {})
+            if final.get("error"):
+                error = _error_text(final["error"])
+        except Exception as exc:  # noqa: BLE001 - recorded per example (spec edge case)
+            error = _error_text(f"{type(exc).__name__}: {exc}")
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+
+    plan = final.get("plan") or []
+    queries = retrieval_queries(plan)
+    called = tools_called(final.get("tool_results"))
+    reranked = final.get("reranked_chunks") or []
+    chunks = synth_chunks(reranked)
+    final_output = final.get("final_output") or ""
+    citations = evaluators.parse_citations(final_output)
+    record = {
+        "id": question["id"],
+        "category": question["category"],
+        "answerable": question["answerable"],
+        "question": question["question"],
+        "classification": final.get("classification"),
+        "router_override_hit": evaluators.router_override_predicate(question["question"]),
+        "plan": plan,
+        "retrieval_queries": queries,
+        "filters_used": any(v is not None for q in queries for v in q["filters"].values()),
+        "tools_called": called,
+        "stubbed_tool_calls": dict(sorted(counts.items())),
+        "retrieval_outcome": (
+            evaluators.retrieval_outcome(called, reranked, question["evidence"]) if question["answerable"] else None
+        ),
+        "rag_used": bool(final.get("rag_used")),
+        "synth_chunks": chunks,
+        "final_output": final_output,
+        "citations": citations,
+        "citations_out_of_range": evaluators.citations_out_of_range(citations, len(chunks)),
+        "error": error,
+        "latency_ms": latency_ms,
+    }
+    return record, final
+
+
+async def score_example(
+    record: dict[str, Any], final: dict[str, Any], question: dict[str, Any], ctx: RunContext
+) -> dict[str, Any]:
+    """Add ``scores``, ``judge_raw``, ``judge_errors`` and ``abstained`` to a record.
+
+    An errored example fails figure match (and recall) when it has key figures, and is
+    not judged, so it never enters the faithfulness mean (spec edge case).
+    """
+    key_figures = question.get("key_figures") or []
+    if record["error"]:
+        failed = 0 if key_figures else None
+        record["scores"] = {
+            "figure_match": failed, "figure_recall": None if failed is None else 0.0,
+            "faithfulness": None, "abstention_correct": None,
+            "citations_out_of_range": record["citations_out_of_range"],
+        }
+        record.update(judge_raw={"faithfulness": None, "abstention": None}, judge_errors={}, abstained=None)
+        return record
+    output = record["final_output"]
+    faith = await evaluators.faithfulness(
+        question["question"], output, final.get("reranked_chunks") or [], record["rag_used"],
+        model=ctx.judge_model, client=ctx.judge_client,
+    )
+    abst = await evaluators.abstention(
+        question["question"], output, question["answerable"], model=ctx.judge_model, client=ctx.judge_client,
+    )
+    record["scores"] = {
+        "figure_match": evaluators.figure_match(output, key_figures, record["rag_used"]),
+        "figure_recall": evaluators.figure_recall(output, key_figures),
+        "faithfulness": faith["score"],
+        "abstention_correct": abst["abstention_correct"],
+        "citations_out_of_range": record["citations_out_of_range"],
+    }
+    record["judge_raw"] = {"faithfulness": faith["raw"], "abstention": abst["raw"]}
+    record["judge_errors"] = {
+        name: err for name, err in (("faithfulness", faith["judge_error"]), ("abstention", abst["judge_error"])) if err
+    }
+    record["abstained"] = abst["abstained"]
+    return record
+
+
+async def evaluate_question(question: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
+    """The full per-question target: agent run, then the three evaluators."""
+    record, final = await run_agent(question, ctx)
+    if record["error"]:
+        log.error("eval_question_failed", id=record["id"], error=record["error"])
+    return await score_example(record, final, question, ctx)
+
+
+async def run_local(questions: list[dict[str, Any]], ctx: RunContext, concurrency: int) -> list[dict[str, Any]]:
+    """``--no-langsmith``: every question in-process under a semaphore (spec req 71)."""
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def one(question: dict[str, Any]) -> dict[str, Any]:
+        async with semaphore:
+            return await evaluate_question(question, ctx)
+
+    return list(await asyncio.gather(*(one(q) for q in questions)))
+
+
+# ── Run ────────────────────────────────────────────────────────────────────
+
+async def run(
+    args: argparse.Namespace, *, session_factory: Any, graph: Any = None, judge_client: Any = None
+) -> int:
+    """Run the answer eval and write the results. Returns the exit code."""
+    manifest = load_manifest(args.manifest)
+    golden = load_golden(args.golden)
+    questions = golden[: args.limit] if args.limit else golden
+    user_id = uuid.UUID(str(manifest["user_id"]))
+    conversation_id = uuid.UUID(str(manifest["conversation_id"]))
+
+    async with session_factory() as db:
+        problems = await verify_manifest(db, manifest)
+        if problems:
+            for problem in problems:
+                print(f"  {problem}", file=sys.stderr)
+            fail("database does not match the manifest; reseed with python -m evals.seed_corpus seed --reset")
+        available = await load_available_documents(db, user_id, conversation_id)
+
+    if graph is None:
+        from app.agent.graph import compiled_graph
+
+        graph = compiled_graph
+    ctx = RunContext(
+        user_id=str(user_id), conversation_id=str(conversation_id), available_documents=available,
+        model=args.model, judge_model=args.judge_model, graph=graph, judge_client=judge_client,
+    )
+    run_id = str(uuid.uuid4())
+    with stub_tools(args.live_tools) as info:
+        async with session_factory() as db:
+            config = await config_snapshot(
+                db, runner="answers", cli_args={**vars(args), **info.cli_fields()},
+                golden_path=args.golden, manifest_path=args.manifest,
+            )
+        config["judge_prompt_sha256"] = evaluators.judge_prompt_sha256()
+        started = time.perf_counter()
+        log.info("eval_run_started", run_id=run_id, kind="answers", n=len(questions), duration_s=0.0)
+        examples = await run_local(questions, ctx, args.concurrency)
+    duration_s = round(time.perf_counter() - started, 3)
+
+    output: dict[str, Any] = {
+        "kind": "answers", "schema_version": SCHEMA_VERSION, "run_id": run_id,
+        "config": config, "duration_s": duration_s, "examples": examples,
+    }
+    if args.limit:
+        output["partial"] = True  # never a baseline run (plan A9)
+    stem = results_path("answers", out_dir=args.out, sha=config["git_sha"])
+    json_path = stem.with_suffix(".json")
+    json_path.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    log.info("eval_run_completed", run_id=run_id, kind="answers", n=len(questions), duration_s=duration_s)
+    print(f"wrote {json_path}")
+    return EXIT_FAILURE if any(e["error"] for e in examples) else EXIT_OK
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.run_answers", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_PATH, help="golden .jsonl file")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH, help="seed manifest")
+    parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="agent model (default gpt-4o)")
+    parser.add_argument("--judge-model", default=evaluators.DEFAULT_JUDGE_MODEL, help="judge model (default gpt-4o)")
+    parser.add_argument("--concurrency", type=_positive_int, default=DEFAULT_CONCURRENCY, help="parallel examples")
+    parser.add_argument("--live-tools", action="store_true", help="un-stub the live-data tools (not document_finder)")
+    parser.add_argument("--no-langsmith", action="store_true", help="run locally; write only local files")
+    parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
+    parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
+    parser.add_argument("--limit", type=_positive_int, default=None,
+                        help="first N questions only (debugging; output marked partial)")
+    return parser
+
+
+async def _main(args: argparse.Namespace) -> int:
+    from app.database import AsyncSessionFactory, engine
+
+    try:
+        return await run(args, session_factory=AsyncSessionFactory)
+    finally:
+        await engine.dispose()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
+    return asyncio.run(_main(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
