@@ -381,7 +381,12 @@ async def _stream(text):
 
 @pytest.fixture
 def agent_llm(monkeypatch):
-    """Graph OpenAI calls: router says simple, selector picks document_retrieval, synthesizer streams ANSWER."""
+    """Graph OpenAI calls: router says simple, selector picks document_retrieval, synthesizer streams ANSWER.
+
+    Tracing is forced off so no graph run reaches LangSmith.
+    """
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
     calls = []
 
     async def create(**kwargs):
@@ -677,3 +682,153 @@ def test_summarise_empty_groups_are_null():
     s = run_answers.summarise([_example(1, "unanswerable", answerable=False, abstained=True)])
     assert s["false_abstention_rate"] is None and s["routed_away_rate"] is None
     assert s["figure_match_rate"] is None and s["correct_abstention_rate"] == 1.0
+
+
+# ── LangSmith dataset and experiment (test 28; plan X5) ────────────────────
+
+class FakeLSClient:
+    """In-memory stand-in for ``langsmith.Client``: no network."""
+
+    def __init__(self):
+        self.datasets: dict[str, list[MagicMock]] = {}
+        self.calls: list[str] = []
+
+    def has_dataset(self, *, dataset_name):
+        self.calls.append("has_dataset")
+        return dataset_name in self.datasets
+
+    def create_dataset(self, dataset_name, **kwargs):
+        self.calls.append("create_dataset")
+        self.datasets[dataset_name] = []
+
+    def list_examples(self, dataset_name=None, **kwargs):
+        self.calls.append("list_examples")
+        return iter(list(self.datasets[dataset_name]))
+
+    def create_examples(self, *, dataset_name, examples):
+        self.calls.append("create_examples")
+        for ex in examples:
+            self.datasets[dataset_name].append(MagicMock(id=uuid.uuid4(), inputs=dict(ex["inputs"]),
+                                                         outputs=json.loads(json.dumps(ex["outputs"])),
+                                                         metadata=dict(ex["metadata"])))
+
+    def update_example(self, example_id, *, inputs, outputs, metadata):
+        self.calls.append("update_example")
+        for ex in (e for exs in self.datasets.values() for e in exs if e.id == example_id):
+            ex.inputs, ex.outputs, ex.metadata = inputs, outputs, metadata
+
+
+def test_upsert_dataset_is_idempotent():
+    client = FakeLSClient()
+    assert run_answers.upsert_dataset(client, "ds", GOLDEN_3) == {"created": 3, "updated": 0, "unchanged": 0}
+    client.calls.clear()
+    assert run_answers.upsert_dataset(client, "ds", GOLDEN_3) == {"created": 0, "updated": 0, "unchanged": 3}
+    assert "create_examples" not in client.calls and "update_example" not in client.calls
+    assert "create_dataset" not in client.calls
+
+    changed = [dict(q) for q in GOLDEN_3] + [{**GOLDEN_3[1], "id": "q004", "question": "A brand new question?"}]
+    changed[0]["reference_answer"] = "$391.035 billion"
+    client.datasets["ds"][1].metadata["source"] = "kept"
+    assert run_answers.upsert_dataset(client, "ds", changed) == {"created": 1, "updated": 1, "unchanged": 2}
+    examples = {e.metadata["id"]: e for e in client.datasets["ds"]}
+    assert len(examples) == 4
+    assert examples["q001"].outputs["reference_answer"] == "$391.035 billion"
+    assert examples["q002"].metadata == {"id": "q002", "category": "narrative", "source": "kept"}
+    assert examples["q004"].inputs == {"question": "A brand new question?"}
+    assert set(examples["q001"].outputs) == {"reference_answer", "key_figures", "answerable", "evidence"}
+
+
+def test_dataset_example_shape():
+    ex = run_answers.dataset_example(GOLDEN_3[0])
+    assert ex["inputs"] == {"question": GOLDEN_3[0]["question"]}
+    assert ex["metadata"] == {"id": "q001", "category": "figure_text"}
+
+
+def test_ls_evaluators_report_precomputed_scores():
+    outputs = {"scores": {"figure_match": 1, "figure_recall": 0.5, "faithfulness": None,
+                          "abstention_correct": True, "citations_out_of_range": 2}}
+    got = {fn.__name__: fn(outputs) for fn in run_answers.LS_EVALUATORS}
+    assert got == {
+        "figure_match": {"key": "figure_match", "score": 1},
+        "figure_recall": {"key": "figure_recall", "score": 0.5},
+        "faithfulness": {"key": "faithfulness", "score": None},
+        "abstention_correct": {"key": "abstention_correct", "score": 1},
+        "citations_out_of_range": {"key": "citations_out_of_range", "score": 2},
+    }
+
+
+async def test_missing_langsmith_key_exits_2(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "LANGSMITH_API_KEY", "")
+    args = run_answers.build_parser().parse_args(["--golden", str(tmp_path / "g.jsonl")])
+    with pytest.raises(SystemExit) as exc:
+        await run_answers.run(args, session_factory=None)
+    assert exc.value.code == 2
+
+
+class FakeResults:
+    def __init__(self, rows):
+        self.rows, self.experiment_name = rows, "rag-p0-abc123"
+        self.url = "https://smith.langchain.com/o/x/datasets/y/compare?selectedSessions=z"
+
+    def __aiter__(self):
+        async def gen():
+            for row in self.rows:
+                yield row
+        return gen()
+
+
+async def test_langsmith_path_runs_target_through_aevaluate(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network, monkeypatch, capsys
+):
+    monkeypatch.setattr(settings, "LANGSMITH_API_KEY", "test-key")
+    client = FakeLSClient()
+    seen = {}
+
+    async def fake_aevaluate(target, /, *, data, evaluators, experiment_prefix, max_concurrency, metadata, client):
+        seen.update(prefix=experiment_prefix, concurrency=max_concurrency, metadata=metadata,
+                    evaluators=[e.__name__ for e in evaluators], ids=[d.metadata["id"] for d in data])
+        rows = []
+        for example in data:
+            outputs = await target(example.inputs)
+            rows.append({"run": MagicMock(outputs=outputs), "example": example})
+        return FakeResults(rows)
+
+    args = run_answers.build_parser().parse_args([
+        "--golden", str(answers_env["golden_path"]), "--manifest", str(answers_env["manifest_path"]),
+        "--out", str(answers_env["out"]), "--concurrency", "3", "--limit", "2",
+    ])
+    code = await run_answers.run(args, session_factory=session_factory, judge_client=_judge_client(),
+                                 ls_client=client, aevaluate_fn=fake_aevaluate)
+    assert code == 0
+    assert len(client.datasets["fincopilot-rag-golden-v1"]) == 3  # the whole golden file is upserted
+    assert seen["prefix"] == "rag-p0" and seen["concurrency"] == 3
+    assert seen["ids"] == ["q001", "q002"]  # --limit picks the examples evaluated
+    assert seen["evaluators"] == list(run_answers.LS_SCORE_KEYS)
+    out = _result(answers_env)
+    assert seen["metadata"] == out["config"]
+    assert out["langsmith"] == {"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-abc123",
+                                "url": FakeResults([]).url}
+    assert [e["id"] for e in out["examples"]] == ["q001", "q002"] and out["partial"] is True
+    assert out["examples"][0]["scores"]["figure_match"] == 1
+    assert f"experiment: {FakeResults([]).url}" in capsys.readouterr().out
+
+
+async def test_langsmith_missing_row_recorded_as_error(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network, monkeypatch
+):
+    monkeypatch.setattr(settings, "LANGSMITH_API_KEY", "test-key")
+
+    async def fake_aevaluate(target, /, **kwargs):
+        first = kwargs["data"][0]
+        return FakeResults([{"run": MagicMock(outputs=await target(first.inputs)), "example": first}])
+
+    args = run_answers.build_parser().parse_args([
+        "--golden", str(answers_env["golden_path"]), "--manifest", str(answers_env["manifest_path"]),
+        "--out", str(answers_env["out"]),
+    ])
+    code = await run_answers.run(args, session_factory=session_factory, judge_client=_judge_client(),
+                                 ls_client=FakeLSClient(), aevaluate_fn=fake_aevaluate)
+    assert code == 1
+    examples = _result(answers_env)["examples"]
+    assert examples[0]["error"] is None
+    assert [e["error"] for e in examples[1:]] == ["no result from LangSmith experiment"] * 2

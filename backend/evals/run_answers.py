@@ -311,7 +311,13 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
         except Exception as exc:  # noqa: BLE001 - recorded per example (spec edge case)
             error = _error_text(f"{type(exc).__name__}: {exc}")
     latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+    return build_record(question, final, counts, error, latency_ms), final
 
+
+def build_record(
+    question: dict[str, Any], final: dict[str, Any], counts: dict[str, int], error: str | None, latency_ms: float
+) -> dict[str, Any]:
+    """The example record of spec req 63, from a final state (empty when the graph raised)."""
     plan = final.get("plan") or []
     queries = retrieval_queries(plan)
     called = tools_called(final.get("tool_results"))
@@ -319,7 +325,7 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
     chunks = synth_chunks(reranked)
     final_output = final.get("final_output") or ""
     citations = evaluators.parse_citations(final_output)
-    record = {
+    return {
         "id": question["id"],
         "category": question["category"],
         "answerable": question["answerable"],
@@ -342,7 +348,6 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
         "error": error,
         "latency_ms": latency_ms,
     }
-    return record, final
 
 
 async def score_example(
@@ -403,6 +408,114 @@ async def run_local(questions: list[dict[str, Any]], ctx: RunContext, concurrenc
             return await evaluate_question(question, ctx)
 
     return list(await asyncio.gather(*(one(q) for q in questions)))
+
+
+# ── LangSmith dataset and experiment (spec reqs 69, 70) ───────────────────
+
+DATASET_NAME = "fincopilot-rag-golden-v1"
+EXPERIMENT_PREFIX = "rag-p0"
+LS_SCORE_KEYS = ("figure_match", "figure_recall", "faithfulness", "abstention_correct", "citations_out_of_range")
+
+
+def dataset_example(question: dict[str, Any]) -> dict[str, Any]:
+    """One LangSmith example: inputs, outputs and metadata of spec req 69."""
+    return {
+        "inputs": {"question": question["question"]},
+        "outputs": {key: question[key] for key in ("reference_answer", "key_figures", "answerable", "evidence")},
+        "metadata": {"id": question["id"], "category": question["category"]},
+    }
+
+
+def upsert_dataset(client: Any, name: str, questions: list[dict[str, Any]]) -> dict[str, int]:
+    """Create the dataset if needed, then match examples by ``metadata.id``.
+
+    Missing examples are created; an existing one is updated only when its inputs,
+    outputs or metadata differ (spec req 69). Returns how many were created,
+    updated and left unchanged.
+    """
+    if not client.has_dataset(dataset_name=name):
+        client.create_dataset(name, description="FinCopilot RAG golden set (evals/golden)")
+    existing = {}
+    for example in client.list_examples(dataset_name=name):
+        qid = (example.metadata or {}).get("id")
+        if qid is not None:
+            existing.setdefault(qid, example)
+    to_create, updated, unchanged = [], 0, 0
+    for question in questions:
+        wanted = dataset_example(question)
+        current = existing.get(question["id"])
+        if current is None:
+            to_create.append(wanted)
+            continue
+        current_meta = {k: (current.metadata or {}).get(k) for k in wanted["metadata"]}
+        if current.inputs == wanted["inputs"] and current.outputs == wanted["outputs"] and current_meta == wanted["metadata"]:
+            unchanged += 1
+            continue
+        client.update_example(
+            current.id, inputs=wanted["inputs"], outputs=wanted["outputs"],
+            metadata={**(current.metadata or {}), **wanted["metadata"]},
+        )
+        updated += 1
+    if to_create:
+        client.create_examples(dataset_name=name, examples=to_create)
+    return {"created": len(to_create), "updated": updated, "unchanged": unchanged}
+
+
+def _ls_evaluator(key: str) -> Any:
+    """A LangSmith evaluator that reads one precomputed score from the target's outputs."""
+
+    def evaluate(outputs: dict[str, Any]) -> dict[str, Any]:
+        value = ((outputs or {}).get("scores") or {}).get(key)
+        return {"key": key, "score": int(value) if isinstance(value, bool) else value}
+
+    evaluate.__name__ = key
+    return evaluate
+
+
+LS_EVALUATORS = [_ls_evaluator(key) for key in LS_SCORE_KEYS]
+
+
+async def run_langsmith(
+    golden: list[dict[str, Any]], questions: list[dict[str, Any]], ctx: RunContext, *,
+    concurrency: int, config: dict[str, Any], client: Any, aevaluate_fn: Any,
+    dataset: str = DATASET_NAME, prefix: str = EXPERIMENT_PREFIX,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Upsert the dataset, then run the target through ``aevaluate`` (spec reqs 69, 70).
+
+    The target is the same ``evaluate_question`` the local loop runs; the LangSmith
+    evaluators only report its precomputed scores. Returns the records in golden
+    order and the ``langsmith`` section of the output.
+    """
+    counts = await asyncio.to_thread(upsert_dataset, client, dataset, golden)
+    print(f"dataset {dataset}: {counts['created']} created, {counts['updated']} updated, "
+          f"{counts['unchanged']} unchanged")
+    examples = await asyncio.to_thread(lambda: list(client.list_examples(dataset_name=dataset)))
+    by_id = {(ex.metadata or {}).get("id"): ex for ex in examples}
+    by_question = {q["question"]: q for q in questions}
+
+    async def target(inputs: dict[str, Any]) -> dict[str, Any]:
+        return await evaluate_question(by_question[inputs["question"]], ctx)
+
+    results = await aevaluate_fn(
+        target, data=[by_id[q["id"]] for q in questions], evaluators=LS_EVALUATORS,
+        experiment_prefix=prefix, max_concurrency=concurrency, metadata=config, client=client,
+    )
+    records: dict[str, dict[str, Any]] = {}
+    async for row in results:
+        outputs = getattr(row.get("run"), "outputs", None)
+        if isinstance(outputs, dict) and "id" in outputs:
+            records[outputs["id"]] = outputs
+    out = []
+    for question in questions:
+        record = records.get(question["id"])
+        if record is None:  # the target raised inside LangSmith, or the row is missing
+            record = await score_example(
+                build_record(question, {}, {}, "no result from LangSmith experiment", 0.0), {}, question, ctx
+            )
+            log.error("eval_question_failed", id=question["id"], error=record["error"])
+        out.append(record)
+    info = {"dataset": dataset, "experiment_name": results.experiment_name, "url": results.url}
+    return out, info
 
 
 # ── Summary and output (spec reqs 63a, 72) ─────────────────────────────────
@@ -542,9 +655,14 @@ def print_summary(summary: dict[str, Any]) -> None:
 # ── Run ────────────────────────────────────────────────────────────────────
 
 async def run(
-    args: argparse.Namespace, *, session_factory: Any, graph: Any = None, judge_client: Any = None
+    args: argparse.Namespace, *, session_factory: Any, graph: Any = None, judge_client: Any = None,
+    ls_client: Any = None, aevaluate_fn: Any = None,
 ) -> int:
     """Run the answer eval and write the results. Returns the exit code."""
+    from app.config import settings
+
+    if not args.no_langsmith and not settings.LANGSMITH_API_KEY:
+        fail("LANGSMITH_API_KEY is empty; set it or pass --no-langsmith")
     manifest = load_manifest(args.manifest)
     golden = load_golden(args.golden)
     questions = golden[: args.limit] if args.limit else golden
@@ -577,12 +695,25 @@ async def run(
         config["judge_prompt_sha256"] = evaluators.judge_prompt_sha256()
         started = time.perf_counter()
         log.info("eval_run_started", run_id=run_id, kind="answers", n=len(questions), duration_s=0.0)
-        examples = await run_local(questions, ctx, args.concurrency)
+        if args.no_langsmith:
+            examples = await run_local(questions, ctx, args.concurrency)
+            ls_info: dict[str, Any] = {"dataset": None, "experiment_name": None, "url": None}
+        else:
+            if ls_client is None:
+                from langsmith import Client
+
+                ls_client = Client(api_key=settings.LANGSMITH_API_KEY)
+            if aevaluate_fn is None:
+                from langsmith import aevaluate as aevaluate_fn
+            examples, ls_info = await run_langsmith(
+                golden, questions, ctx, concurrency=args.concurrency, config=config,
+                client=ls_client, aevaluate_fn=aevaluate_fn,
+            )
     duration_s = round(time.perf_counter() - started, 3)
 
     output = build_output(
         run_id=run_id, config=config, examples=examples, duration_s=duration_s,
-        langsmith={"dataset": None, "experiment_name": None, "url": None}, partial=bool(args.limit),
+        langsmith=ls_info, partial=bool(args.limit),
     )
     stem = results_path("answers", out_dir=args.out, sha=config["git_sha"])
     json_path, md_path = write_outputs(output, stem)
@@ -590,6 +721,8 @@ async def run(
     print_summary(output["summary"])
     print(f"wrote {json_path}")
     print(f"wrote {md_path}")
+    if ls_info["url"]:
+        print(f"experiment: {ls_info['url']}")
     return EXIT_FAILURE if any(e["error"] for e in examples) else EXIT_OK
 
 
