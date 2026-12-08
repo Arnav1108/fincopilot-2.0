@@ -460,11 +460,29 @@ def _replay_file(tmp_path, examples):
     return path
 
 
+QUOTE_SLOTS = [_slot(d, c) for d, c in QUOTES]
+
+
+def _only(target: int) -> list[float]:
+    """Cosine 1 with ``target`` and negative with every other quote chunk.
+
+    With a plain one-hot vector, 29 chunks tie at cosine 0, and which of them fill the
+    rest of the top 5 depends on physical row order in the shared test database. A
+    negative weight on the other quote chunks ranks them last, whatever that order is.
+    """
+    vec = [0.0] * DIMS
+    vec[target] = 1.0
+    for slot in QUOTE_SLOTS:
+        if slot != target:
+            vec[slot] = -0.1
+    return vec
+
+
 @pytest.fixture
 def replay_vectors(monkeypatch):
-    monkeypatch.setitem(QUERY_VECTORS, APPLE_Q, _one_hot(_slot(0, 3)))
-    monkeypatch.setitem(QUERY_VECTORS, MSFT_Q, _one_hot(_slot(1, 7)))
-    monkeypatch.setitem(QUERY_VECTORS, NOTHING_Q, _one_hot(_slot(2, 9)))
+    monkeypatch.setitem(QUERY_VECTORS, APPLE_Q, _only(_slot(0, 3)))
+    monkeypatch.setitem(QUERY_VECTORS, MSFT_Q, _only(_slot(1, 7)))
+    monkeypatch.setitem(QUERY_VECTORS, NOTHING_Q, _only(_slot(2, 9)))
 
 
 async def test_replay_drops_unknown_doc_ids_and_scores_per_query_and_question(
