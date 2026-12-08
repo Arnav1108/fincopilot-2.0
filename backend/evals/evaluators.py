@@ -332,3 +332,47 @@ async def abstention(
     correct = None if abstained is None else (abstained if not answerable else not abstained)
     return {"abstained": abstained, "abstention_correct": correct, "judge_error": error, "raw": data}
 
+
+# ── Retrieval outcome (spec req 63a) ───────────────────────────────────────
+
+OUTCOMES = ("routed_away", "retrieval_empty", "retrieval_miss", "retrieval_hit")
+
+
+def retrieval_outcome(
+    tools_called: Sequence[Mapping[str, Any]],
+    reranked_chunks: Sequence[Mapping[str, Any]],
+    evidence: Sequence[Mapping[str, Any]],
+) -> str:
+    """Classify an answerable example, checking the four outcomes in order.
+
+    ``routed_away`` when no ``document_retrieval`` call succeeded (plan step or finder
+    follow-up); ``retrieval_empty`` when retrieval ran but left no reranked chunks;
+    ``retrieval_miss`` when an evidence item has no relevant chunk (spec req 34) among
+    ``reranked_chunks[:10]``; otherwise ``retrieval_hit``.
+    """
+    from evals.metrics import is_relevant
+
+    if not any(t.get("tool_name") == "document_retrieval" and t.get("status") == "ok" for t in tools_called):
+        return "routed_away"
+    if not reranked_chunks:
+        return "retrieval_empty"
+    window = [chunk.get("content") or "" for chunk in reranked_chunks[:SYNTH_CHUNK_LIMIT]]
+    for item in evidence:
+        if not any(is_relevant(text, item["answer_quote"]) for text in window):
+            return "retrieval_miss"
+    return "retrieval_hit"
+
+
+def outcome_rates(outcomes: Sequence[str]) -> dict[str, float | None]:
+    """Outcome rates over answerable examples (spec req 63a).
+
+    ``retrieval_miss_rate_given_routed`` divides misses by the examples that were not
+    routed away, so routed-away examples never count as retrieval misses. A rate with
+    an empty denominator is ``None``.
+    """
+    n = len(outcomes)
+    counts = {name: sum(1 for o in outcomes if o == name) for name in OUTCOMES}
+    rates: dict[str, float | None] = {f"{name}_rate": (counts[name] / n if n else None) for name in OUTCOMES}
+    routed = n - counts["routed_away"]
+    rates["retrieval_miss_rate_given_routed"] = counts["retrieval_miss"] / routed if routed else None
+    return rates

@@ -319,3 +319,55 @@ def test_judge_prompt_sha256():
         "abstention": hashlib.sha256(evaluators.ABSTENTION_PROMPT.encode()).hexdigest(),
     }
 
+
+# ── retrieval_outcome (test 23a) ───────────────────────────────────────────
+
+Q_A = "Total net sales were 391,035 million for the fiscal year ended September 28, 2024"
+Q_B = "Microsoft Cloud revenue increased 23 percent to 137.4 billion in fiscal year 2024"
+OK_RETRIEVAL = {"step_key": "step_0", "tool_name": "document_retrieval", "status": "ok"}
+
+
+def _evidence(*quotes):
+    return [{"document": "D.htm", "answer_quote": q, "answer_pages": None} for q in quotes]
+
+
+def test_outcome_routed_away_when_only_stubbed_tool_ran():
+    tools = [{"step_key": "step_0", "tool_name": "financial_data", "status": "error"}]
+    assert evaluators.retrieval_outcome(tools, [], _evidence(Q_A)) == "routed_away"
+
+
+def test_outcome_routed_away_with_no_plan():
+    assert evaluators.retrieval_outcome([], [], _evidence(Q_A)) == "routed_away"
+
+
+def test_outcome_routed_away_when_retrieval_errored():
+    tools = [{**OK_RETRIEVAL, "status": "error"}]
+    assert evaluators.retrieval_outcome(tools, [{"content": Q_A}], _evidence(Q_A)) == "routed_away"
+
+
+def test_outcome_retrieval_empty():
+    assert evaluators.retrieval_outcome([OK_RETRIEVAL], [], _evidence(Q_A)) == "retrieval_empty"
+
+
+def test_outcome_retrieval_miss_when_one_item_missing():
+    chunks = [{"content": "Intro. " + Q_A}, {"content": "unrelated"}]
+    assert evaluators.retrieval_outcome([OK_RETRIEVAL], chunks, _evidence(Q_A, Q_B)) == "retrieval_miss"
+
+
+def test_outcome_retrieval_hit_and_top10_window():
+    chunks = [{"content": Q_A}, {"content": f"prefix {Q_B} suffix"}]
+    assert evaluators.retrieval_outcome([OK_RETRIEVAL], chunks, _evidence(Q_A, Q_B)) == "retrieval_hit"
+    late = [{"content": "filler"}] * 10 + [{"content": Q_A}]
+    assert evaluators.retrieval_outcome([OK_RETRIEVAL], late, _evidence(Q_A)) == "retrieval_miss"
+
+
+def test_outcome_rates_exclude_routed_away_from_given_routed():
+    outcomes = ["routed_away", "routed_away", "retrieval_empty", "retrieval_miss", "retrieval_hit"]
+    rates = evaluators.outcome_rates(outcomes)
+    assert rates["routed_away_rate"] == 0.4
+    assert rates["retrieval_empty_rate"] == 0.2
+    assert rates["retrieval_miss_rate"] == 0.2
+    assert rates["retrieval_hit_rate"] == 0.2
+    assert rates["retrieval_miss_rate_given_routed"] == pytest.approx(1 / 3)
+    assert evaluators.outcome_rates(["routed_away"])["retrieval_miss_rate_given_routed"] is None
+    assert evaluators.outcome_rates([])["routed_away_rate"] is None
