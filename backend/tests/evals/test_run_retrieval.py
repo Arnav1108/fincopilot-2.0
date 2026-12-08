@@ -440,3 +440,94 @@ async def test_retrieve_recovers_after_one_failure(session_factory, corpus, open
     code = await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
     assert code == 0
     assert _only_json(tmp_path)["summary"]["complete"] is True
+
+
+# ── test 10: --replay ──────────────────────────────────────────────────────
+
+APPLE_Q = "apple net sales fiscal year"
+MSFT_Q = "microsoft cloud revenue azure"
+NOTHING_Q = "zzz nothing matches this"
+
+
+def _rq(query, doc_ids=None, **filters):
+    return {"query": query, "doc_ids": doc_ids,
+            "filters": {"ticker": None, "doc_type": None, "fiscal_year": None, **filters}}
+
+
+def _replay_file(tmp_path, examples):
+    path = tmp_path / "answers-20261209T000000Z-abcdef0.json"
+    path.write_text(json.dumps({"kind": "answers", "examples": examples}), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def replay_vectors(monkeypatch):
+    monkeypatch.setitem(QUERY_VECTORS, APPLE_Q, _one_hot(_slot(0, 3)))
+    monkeypatch.setitem(QUERY_VECTORS, MSFT_Q, _one_hot(_slot(1, 7)))
+    monkeypatch.setitem(QUERY_VECTORS, NOTHING_Q, _one_hot(_slot(2, 9)))
+
+
+async def test_replay_drops_unknown_doc_ids_and_scores_per_query_and_question(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
+):
+    aapl = str(corpus["documents"][FILENAMES[0]])
+    unknown = str(uuid.uuid4())
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [_rq(APPLE_Q, [aapl, unknown], ticker="AAPL")]},
+        # two-item question: each query finds a different item -> question-level hit
+        {"id": "q002", "retrieval_queries": [_rq(APPLE_Q), _rq(MSFT_Q, [unknown])]},
+        # one query finds nothing relevant
+        {"id": "q003", "retrieval_queries": [_rq(NOTHING_Q)]},
+        {"id": "q004", "retrieval_queries": []},  # unanswerable: skipped
+    ])
+    code = await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
+    assert code == 0
+
+    # One top_k=5 call per captured query; doc_ids keep only manifest documents.
+    assert [(q, kw["top_k"], kw.get("doc_ids")) for q, kw in spy] == [
+        (APPLE_Q, 5, [uuid.UUID(aapl)]), (APPLE_Q, 5, None), (MSFT_Q, 5, None), (NOTHING_Q, 5, None),
+    ]
+    assert all("return_trace" not in kw for _, kw in spy)
+
+    out = _only_json(tmp_path)
+    assert out["mode"] == "replay" and out["replay_source"] == replay.name
+    assert out["skipped_unanswerable"] == {"count": 1, "ids": ["q004"]}
+    by_id = {q["id"]: q for q in out["questions"]}
+    q1, q2, q3 = by_id["q001"], by_id["q002"], by_id["q003"]
+    assert q1["dropped_doc_ids"] == [unknown] and q1["queries"][0]["dropped_doc_ids"] == [unknown]
+    assert q1["queries"][0]["doc_ids"] == [aapl] and q1["hit"] == 1
+    assert q2["queries"][1]["dropped_doc_ids"] == [unknown] and q2["queries"][1]["doc_ids"] is None
+    # per pair: each query covers one of the two items
+    assert [p["k5"]["hit"] for p in q2["queries"]] == [0, 0]
+    assert [p["k5"]["any_hit"] for p in q2["queries"]] == [1, 1]
+    assert (q2["hit"], q2["any_hit"]) == (1, 1)
+    assert (q3["hit"], q3["any_hit"]) == (0, 0)
+    s = out["summary"]
+    assert s["n_answerable"] == 3 and s["n_queries"] == 4 and s["complete"] is True
+    assert s["headline_k5"] == {"hit": pytest.approx(2 / 3), "any_hit": pytest.approx(2 / 3)}
+    assert s["pairs_k5"]["any_hit"] == 0.75 and s["dropped_doc_ids_count"] == 2
+    md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
+    assert "## Question level" in md and "| q003 | narrative | 1 |" in md
+
+
+async def test_replay_one_item_found_gives_hit_0_any_hit_1(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
+):
+    replay = _replay_file(tmp_path, [{"id": "q002", "retrieval_queries": [_rq(APPLE_Q), _rq(NOTHING_Q)]}])
+    assert await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory) == 0
+    (q2,) = _only_json(tmp_path)["questions"]
+    assert (q2["hit"], q2["any_hit"]) == (0, 1)
+
+
+async def test_replay_without_retrieval_queries_exits_2(session_factory, corpus, openai_mock, spy, tmp_path):
+    replay = _replay_file(tmp_path, [{"id": "q001", "final_output": "x"}])
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
+    assert exc.value.code == 2 and spy == []
+
+
+async def test_replay_unknown_question_or_unreadable_file_exits_2(session_factory, corpus, tmp_path):
+    for replay in (_replay_file(tmp_path, [{"id": "q999", "retrieval_queries": []}]), tmp_path / "missing.json"):
+        with pytest.raises(SystemExit) as exc:
+            await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
+        assert exc.value.code == 2
