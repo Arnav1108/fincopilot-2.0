@@ -1,6 +1,6 @@
 # Spec: Retrieval v2 (RAG v2 Phase 1)
 
-- **Status:** draft for review, 2026-12-10, branch `rag/p1-retrieval`.
+- **Status:** reviewed 2026-12-10; the review answers R1–R11 are applied below and no questions remain open. Branch `rag/p1-retrieval`.
 - **Inputs:** `docs/audits/rag-p1-retrieval.md` (findings F-P1-01 to F-P1-20), the Phase 1 decisions recorded below (D1–D11), `docs/specs/rag-eval-harness.md` and plan amendments A15–A22, `docs/audits/rag-p0-eval.md`.
 - **Baseline numbers:** TBD from `docs/evals/baseline.md`. That file is filled in on `rag/p0-eval` and reaches this branch after the rebase. Every "baseline" value below refers to it, or to the Phase 1 re-measure in requirement 6.
 
@@ -22,7 +22,7 @@ Limitations that motivate Phase 1 (audit IDs in brackets):
 Prior decisions that constrain this design:
 - **D1.** Dense, FTS and RRF run in **one SQL statement** (CTEs, a rank per leg, fused in SQL) on the **injected session**. No second session, no `asyncio.gather` [F-P1-01].
 - **D2.** Any step that changes retrieval updates `backend/evals/` and its tests **in the same commit**. `python -m evals.run_retrieval --smoke` must pass after every step [F-P1-02].
-- **D3.** `chunk_id` is the final tie-breaker in every ranking ORDER BY and every Python sort [F-P1-03]. See open question 2 for the one place SQL cannot do this.
+- **D3.** `chunk_id` is the final tie-breaker in every ranking ORDER BY and every Python sort [F-P1-03]. R2 records the one place SQL cannot do this.
 - **D4.** `similarity_score` stays the cosine similarity, because it feeds the user-facing relevance badge (`chat.py:61-71`, `MessageBubble.tsx:44-46`). New optional fields: `rrf_rank`, `rrf_score`, `rerank_score` [F-P1-05].
 - **D5.** FTS uses an OR query over content terms, after a domain stoplist (company names/tickers, "fiscal", "company", years, form names). It is judged by `fts_stage_coverage` and Hit@5. A BM25 extension is a stretch goal only [F-P1-06].
 - **D6.** HNSW: `SET LOCAL hnsw.ef_search` ≥ the dense candidate count, with iterative scan on. Both are recorded in the config snapshot [F-P1-12].
@@ -40,7 +40,23 @@ Answers to the audit's open questions:
 | 2. Baseline first, and the gate | Requirement 6 re-measures the baseline with nDCG@10 on the Phase 0 retrieval code before any change. Exit gate: requirements 105–108 |
 | 3. `RetrievalTrace` schema | Redefined for v2 (requirements 75–77). The harness bumps `SCHEMA_VERSION` whenever its required keys change, and `check_results` validates each version against its own key set (requirement 89) |
 | 4. Vendors and data egress | D9: hosted vendors with no-training terms are allowed. The candidates are listed in requirement 92 |
-| 5. What the floor drives | D8 plus requirements 30–33: the floor trims the reranked list down to no fewer than `RERANK_MIN` chunks. It does not empty the result. Abstention is not driven by the floor in Phase 1 (open question 5) |
+| 5. What the floor drives | D8 plus requirements 30–33: the floor trims the reranked list down to no fewer than `RERANK_MIN` chunks. It does not empty the result. Abstention is Phase 3 (R5) |
+
+Spec review answers (2026-12-10). These close every open question of the draft:
+
+| # | Question | Decision |
+|---|---|---|
+| R1 | Company-name stopping | Accepted: the conversation's tickers plus the generic stoplist only. No company-name source is added in Phase 1 |
+| R2 | Tie-break at the HNSW index scan | Accepted: ties exactly at dense rank 100 may vary. The eval corpus is small enough that the dense search is an exact scan (`uses_hnsw=false`), so eval runs are not affected |
+| R3 | Quality gate | Confirmed: the worst of 3 v2 golden runs beats the best of 3 baseline runs on `ndcg@10`. The baseline @10 values come from S1's re-measure on the Phase 0 code |
+| R4 | Rerank timeout | 1.5 s is a **total** deadline for the rerank step. A retry happens only if time remains (requirements 19–21) |
+| R5 | Floor and abstention | The floor only trims the reranked list. Abstention is Phase 3 |
+| R6 | Latency measurement | The Phase 1 gate is p95 of retrieval+rerank (excluding embedding) in the eval environment. Production latency is confirmed from LangSmith after the switch-over (R10) |
+| R7 | Bake-off candidates | Cohere Rerank 5 Fast; Voyage rerank-3 and rerank-3-lite; Voyage rerank-2.5-lite as the cheap fallback; passthrough as the control; the local cross-encoder as an offline comparison point. Exact model ids are verified against vendor docs at implementation (requirement 92) |
+| R8 | `CREATEDB` for the migration test | Assumed available on the local test server. If it is not, a recorded manual run is the S2 gate |
+| R9 | pgvector version | Detected at startup. `hnsw.iterative_scan` is set only on pgvector ≥ 0.8.0; otherwise a warning is logged. Railway's version is checked before the switch-over |
+| R10 | Production switch-over | After the exit gate, Arnav sets `RERANK_PROVIDER` on Railway. A one-day canary watches the LangSmith fallback rate and latency. Rollback is `RERANK_PROVIDER=passthrough` (requirements 115–117) |
+| R11 | Tool `top_k` above `RERANK_MAX` | The tool's maximum `top_k` is lowered to 10 (requirement 60a) |
 
 ---
 
@@ -53,25 +69,26 @@ Answers to the audit's open questions:
 - **Alembic round-trip test** on a scratch database.
 - **Retrieval v2.** A prelude statement (HNSW settings, conversation tickers), then one search statement: dense top 100 and FTS top 100, RRF k=60, top 50 (`RERANK_CANDIDATES`), cosine for every candidate, `chunk_id` tie-breaks, filters (`doc_ids`, `ticker`, `form_type`) in both legs.
 - **FTS v2.** OR over content terms after a domain stoplist, built from sanitised terms in Python and passed as a bind parameter.
-- **Reranker package `app/services/rerankers/`.** A base protocol; `passthrough`, `voyage` and `cohere` providers; a `local` cross-encoder that is test-only and needs the optional extra. Each call has a 1.5 s per-attempt timeout, one retry with jitter, and a per-process circuit breaker (5 failures in 60 s opens it for 60 s).
+- **Reranker package `app/services/rerankers/`.** A base protocol; `passthrough`, `voyage` and `cohere` providers; a `local` cross-encoder that is test-only and needs the optional extra. Each rerank step has a 1.5 s total deadline, at most one retry with jitter if time remains, and a per-process circuit breaker (5 failures in 60 s opens it for 60 s).
 - **Settings.** `RERANK_PROVIDER`, `RERANK_MODEL`, `RERANK_CANDIDATES=50`, `RERANK_MAX=10`, `RERANK_MIN=3`, `RERANK_FLOOR`, `RERANK_TIMEOUT_S=1.5`, `VOYAGE_API_KEY`, `COHERE_API_KEY`. `HYBRID_SEARCH_ALPHA` and `RERANK_ENABLED` are removed.
 - **Startup validation** of the reranker configuration, in the FastAPI lifespan and the eval runners.
 - **`ChunkResult`** gains `rrf_rank`, `rrf_score` and `rerank_score`. `RetrievalTrace` v2 carries per-leg ranks, rerank scores, the rerank mode and error, and floor effects.
-- **Tool filter passthrough.** `document_retrieval` passes `ticker` and `doc_type` to `retrieve()`. `fiscal_year` is ignored and logged. `_apply_filters` and the over-fetch are removed.
+- **Tool filter passthrough.** `document_retrieval` passes `ticker` and `doc_type` to `retrieve()`. `fiscal_year` is ignored and logged. `_apply_filters` and the over-fetch are removed. The tool's maximum `top_k` drops from 20 to 10 (R11).
 - **`sentence-transformers`** moves to the optional extra `rerank-local`.
 - **Eval harness updates in the same commits:** EXPLAIN statement, config snapshot keys, secret list, `check_results` per schema version, seed schema check, replay filter passthrough, `--include-unanswerable`, `evals/calibrate_floor.py`.
 - **Vendor bake-off** on the golden set (nDCG@10, Hit@5, p95 latency, cost per 1k queries), written to `docs/evals/rerank-bakeoff.md`.
 - **Floor calibration** for the chosen provider, written to `docs/evals/rerank-floor.md`.
 - **Exit-gate run**, recorded in `docs/evals/phase1-exit.md`.
+- **Production switch-over runbook** (R10), in `docs/evals/phase1-exit.md`: the pre-switch pgvector check, the one-day LangSmith canary and the rollback.
 - **Documentation:** `docs/specs/hybrid-search.md` marked superseded; README and `docs/ARCHITECTURE.md` retrieval sections updated; privacy note `docs/privacy/data-processors.md`.
 
 ### Out of scope
 - **`fiscal_year` filtering**, and any fiscal-year column. The field stays on the tool input; it is ignored and logged. Deferred to Phase 2.
-- **Company-name stopping from document metadata.** No company-name column exists (open question 1).
+- **Company-name stopping from document metadata.** No company-name column exists; Phase 1 uses tickers plus the generic stoplist (R1).
 - **BM25 or other ranking extensions** (`pg_search`, `pg_bm25`, ParadeDB). Stretch only; not part of any Phase 1 gate.
-- **Abstention driven by the score floor.** Phase 1 never returns fewer than `RERANK_MIN` chunks when at least that many candidates exist. Abstention behaviour belongs to a later phase (P0 F14).
+- **Abstention driven by the score floor.** Phase 1 never returns fewer than `RERANK_MIN` chunks when at least that many candidates exist. Abstention behaviour belongs to Phase 3 (R5, P0 F14).
 - **Parser and HTML duplication fixes** (P0 F5, Phase 2) and the router prompt (Phase 3). Phase 1 does not change chunk text, so golden quotes and the seeded corpus stay valid without a reseed.
-- **A production reranker switch-over.** Phase 1 ships with `RERANK_PROVIDER=passthrough` as the default. Turning on the chosen vendor in Railway is a separate, manual deployment step after the exit gate (open question 10).
+- **Switching production over as part of the Phase 1 gate.** Phase 1 ships with `RERANK_PROVIDER=passthrough` as the default. Turning on the chosen vendor in Railway is a separate, manual step after the exit gate, following the runbook in requirements 115–117 (R10).
 - **Agent changes.** No changes to the planner, tool-selector prompts, executor, synthesizer or `reranked_chunks` stub. The planner and tool-selector prompts do not start advertising `ticker`/`doc_type`.
 - **Frontend changes.** The relevance badge keeps its cosine meaning (D4).
 - **The `known_failures.txt` entries in other files** (`test_agent_stream.py`, `test_document_status_stream.py`, `test_memories_api.py`, `tests/tools/test_document_finder.py`, `tests/tools/test_sec_filing.py`).
@@ -104,17 +121,18 @@ Answers to the audit's open questions:
 - **All query terms are stopwords:** the FTS leg is disabled for this call (`fts_term_count=0`). Fusion uses the dense ranks only.
 - **FTS matches but dense is empty:** this cannot happen while both legs require `embedding IS NOT NULL`. If it ever does, FTS-only candidates still fuse, and cosine is NULL → `similarity_score = 0.0` with a WARNING `retrieval_missing_cosine`.
 - **Fewer than 50 fused candidates:** all of them go to the reranker. `top_n = min(RERANK_MAX, len(candidates))`.
-- **`top_k` > `RERANK_MAX`** (the tool allows 20, the debug endpoint 20, the harness diagnostic 50): at most `RERANK_MAX` results are returned, in every mode.
+- **`top_k` > `RERANK_MAX`** (the debug endpoint allows 20 and the harness diagnostic uses 50; the tool now allows at most 10, R11): at most `RERANK_MAX` results are returned, in every mode.
+- **The tool receives `top_k` > 10:** `DocumentRetrievalInput` validation fails, as a value above 20 fails today. The planner and tool-selector prompts do not mention `top_k`.
 - **`top_k` < `RERANK_MIN`:** `top_k` wins; `RERANK_MIN` only limits how much the floor trims.
 - **`fiscal_year` given:** ignored. INFO `document_retrieval_filter_ignored` with `filter="fiscal_year"`. Results are unfiltered (today they are empty).
 - **Unrecognised `doc_type`** (for example "annual report"): set to None. INFO `document_retrieval_filter_ignored` with `filter="doc_type", reason="unrecognised"`.
-- **Reranker attempt times out after 1.5 s:** one retry after 100–300 ms of jitter. If the retry also fails, fall back to fused order: `rerank_mode="fallback"`, `rerank_error="timeout"`, `rerank_score=None`, no floor. The breaker records one failure.
-- **Vendor returns HTTP 429 or 5xx, or the connection fails:** same retry and fallback path, with `rerank_error` set to `http_429`, `http_5xx` or `connection`.
+- **The rerank step reaches its 1.5 s deadline:** the call in flight is cancelled and there is no retry, because no time remains. Fall back to fused order: `rerank_mode="fallback"`, `rerank_error="timeout"`, `rerank_score=None`, no floor. The breaker records one failure.
+- **Vendor returns HTTP 429 or 5xx, or the connection fails:** after 100–300 ms of jitter, one retry if at least 200 ms of the deadline remain, bounded by the time left. If there is no time for a retry, or the retry fails, fall back as above, with `rerank_error` set to `http_429`, `http_5xx`, `connection` or `timeout`.
 - **Vendor returns HTTP 4xx other than 429** (bad key, bad request): no retry. Fallback with `rerank_error="http_4xx"`. The breaker records a failure.
 - **Response is malformed** (unknown index, duplicate index, non-numeric score, more than `top_n` items): fallback with `rerank_error="invalid_response"`.
 - **Circuit open:** the provider is not called. Fused order is used with `rerank_mode="circuit_open"`. After 60 s, one trial call is allowed (half-open). Success closes the breaker; failure reopens it for 60 s.
 - **Search statement raises** (DB error): the exception propagates to the caller, as a dense-query failure does today. There is no separate FTS fallback, because FTS is part of the statement. FTS input cannot cause a syntax error: terms are `[a-z0-9]+` and passed as a bind parameter.
-- **pgvector older than 0.8.0** (no iterative scan): only `ef_search` is set. WARNING `hnsw_iterative_scan_unavailable`, logged once per process.
+- **pgvector older than 0.8.0** (no iterative scan): detected at startup (R9). Only `ef_search` is set. WARNING `hnsw_iterative_scan_unavailable`, logged once per process.
 - **Startup with an invalid reranker configuration:** the API refuses to start and the eval runners exit 2, both with the validation message (requirement 25).
 
 ---
@@ -137,13 +155,13 @@ Answers to the audit's open questions:
 11. `base.py` defines the exception types `RerankTimeout`, `RerankHTTPError(status: int)`, `RerankConnectionError` and `RerankInvalidResponse`. Providers raise only these. Every other exception is wrapped as `RerankInvalidResponse`.
 12. `base.py` defines `RERANK_INSTRUCTION`, a module constant: `"Given a question about a company's SEC filings, rank passages by whether they contain the facts needed to answer it."` Its SHA-256 is recorded in the config snapshot.
 13. `passthrough.py`: `name="passthrough"`. Retrieval never calls it (requirement 34). It exists so `RERANK_PROVIDER=passthrough` resolves to a provider object.
-14. `voyage.py`: calls Voyage AI's rerank HTTP API with `httpx.AsyncClient` (the existing pinned `httpx==0.27.2`; no vendor SDK). `supports_instruction=True`: the instruction is prepended to the query as `f"{instruction}\n\n{query}"`. Default model `rerank-2.5`.
-15. `cohere.py`: calls Cohere's v2 rerank HTTP API with `httpx.AsyncClient`. `supports_instruction=False`: the instruction is not sent, and that is recorded in the trace. Default model `rerank-v3.5`.
-16. Endpoint URLs, request field names, document truncation flags and response parsing for requirements 14 and 15 are checked against each vendor's current API reference when implemented. They are recorded as module constants with a comment giving the date checked. Any vendor-side per-request size limit that 50 × 800-token chunks would exceed is handled by sending fewer documents and recording `rerank_docs_sent` in the trace.
+14. `voyage.py`: calls Voyage AI's rerank HTTP API with `httpx.AsyncClient` (the existing pinned `httpx==0.27.2`; no vendor SDK). `supports_instruction` is set per model from Voyage's docs at implementation. When true, the instruction is prepended to the query as `f"{instruction}\n\n{query}"`. No default model: `RERANK_MODEL` is required.
+15. `cohere.py`: calls Cohere's rerank HTTP API with `httpx.AsyncClient`. `supports_instruction` is set per model from Cohere's docs at implementation. When false, the instruction is not sent, and that is recorded in the trace. No default model: `RERANK_MODEL` is required.
+16. Endpoint URLs, API version, model ids, instruction support, request field names, document truncation flags and response parsing for requirements 14 and 15 are checked against each vendor's current API reference when implemented. They are recorded as module constants with a comment giving the date checked. Any vendor-side per-request size limit that 50 × 800-token chunks would exceed is handled by sending fewer documents and recording `rerank_docs_sent` in the trace.
 17. `local.py` (test only): imports `sentence_transformers.CrossEncoder` lazily and runs `predict` under `asyncio.to_thread`. Default model `cross-encoder/ms-marco-MiniLM-L-6-v2`. Scores are mapped to [0, 1] with a logistic sigmoid, so the floor works on the same scale as the hosted providers. `supports_instruction=False`.
 18. `registry.py`: `get_reranker(settings) -> Reranker` returns one cached instance per process for the configured provider and model.
-19. `client.py` (the resilience wrapper): each attempt is bounded by `asyncio.wait_for(…, settings.RERANK_TIMEOUT_S)` (default 1.5 s).
-20. After a failed first attempt with `RerankTimeout`, `RerankConnectionError`, or `RerankHTTPError` with status 429 or ≥ 500, the wrapper sleeps a uniform random 100–300 ms and makes exactly one more attempt. Other errors are not retried.
+19. `client.py` (the resilience wrapper): the whole rerank step, all attempts and the jitter sleep included, has one deadline of `settings.RERANK_TIMEOUT_S` (default 1.5 s) from the moment the wrapper is entered (R4). Each attempt runs under `asyncio.wait_for` with the time remaining until that deadline.
+20. After a failed first attempt with `RerankConnectionError`, or `RerankHTTPError` with status 429 or ≥ 500, the wrapper draws a uniform random jitter of 100–300 ms. It makes exactly one more attempt only if at least 200 ms (`RETRY_MIN_REMAINING_S = 0.2`, a constant in `client.py`) of the deadline would remain after the jitter. A first attempt that hits the deadline (`RerankTimeout`) is not retried, because no time remains. Other errors are not retried. The worst case before fallback is therefore 1.5 s.
 21. Each logical rerank call that ends without a valid result counts as **one** failure for the circuit breaker, whatever the number of attempts.
 22. The circuit breaker is per process and per `(provider, model)`. It opens when 5 failures occur within any 60-second window, stays open for 60 s, then allows one trial call. A success closes it and clears the failure window; a failure reopens it for 60 s. The clock is `time.monotonic()`, and it is injectable for tests.
 23. State changes of the breaker are logged: WARNING `rerank_circuit_opened`, INFO `rerank_circuit_half_open`, INFO `rerank_circuit_closed`, each with `provider` and `model`.
@@ -151,6 +169,7 @@ Answers to the audit's open questions:
     - The provider is not one of `passthrough|voyage|cohere|local`.
     - `voyage` without `VOYAGE_API_KEY`.
     - `cohere` without `COHERE_API_KEY`.
+    - `voyage` or `cohere` with an empty `RERANK_MODEL`.
     - `local` while `importlib.util.find_spec("sentence_transformers")` is None. Message: `RERANK_PROVIDER=local needs the optional extra: pip install ".[rerank-local]"`.
     - `local` while `APP_ENV == "production"`.
     - The size limits are out of order: not `1 ≤ RERANK_MIN ≤ RERANK_MAX ≤ RERANK_CANDIDATES ≤ 100`.
@@ -159,7 +178,7 @@ Answers to the audit's open questions:
 25. The FastAPI lifespan (`app/main.py`) calls `validate_rerank_config` before yielding. A `RerankConfigError` stops the app from starting and logs CRITICAL `rerank_config_invalid` with the message (D10). `run_retrieval` and `run_answers` call it after `bootstrap()` and exit 2 with the message.
 
 ### C. Configuration (`app/config.py`)
-26. Add, in S3: `RERANK_CANDIDATES`, `RERANK_MAX`, `RERANK_MIN` (needed by fusion and the result cap; until S5 the existing cross-encoder path and v1 `rerank_mode` values stay). Add, in S5: the rest. Full list: `RERANK_PROVIDER: Literal["passthrough", "voyage", "cohere", "local"] = "passthrough"`, `RERANK_MODEL: str = ""` (empty means the provider default), `RERANK_CANDIDATES: int = 50`, `RERANK_MAX: int = 10`, `RERANK_MIN: int = 3`, `RERANK_FLOOR: float | None = None`, `RERANK_TIMEOUT_S: float = 1.5`, `VOYAGE_API_KEY: str = ""`, `COHERE_API_KEY: str = ""`.
+26. Add, in S3: `RERANK_CANDIDATES`, `RERANK_MAX`, `RERANK_MIN` (needed by fusion and the result cap; until S5 the existing cross-encoder path and v1 `rerank_mode` values stay). Add, in S5: the rest. Full list: `RERANK_PROVIDER: Literal["passthrough", "voyage", "cohere", "local"] = "passthrough"`, `RERANK_MODEL: str = ""` (required for `voyage` and `cohere`; empty for `local` means `cross-encoder/ms-marco-MiniLM-L-6-v2`; ignored for `passthrough`), `RERANK_CANDIDATES: int = 50`, `RERANK_MAX: int = 10`, `RERANK_MIN: int = 3`, `RERANK_FLOOR: float | None = None`, `RERANK_TIMEOUT_S: float = 1.5`, `VOYAGE_API_KEY: str = ""`, `COHERE_API_KEY: str = ""`.
 27. Remove `HYBRID_SEARCH_ALPHA` and `RERANK_ENABLED` in S3 and S5 respectively. Each removal happens in the same commit as the harness change that stops reading it (requirement 90).
 28. Retrieval constants live in `retrieval.py`, not in settings: `DENSE_K = 100`, `FTS_K = 100`, `RRF_K = 60`, `HNSW_EF_SEARCH = 100` (≥ `DENSE_K`, D6).
 
@@ -172,9 +191,9 @@ Answers to the audit's open questions:
 34. When `RERANK_PROVIDER="passthrough"`, the reranker is not called and `rerank_mode="passthrough"`.
 35. **Prelude statement.** Exactly one statement runs on `db` before the search statement. It calls `set_config('hnsw.ef_search', '100', true)` and, when iterative scan is available (requirement 37), `set_config('hnsw.iterative_scan', 'strict_order', true)`. In the same round trip it returns `SELECT DISTINCT lower(ticker) FROM documents WHERE user_id=:u AND conversation_id=:c AND ticker IS NOT NULL`.
 36. Both settings are transaction-local (`is_local=true`). They stay in effect on the caller's session until its transaction ends; this is accepted and documented in the method docstring.
-37. pgvector's version is read once per process (`SELECT extversion FROM pg_extension WHERE extname='vector'`, on the injected session at the first call) and cached in a module variable. Iterative scan is used only when the version is ≥ 0.8.0.
+37. pgvector's version (`SELECT extversion FROM pg_extension WHERE extname='vector'`) is detected at startup (R9): in the FastAPI lifespan, and in `run_retrieval`/`run_answers` after `bootstrap()`. It is cached in a module variable. If `retrieve` runs before any detection (for example in tests), it detects the version once on the injected session at its first call. Iterative scan is used only when the version is ≥ 0.8.0. Below that, WARNING `hnsw_iterative_scan_unavailable` is logged once per process, at detection.
 38. **Search statement.** Exactly one further statement on `db` performs the dense leg, the FTS leg and the fusion (D1). No other session, connection or concurrent `execute` is used. A test enforces this (Testing plan: `test_single_session_used`).
-39. **Dense leg:** chunks with `user_id = :u AND conversation_id = :c AND embedding IS NOT NULL` plus the filters (requirement 55), ordered by `embedding <=> :qvec` alone, `LIMIT 100`. A window `row_number() OVER (ORDER BY distance, id)` directly above that subquery assigns `dense_rank` (open question 2).
+39. **Dense leg:** chunks with `user_id = :u AND conversation_id = :c AND embedding IS NOT NULL` plus the filters (requirement 55), ordered by `embedding <=> :qvec` alone, `LIMIT 100`. A window `row_number() OVER (ORDER BY distance, id)` directly above that subquery assigns `dense_rank`. Ties exactly at the 100th position may vary when the HNSW index is used (R2).
 40. **FTS leg:** same scope and filters, plus `content_tsv @@ :tsq`. Ordered by `ts_rank_cd(content_tsv, :tsq) DESC, id`, `LIMIT 100`. `fts_rank = row_number() OVER (ORDER BY ts_rank_cd DESC, id)`. When the term list is empty, the leg is a constant-false CTE (`WHERE false`), so the statement shape is the same in both cases.
 41. **Fusion:** `dense FULL OUTER JOIN fts ON id`. `rrf_score = COALESCE(1.0/(60 + dense_rank), 0) + COALESCE(1.0/(60 + fts_rank), 0)`. Ordered by `rrf_score DESC, id`, `LIMIT RERANK_CANDIDATES`. `rrf_rank = row_number() OVER (ORDER BY rrf_score DESC, id)`.
 42. The final SELECT joins `document_chunks` and `documents` for the fused rows and computes `cosine = 1 - (embedding <=> :qvec)` for **every** fused row, including FTS-only rows.
@@ -205,6 +224,8 @@ Answers to the audit's open questions:
 58. `DocumentRetrievalInput.fiscal_year` stays in the schema and is not passed to `retrieve`. When set, the tool logs INFO `document_retrieval_filter_ignored` with `filter="fiscal_year"`, `reason="deferred_phase2"`.
 59. `DocumentRetrievalTool` passes `top_k=input.top_k`, `doc_ids`, `ticker` and `form_type=input.doc_type` to `retrieve` as keywords. `_FILTER_MULTIPLIER`, `_apply_filters` and the post-filter slice are deleted.
 60. The `document_retrieval_filtered` event is replaced by DEBUG `document_retrieval_filters` with booleans `ticker`, `doc_type`, `doc_ids` and the result count.
+
+60a. `DocumentRetrievalInput.top_k` becomes `Field(5, ge=1, le=10)` (R11). A test asserts that this maximum equals the default `RERANK_MAX`. `RetrieveDebugRequest.top_k` keeps `le=20`; results are capped by requirement 30.
 
 ### G. `ChunkResult` and `RetrievalTrace`
 61. `ChunkResult` gains `rrf_rank: int | None = None`, `rrf_score: float | None = None`, `rerank_score: float | None = None`. Existing fields and their meanings are unchanged. `similarity_score` is the cosine similarity of the query and chunk embeddings (D4).
@@ -247,7 +268,15 @@ Answers to the audit's open questions:
 91. `run_answers`'s `FILTER_KEYS` is unchanged (`ticker`, `doc_type`, `fiscal_year` are still captured from plans).
 
 ### J. Vendor bake-off and floor calibration
-92. S6 evaluates these configurations: `passthrough` (the control), `voyage` + `rerank-2.5`, `voyage` + `rerank-2.5-lite`, `cohere` + `rerank-v3.5`. Model ids are checked against vendor docs on the bake-off date. A candidate is dropped, with the reason recorded, if the vendor's terms do not exclude training on our data (D9).
+92. S6 evaluates these configurations (R7):
+    - `cohere` + Rerank 5 Fast;
+    - `voyage` + rerank-3;
+    - `voyage` + rerank-3-lite;
+    - `voyage` + rerank-2.5-lite, the cheap fallback;
+    - `passthrough`, the control;
+    - `local` + `cross-encoder/ms-marco-MiniLM-L-6-v2`, an offline comparison point, run in a dev venv with the `rerank-local` extra and `APP_ENV` not `production`.
+
+    Exact model ids are verified against vendor docs at implementation and recorded with the date. A hosted candidate is dropped, with the reason recorded, if the vendor's terms do not exclude training on our data (D9).
 93. Each configuration is run 3 times on the full golden set (`python -m evals.run_retrieval`, golden mode). Settings come only from environment variables, and each run is a separate process.
 94. For each configuration, `docs/evals/rerank-bakeoff.md` records:
     - mean and range of `ndcg@10`, `hit@5` and `mrr@5`;
@@ -256,7 +285,7 @@ Answers to the audit's open questions:
     - cost per 1,000 queries, computed from the vendor's billing unit (tokens or searches) × the 50-document request, using the list price copied from the vendor's pricing page with the date read;
     - the result file names.
 95. Retrieval+rerank latency = `timings_ms.total − timings_ms.embed`, from the `top_k=10` call's trace. p95 is taken over all answerable questions of all 3 runs.
-96. Selection rule: among configurations with p95 < 600 ms and zero `fallback`/`circuit_open` calls, choose the highest mean `ndcg@10`. If the top two differ by less than the larger of their two `ndcg@10` ranges, choose the cheaper. The choice and the rule's arithmetic are written in the bake-off doc.
+96. Selection rule: only the hosted configurations are eligible (`passthrough` and `local` are reported for comparison only). Among eligible configurations with p95 < 600 ms and zero `fallback`/`circuit_open` calls, choose the highest mean `ndcg@10`. If the top two differ by less than the larger of their two `ndcg@10` ranges, choose the cheaper. The choice and the rule's arithmetic are written in the bake-off doc.
 97. S7 runs `run_retrieval --include-unanswerable` once with the chosen configuration and runs `calibrate_floor.py` on the result. `docs/evals/rerank-floor.md` records the proposed floor, its effects (requirement 87), and the value chosen for `RERANK_FLOOR` (the proposed value, or None if it would drop more than 5% of answerable best-relevant chunks).
 
 ### K. Security and privacy
@@ -270,7 +299,7 @@ Answers to the audit's open questions:
 103. With `RERANK_PROVIDER=passthrough`, retrieval latency (`total − embed`) p95 on the golden set is ≤ the S1 baseline p95 (`total − embed` of v1) + 50 ms.
 104. The prelude plus search statements run in ≤ 2 database round trips per `retrieve` call (one more on the first call per process, for the pgvector version).
 105. **Exit gate 1 (quality):** 3 golden runs with the chosen configuration. The lowest of the three `ndcg@10` values is greater than the highest of the three S1 baseline `ndcg@10` values.
-106. **Exit gate 2 (latency):** retrieval+rerank p95 (requirement 95) < 600 ms over those 3 runs.
+106. **Exit gate 2 (latency):** retrieval+rerank p95 (requirement 95: eval environment, embedding excluded) < 600 ms over those 3 runs. This is the Phase 1 gate. Production latency is confirmed from LangSmith during the canary (requirement 116), not as part of this gate (R6).
 107. **Exit gate 3 (fallback):** with `RERANK_TIMEOUT_S=0.001` and the chosen provider, `run_retrieval --smoke` exits 0. Every question's `top_k=10` trace has `rerank_mode="fallback"` and `rerank_error="timeout"`, and its `final` ids equal the first `len(final)` ids of `merged`.
 108. Gate results, with file names and numbers, are recorded in `docs/evals/phase1-exit.md`. Phase 1 is not done until all three pass and the full test suite passes under requirement 2.
 
@@ -283,6 +312,11 @@ Answers to the audit's open questions:
 112. `pyproject.toml`: `sentence-transformers` moves from `dependencies` to `[project.optional-dependencies] rerank-local = ["sentence-transformers==<exact version installed in the worktree venv at S5>"]`. `dev` does not include it.
 113. No new production dependency is added. The vendor clients use the existing `httpx`.
 114. `backend/Dockerfile` and the root `Dockerfile` are unchanged (`pip install .`), so production images do not contain torch.
+
+### O. Production switch-over (after the exit gate; R9, R10)
+115. Before the switch, Railway's pgvector version is read (`SELECT extversion FROM pg_extension WHERE extname='vector'`) and recorded in `docs/evals/phase1-exit.md`. If it is below 0.8.0, that is noted with the expected effect (filtered dense legs may return fewer than 100 rows).
+116. Arnav sets `RERANK_PROVIDER`, `RERANK_MODEL`, the vendor key and `RERANK_FLOOR` (from S7) on Railway. For one day after the switch, the LangSmith `retrieval.rerank` spans are watched. The canary passes when `rerank_mode="applied"` on more than 99% of calls (fallback plus `circuit_open` under 1%) and the `retrieval` span p95, minus `retrieval.embed`, is under 600 ms.
+117. Rollback: set `RERANK_PROVIDER=passthrough` on Railway and redeploy. No code or schema change is needed. The canary result, or the rollback and its reason, is recorded in `docs/evals/phase1-exit.md`.
 
 ---
 
@@ -428,10 +462,10 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 
 | Dependency | What it does | If unavailable | Limits |
 |---|---|---|---|
-| Voyage AI rerank API | Scores up to 50 chunk texts against the query | Timeout or error → one retry → fused order (`fallback`); 5 failures in 60 s → breaker open for 60 s (`circuit_open`) | Per-request token and document limits and the rate limits of the account tier are confirmed on the bake-off date and recorded in `rerank-bakeoff.md` |
+| Voyage AI rerank API | Scores up to 50 chunk texts against the query | Error → one retry only if time remains in the 1.5 s deadline → fused order (`fallback`); 5 failures in 60 s → breaker open for 60 s (`circuit_open`) | Per-request token and document limits and the rate limits of the account tier are confirmed on the bake-off date and recorded in `rerank-bakeoff.md` |
 | Cohere rerank API (v2) | Same | Same | Same |
 | OpenAI embeddings (existing) | Query embedding | Unchanged: `retrieve` raises, the tool step fails as today | Unchanged |
-| PostgreSQL 15 + pgvector | Dense leg, `set_config`, HNSW | DB errors propagate as today | Iterative scan needs pgvector ≥ 0.8.0. Railway's version is unknown (open question 9); below 0.8.0 only `ef_search` is set |
+| PostgreSQL 15 + pgvector | Dense leg, `set_config`, HNSW | DB errors propagate as today | Iterative scan needs pgvector ≥ 0.8.0, detected at startup; below 0.8.0 only `ef_search` is set. Railway's version is checked before the switch-over (requirement 115) |
 | PostgreSQL FTS (`to_tsquery`, `ts_rank_cd`, GIN index from `0011`) | FTS leg | Part of the search statement; failures propagate | `ts_rank_cd` has no IDF (why the stoplist exists) |
 | `sentence-transformers` (optional extra `rerank-local`) | Local cross-encoder for tests and offline comparison | Missing with `RERANK_PROVIDER=local` → startup fails (D10) | Not in production images |
 | `httpx==0.27.2` (existing) | Vendor HTTP calls | — | — |
@@ -443,10 +477,10 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 ### Unit tests
 | Test file | Cases |
 |---|---|
-| `test_rerankers.py` | Each provider parses a recorded-shape success response into sorted `RerankResult`s with `chunk_id` ties broken ascending. Unknown, duplicate or out-of-range index → `RerankInvalidResponse`. More than `top_n` items → `RerankInvalidResponse`. 401 → `RerankHTTPError(401)` with no retry. 429/503/connection error → retry once after a sleep in [100, 300] ms (sleep injected and spied). Two timeouts → `RerankTimeout` after 2 attempts. Breaker: 5 failures in 59 s opens it, 5 failures over 61 s does not, open → no provider call, 60 s later → one trial, trial success closes, trial failure reopens (injected clock). Voyage request query starts with `RERANK_INSTRUCTION`; Cohere request does not contain it. Local: sigmoid maps logits into (0, 1); runs only when the extra is installed (`pytest.importorskip`). `validate_rerank_config`: each invalid case in requirement 24 raises with its message; `passthrough` with no keys passes. Error text never contains the API key or response body |
-| `test_fts_terms.py` | "How much did Apple spend on R&D in fiscal 2026?" with tickers `{aapl}` → `["apple", "spend"]` (`r`/`d` are one character; `how`, `much`, `did`, `on`, `in` are stopwords; `fiscal` and `2026` are stoplisted; `apple` stays because no company-name source exists, open question 1). `10-K`, `FY2025`, `Q3`, `2026` are all dropped. All-stopword query → `[]`. 40 distinct content words → 32 terms, 8 dropped. Every term matches `^[a-z0-9]+$`. The stoplist SHA is stable |
+| `test_rerankers.py` | Each provider parses a recorded-shape success response into sorted `RerankResult`s with `chunk_id` ties broken ascending. Unknown, duplicate or out-of-range index → `RerankInvalidResponse`. More than `top_n` items → `RerankInvalidResponse`. 401 → `RerankHTTPError(401)` with no retry. 429/503/connection error at 0.2 s → retry once after a sleep in [100, 300] ms (sleep and clock injected and spied), and the retry's `wait_for` gets only the remaining time. The same error at 1.2 s → no retry (less than 200 ms would remain). A first attempt that hits the 1.5 s deadline → `RerankTimeout` with 1 attempt and no retry. No path takes longer than `RERANK_TIMEOUT_S` (+ scheduling tolerance). Breaker: 5 failures in 59 s opens it, 5 failures over 61 s does not, open → no provider call, 60 s later → one trial, trial success closes, trial failure reopens (injected clock). A model with `supports_instruction=True` sends a query starting with `RERANK_INSTRUCTION`; with `False` the instruction is not sent. Local: sigmoid maps logits into (0, 1); runs only when the extra is installed (`pytest.importorskip`). `validate_rerank_config`: each invalid case in requirement 24 raises with its message; `passthrough` with no keys passes. Error text never contains the API key or response body |
+| `test_fts_terms.py` | "How much did Apple spend on R&D in fiscal 2026?" with tickers `{aapl}` → `["apple", "spend"]` (`r`/`d` are one character; `how`, `much`, `did`, `on`, `in` are stopwords; `fiscal` and `2026` are stoplisted; `apple` stays because no company-name source exists, R1). `10-K`, `FY2025`, `Q3`, `2026` are all dropped. All-stopword query → `[]`. 40 distinct content words → 32 terms, 8 dropped. Every term matches `^[a-z0-9]+$`. The stoplist SHA is stable |
 | `test_calibrate_floor.py` | The 5th percentile over a fixed score list, null `best_relevant_rerank_score` excluded, unanswerable rejection fraction, exit 2 for a file without the flag or with a `fallback` call |
-| `schemas`/tool | `doc_type` mapping table (requirement 56). Unrecognised value → None and one `document_retrieval_filter_ignored` log. `ticker` normalised. `fiscal_year` logged and not passed to `retrieve` (spy). `retrieve` receives `top_k=input.top_k` with no multiplier |
+| `schemas`/tool | `doc_type` mapping table (requirement 56). Unrecognised value → None and one `document_retrieval_filter_ignored` log. `ticker` normalised. `top_k=11` fails validation and `top_k=10` passes. `fiscal_year` logged and not passed to `retrieve` (spy). `retrieve` receives `top_k=input.top_k` with no multiplier |
 
 ### Integration tests (real PostgreSQL with pgvector, existing test DB fixtures; schema from `create_all`)
 | Test | Verifies |
@@ -460,20 +494,21 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 | `test_result_count_rules` | `top_k=20` → ≤ `RERANK_MAX`; `top_k=1` → 1; floor drops below-floor chunks but keeps `RERANK_MIN`; floor ignored on fallback |
 | `test_prefix_property` | Passthrough: the results of `top_k=3` are a prefix of `top_k=10` |
 | `test_single_session_used` | `retrieve` issues exactly 2 statements on the injected session (3 on first call), and `AsyncSessionFactory` is never called (patched to raise) |
-| `test_forced_timeout_falls_back_and_traces` | Provider mock sleeps 0.05 s with `RERANK_TIMEOUT_S=0.01`: `rerank_mode="fallback"`, `rerank_error="timeout"`, `rerank_attempts=2`, `final` ids = `merged` prefix, `rerank_score` None on all results |
+| `test_forced_timeout_falls_back_and_traces` | Provider mock sleeps 0.05 s with `RERANK_TIMEOUT_S=0.01`: `rerank_mode="fallback"`, `rerank_error="timeout"`, `rerank_attempts=1`, the step returns within `RERANK_TIMEOUT_S` + tolerance, `final` ids = `merged` prefix, `rerank_score` None on all results |
 | `test_circuit_open_mode` | After 5 forced failures, the 6th call's trace has `rerank_mode="circuit_open"` and the provider mock was not called |
 | `test_trace_holds_no_content_or_query` (extended) | No chunk text, query text, FTS term or vector appears in `trace.model_dump_json()` or in span payloads, including the rerank fields |
 | `test_spans_parent_and_three_children_metadata_only` | Replaces the five-children test |
 | `test_ingestion_writes_filter_columns` | `ingest_document` sets `ticker` (upper-cased) and `form_type` on every chunk |
 | Eval harness tests | The k10 call has `return_trace=True` and k5 never has it. `ann_truncated` uses `dense_k`. Pool diagnostics come from `trace.merged`. `--include-unanswerable` sends unanswerable questions only with the flag. Replay passes `ticker`/`doc_type` and not `fiscal_year`. `check_results` accepts a Phase 0 (schema 1) file and each new version's file, and rejects a new-version file missing a new key. `config_snapshot` contains every requirement-81 key and no vendor key value |
-| `test_migrations.py` round trip | Creates a scratch database `fincopilot_migtest_<random>` on the test server, runs `alembic upgrade head`, inserts a document and chunk at `0011` (via `alembic upgrade 0011` first, then insert, then upgrade) and checks the backfill, runs `alembic downgrade 0011` and checks columns and index are gone, runs `upgrade head` again, then drops the database. Runs Alembic as a subprocess with `DATABASE_URL` set to the scratch database (`alembic/env.py:18-22` reads it). If the role lacks `CREATEDB`, the test is skipped with that reason, and S2's gate requires one recorded non-skipped run (command and output in the S2 commit message) |
+| `test_migrations.py` round trip | Creates a scratch database `fincopilot_migtest_<random>` on the test server, runs `alembic upgrade head`, inserts a document and chunk at `0011` (via `alembic upgrade 0011` first, then insert, then upgrade) and checks the backfill, runs `alembic downgrade 0011` and checks columns and index are gone, runs `upgrade head` again, then drops the database. Runs Alembic as a subprocess with `DATABASE_URL` set to the scratch database (`alembic/env.py:18-22` reads it). `CREATEDB` is assumed available on the local test server (R8). If the role lacks it, the test is skipped with that reason, and S2's gate is a recorded manual round trip (commands and output in the S2 commit message) |
 
 ### Manual verification
 1. **S2:** `alembic upgrade head` on a copy of the eval database. `\d document_chunks` shows `ticker`, `form_type` and `ix_document_chunks_conv_ticker_form`. `SELECT count(*) FROM document_chunks WHERE ticker IS NULL` = 0 for the seeded corpus (every seeded document has a ticker). `python -m evals.seed_corpus seed` reports the database is already seeded and the manifest still verifies.
 2. **S3:** `EXPLAIN` in `config.explain.dense_leg` of a golden run. Record whether `uses_hnsw` is true and whether `ann_truncated_count` is 0.
 3. **S5:** start the API with `RERANK_PROVIDER=local` in a venv without the extra. The process exits with the requirement 24 message. Start with `RERANK_PROVIDER=voyage` and no key: same, with the key message.
 4. **S5:** one chat in the UI against a conversation with filings. The relevance badge shows a percentage in the same range as before Phase 1 (cosine), and the LangSmith trace shows `retrieval.search` and `retrieval.rerank` with no text.
-5. **S8:** the exit-gate runs (requirements 105–107), and the LangSmith `retrieval` span latency for one production-like chat after the vendor is enabled in a staging environment (if one exists), recorded in `phase1-exit.md`.
+5. **S8:** the exit-gate runs (requirements 105–107), recorded in `phase1-exit.md`.
+6. **After the switch-over:** Railway's pgvector version, the one-day LangSmith canary and, if needed, the rollback (requirements 115–117), recorded in `phase1-exit.md`.
 
 ---
 
@@ -485,7 +520,8 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 | `retrieval_called` | DEBUG | unchanged, plus `ticker_filter: bool`, `form_type_filter: bool` |
 | `retrieval_complete` | DEBUG | `results_count`, `dense_count`, `fts_count`, `fts_term_count`, `fused_count`, `rerank_mode`, `rerank_provider`, `floor_dropped`, `latency_ms` |
 | `retrieval_missing_cosine` | WARNING | `chunk_id` |
-| `hnsw_iterative_scan_unavailable` | WARNING (once per process) | `pgvector_version` |
+| `hnsw_iterative_scan_unavailable` | WARNING (once per process, at startup detection) | `pgvector_version` |
+| `pgvector_version_detected` | INFO (at startup) | `pgvector_version`, `iterative_scan` |
 | `rerank_applied` | DEBUG | `provider`, `model`, `input_count`, `output_count`, `latency_ms` |
 | `rerank_failed` | WARNING | `provider`, `model`, `error`, `attempts` |
 | `rerank_circuit_opened` / `_half_open` / `_closed` | WARNING / INFO / INFO | `provider`, `model` |
@@ -518,30 +554,21 @@ Removed: `hybrid_search_applied`, `fts_query_failed`, `reranker_applied` (with `
 
 ### Risks
 - **Latency budget.** Sending 50 chunks of about 800 tokens (≈ 40k tokens) per query to a hosted reranker may not fit p95 < 600 ms on top of two SQL round trips. If no candidate passes, lowering `RERANK_CANDIDATES` is a setting change, but it is a new decision (D-level), not an implementation choice.
-- **Worst-case latency on failure.** Per-attempt timeout 1.5 s + jitter + retry ≈ 3.3 s before fallback (open question 4).
+- **A failing vendor still costs up to 1.5 s per retrieval** before fallback (R4), until the breaker opens.
 - **Backfill cost in production.** Each updated row is rewritten, including its HNSW and GIN index entries. Production row counts are unknown, so time the migration on a production-sized copy before deploying.
-- **The HNSW ORDER BY cannot include `chunk_id`** without losing the index, so ties at the 100th dense position can still vary (open question 2).
+- **The HNSW ORDER BY cannot include `chunk_id`** without losing the index, so ties at the 100th dense position can still vary in production (accepted, R2). Eval runs use an exact scan at the current corpus size (`uses_hnsw=false`); if a larger corpus flips that, the config snapshot shows it.
 - **Stoplist overfitting.** A stoplist tuned on golden questions can inflate eval gains. The static list in requirement 53 is fixed before S4's golden runs and must not be edited in response to golden results within Phase 1.
 - **OR FTS noise.** Even with the stoplist, `ts_rank_cd` without IDF can surface long chunks dense with common terms. S4's keep-or-revert rule (requirement 7) bounds the damage.
 - **Vendor nondeterminism and drift.** Hosted model versions can change silently. The bake-off records the model id and date; the exit gate re-runs on the chosen configuration.
 - **Run-to-run variance from embeddings.** OpenAI embeddings are not bit-stable, so the 3-run min/max gate is conservative by design.
-- **Result cap.** The tool's `top_k` up to 20 is capped at `RERANK_MAX=10`. A plan relying on more than 10 chunks gets fewer.
+- **Lower tool limit.** The tool's maximum `top_k` drops from 20 to 10 (R11). An LLM-written step with `top_k` above 10 now fails validation, as a value above 20 did before.
+- **Model ids not yet verified.** The R7 model names (for example Cohere Rerank 5 Fast, Voyage rerank-3) are taken from the review. A candidate whose id cannot be confirmed in vendor docs at implementation is dropped from the bake-off, and the reason is recorded.
 
 ### Decisions deferred
 - `fiscal_year` filter and its data source (Phase 2).
-- Abstention driven by retrieval scores (P0 F14), beyond the floor trimming.
+- Abstention driven by retrieval scores (P0 F14): Phase 3 (R5).
 - BM25 extension (stretch).
-- Production enablement of the chosen vendor.
+- A company-name source for the FTS stoplist (R1).
 
-### Open questions (still open after D1–D11)
-1. **Company-name stopping (D5).** No company-name column or field exists, so Phase 1 stops only the conversation's tickers and generic corporate words. Should Phase 1 add a `company_name` source (for example the EDGAR submissions `name` captured by `document_finder` and the seed), or accept tickers-only and revisit in Phase 2? Recommended: accept tickers-only for Phase 1.
-2. **Tie-break exception (D3).** pgvector can use the HNSW index only for `ORDER BY embedding <=> q` alone. The spec puts `chunk_id` in the window function directly above the index scan (requirement 39), so only ties exactly at the 100th dense position can vary. Accept this, or require exact dense scans (no HNSW) to get a strict tie-break?
-3. **Gate definition.** Requirement 105 reads "beats baseline by more than run-to-run variance" as "the lowest of 3 v2 runs > the highest of 3 baseline runs" for `ndcg@10`. The Phase 0 baseline in `docs/evals/baseline.md` reports @5 metrics, so S1 re-measures @10 on the Phase 0 code. Confirm both readings.
-4. **Timeout semantics.** Requirements 19–20 read 1.5 s as per attempt (worst case ≈ 3.3 s before fallback). Should it be a total deadline for the rerank step instead (retry only if time remains)?
-5. **Floor and abstention.** With `RERANK_MIN=3`, the floor never empties results, so it cannot help unanswerable questions in Phase 1. Is that intended, or should `RERANK_MIN` apply only when at least one chunk passes the floor?
-6. **Latency measurement point.** Requirement 95 measures `total − embed` in the eval environment (local DB, vendor over the internet). Is that the gate, or must it be re-measured from production LangSmith spans?
-7. **Bake-off candidates.** Are `voyage rerank-2.5`, `voyage rerank-2.5-lite` and `cohere rerank-v3.5` the right set? Should the local cross-encoder be an offline comparison point (requirement 92 leaves it out because it is test-only)?
-8. **Scratch database privilege.** The migration test needs `CREATEDB` on the test server's role. If the docker-compose role lacks it, who grants it, or is the recorded manual run described in the Testing plan's round-trip row acceptable as the S2 gate?
-9. **pgvector version in production.** Iterative scan needs ≥ 0.8.0, and `pgvector/pgvector:pg15` is an unpinned tag. Check Railway's `extversion` before S3 ships; if it is older, filtered dense legs can still return fewer than 100 rows there.
-10. **Production switch-over.** Who enables `RERANK_PROVIDER=<winner>` on Railway after the exit gate, and is a staging check required first?
-11. **`top_k` above `RERANK_MAX`.** Should the tool schema's `top_k` maximum drop from 20 to `RERANK_MAX` (10) so the cap is explicit, or stay at 20 with silent capping (current spec)?
+### Open questions
+None. The draft's 11 open questions were closed by the spec review of 2026-12-10 (R1–R11 in Background).
