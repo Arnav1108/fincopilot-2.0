@@ -56,7 +56,7 @@ Spec review answers (2026-12-10). These close every open question of the draft:
 | R8 | `CREATEDB` for the migration test | Assumed available on the local test server. If it is not, a recorded manual run is the S2 gate |
 | R9 | pgvector version | Detected at startup. `hnsw.iterative_scan` is set only on pgvector ≥ 0.8.0; otherwise a warning is logged. Railway's version is checked before the switch-over |
 | R10 | Production switch-over | After the exit gate, Arnav sets `RERANK_PROVIDER` on Railway. A one-day canary watches the LangSmith fallback rate and latency. Rollback is `RERANK_PROVIDER=passthrough` (requirements 115–117) |
-| R11 | Tool `top_k` above `RERANK_MAX` | The tool's maximum `top_k` is lowered to 10 (requirement 60a) |
+| R11 | Tool `top_k` above `RERANK_MAX` | The tool clamps `top_k` to 10 and logs a warning, instead of rejecting it (requirement 60a; amended 2026-12-10) |
 
 ---
 
@@ -73,7 +73,7 @@ Spec review answers (2026-12-10). These close every open question of the draft:
 - **Settings.** `RERANK_PROVIDER`, `RERANK_MODEL`, `RERANK_CANDIDATES=50`, `RERANK_MAX=10`, `RERANK_MIN=3`, `RERANK_FLOOR`, `RERANK_TIMEOUT_S=1.5`, `VOYAGE_API_KEY`, `COHERE_API_KEY`. `HYBRID_SEARCH_ALPHA` and `RERANK_ENABLED` are removed.
 - **Startup validation** of the reranker configuration, in the FastAPI lifespan and the eval runners.
 - **`ChunkResult`** gains `rrf_rank`, `rrf_score` and `rerank_score`. `RetrievalTrace` v2 carries per-leg ranks, rerank scores, the rerank mode and error, and floor effects.
-- **Tool filter passthrough.** `document_retrieval` passes `ticker` and `doc_type` to `retrieve()`. `fiscal_year` is ignored and logged. `_apply_filters` and the over-fetch are removed. The tool's maximum `top_k` drops from 20 to 10 (R11).
+- **Tool filter passthrough.** `document_retrieval` passes `ticker` and `doc_type` to `retrieve()`. `fiscal_year` is ignored and logged. `_apply_filters` and the over-fetch are removed. A tool `top_k` above 10 is clamped to 10 with a warning (R11).
 - **`sentence-transformers`** moves to the optional extra `rerank-local`.
 - **Eval harness updates in the same commits:** EXPLAIN statement, config snapshot keys, secret list, `check_results` per schema version, seed schema check, replay filter passthrough, `--include-unanswerable`, `evals/calibrate_floor.py`.
 - **Vendor bake-off** on the golden set (nDCG@10, Hit@5, p95 latency, cost per 1k queries), written to `docs/evals/rerank-bakeoff.md`.
@@ -121,8 +121,8 @@ Spec review answers (2026-12-10). These close every open question of the draft:
 - **All query terms are stopwords:** the FTS leg is disabled for this call (`fts_term_count=0`). Fusion uses the dense ranks only.
 - **FTS matches but dense is empty:** this cannot happen while both legs require `embedding IS NOT NULL`. If it ever does, FTS-only candidates still fuse, and cosine is NULL → `similarity_score = 0.0` with a WARNING `retrieval_missing_cosine`.
 - **Fewer than 50 fused candidates:** all of them go to the reranker. `top_n = min(RERANK_MAX, len(candidates))`.
-- **`top_k` > `RERANK_MAX`** (the debug endpoint allows 20 and the harness diagnostic uses 50; the tool now allows at most 10, R11): at most `RERANK_MAX` results are returned, in every mode.
-- **The tool receives `top_k` > 10:** `DocumentRetrievalInput` validation fails, as a value above 20 fails today. The planner and tool-selector prompts do not mention `top_k`.
+- **`top_k` > `RERANK_MAX`** (the debug endpoint allows 20 and the harness diagnostic uses 50; the tool clamps to 10, R11): at most `RERANK_MAX` results are returned, in every mode.
+- **The tool receives `top_k` > 10:** it is clamped to 10 and WARNING `top_k_clamped` is logged with the requested value. The call goes ahead. The planner and tool-selector prompts do not mention `top_k`.
 - **`top_k` < `RERANK_MIN`:** `top_k` wins; `RERANK_MIN` only limits how much the floor trims.
 - **`fiscal_year` given:** ignored. INFO `document_retrieval_filter_ignored` with `filter="fiscal_year"`. Results are unfiltered (today they are empty).
 - **Unrecognised `doc_type`** (for example "annual report"): set to None. INFO `document_retrieval_filter_ignored` with `filter="doc_type", reason="unrecognised"`.
@@ -225,7 +225,7 @@ Spec review answers (2026-12-10). These close every open question of the draft:
 59. `DocumentRetrievalTool` passes `top_k=input.top_k`, `doc_ids`, `ticker` and `form_type=input.doc_type` to `retrieve` as keywords. `_FILTER_MULTIPLIER`, `_apply_filters` and the post-filter slice are deleted.
 60. The `document_retrieval_filtered` event is replaced by DEBUG `document_retrieval_filters` with booleans `ticker`, `doc_type`, `doc_ids` and the result count.
 
-60a. `DocumentRetrievalInput.top_k` becomes `Field(5, ge=1, le=10)` (R11). A test asserts that this maximum equals the default `RERANK_MAX`. `RetrieveDebugRequest.top_k` keeps `le=20`; results are capped by requirement 30.
+60a. `DocumentRetrievalInput.top_k` keeps `Field(5, ge=1)` with no upper validation bound (R11). A `top_k` above `TOOL_MAX_TOP_K = 10` (a constant in `document_retrieval.py`) is not a validation failure: `DocumentRetrievalTool` clamps it to 10 before calling `retrieve` and logs WARNING `top_k_clamped` with `requested_top_k` (the value received) and `clamped_top_k` (10). A `top_k` below 1 still fails validation. A test asserts that `TOOL_MAX_TOP_K` equals the default `RERANK_MAX`. `RetrieveDebugRequest.top_k` keeps `le=20`; results are capped by requirement 30.
 
 ### G. `ChunkResult` and `RetrievalTrace`
 61. `ChunkResult` gains `rrf_rank: int | None = None`, `rrf_score: float | None = None`, `rerank_score: float | None = None`. Existing fields and their meanings are unchanged. `similarity_score` is the cosine similarity of the query and chunk embeddings (D4).
@@ -393,7 +393,7 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 
 ### Internal contracts (no HTTP)
 - `RetrievalService.retrieve`: requirement 29.
-- `DocumentRetrievalInput`: `query`, `user_id`, `conversation_id`, `top_k` (1–20), `ticker: str | None` (normalised), `doc_type: DocumentType | None` (lenient mapping), `fiscal_year: int | None` (accepted, ignored), `doc_ids` (≤ 10). `DocumentRetrievalOutput` is unchanged (`chunks: list[ChunkResult]`).
+- `DocumentRetrievalInput`: `query`, `user_id`, `conversation_id`, `top_k` (≥ 1; above 10 clamped to 10 by the tool, requirement 60a), `ticker: str | None` (normalised), `doc_type: DocumentType | None` (lenient mapping), `fiscal_year: int | None` (accepted, ignored), `doc_ids` (≤ 10). `DocumentRetrievalOutput` is unchanged (`chunks: list[ChunkResult]`).
 - `Reranker` protocol: requirements 9–11.
 - Outbound vendor calls: `voyage` and `cohere` rerank endpoints over HTTPS with `Authorization: Bearer <key>`. Request and response shapes are confirmed per requirement 16.
 
@@ -480,7 +480,7 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 | `test_rerankers.py` | Each provider parses a recorded-shape success response into sorted `RerankResult`s with `chunk_id` ties broken ascending. Unknown, duplicate or out-of-range index → `RerankInvalidResponse`. More than `top_n` items → `RerankInvalidResponse`. 401 → `RerankHTTPError(401)` with no retry. 429/503/connection error at 0.2 s → retry once after a sleep in [100, 300] ms (sleep and clock injected and spied), and the retry's `wait_for` gets only the remaining time. The same error at 1.2 s → no retry (less than 200 ms would remain). A first attempt that hits the 1.5 s deadline → `RerankTimeout` with 1 attempt and no retry. No path takes longer than `RERANK_TIMEOUT_S` (+ scheduling tolerance). Breaker: 5 failures in 59 s opens it, 5 failures over 61 s does not, open → no provider call, 60 s later → one trial, trial success closes, trial failure reopens (injected clock). A model with `supports_instruction=True` sends a query starting with `RERANK_INSTRUCTION`; with `False` the instruction is not sent. Local: sigmoid maps logits into (0, 1); runs only when the extra is installed (`pytest.importorskip`). `validate_rerank_config`: each invalid case in requirement 24 raises with its message; `passthrough` with no keys passes. Error text never contains the API key or response body |
 | `test_fts_terms.py` | "How much did Apple spend on R&D in fiscal 2026?" with tickers `{aapl}` → `["apple", "spend"]` (`r`/`d` are one character; `how`, `much`, `did`, `on`, `in` are stopwords; `fiscal` and `2026` are stoplisted; `apple` stays because no company-name source exists, R1). `10-K`, `FY2025`, `Q3`, `2026` are all dropped. All-stopword query → `[]`. 40 distinct content words → 32 terms, 8 dropped. Every term matches `^[a-z0-9]+$`. The stoplist SHA is stable |
 | `test_calibrate_floor.py` | The 5th percentile over a fixed score list, null `best_relevant_rerank_score` excluded, unanswerable rejection fraction, exit 2 for a file without the flag or with a `fallback` call |
-| `schemas`/tool | `doc_type` mapping table (requirement 56). Unrecognised value → None and one `document_retrieval_filter_ignored` log. `ticker` normalised. `top_k=11` fails validation and `top_k=10` passes. `fiscal_year` logged and not passed to `retrieve` (spy). `retrieve` receives `top_k=input.top_k` with no multiplier |
+| `schemas`/tool | `doc_type` mapping table (requirement 56). Unrecognised value → None and one `document_retrieval_filter_ignored` log. `ticker` normalised. `top_k=11` (and `top_k=50`) validates, `retrieve` is called with `top_k=10` (spy), and exactly one `top_k_clamped` WARNING is logged with `requested_top_k` 11 (50) and `clamped_top_k=10`. `top_k=10` is passed through unchanged with no `top_k_clamped` log. `top_k=0` fails validation. `fiscal_year` logged and not passed to `retrieve` (spy). `retrieve` receives `top_k=input.top_k` with no multiplier |
 
 ### Integration tests (real PostgreSQL with pgvector, existing test DB fixtures; schema from `create_all`)
 | Test | Verifies |
@@ -528,6 +528,7 @@ No other table changes. `messages.relevance_score` keeps its meaning (mean cosin
 | `rerank_config_invalid` | CRITICAL | `message` |
 | `document_retrieval_filter_ignored` | INFO | `filter`, `reason` |
 | `document_retrieval_filters` | DEBUG | `ticker`, `doc_type`, `doc_ids` (booleans), `result_count` |
+| `top_k_clamped` | WARNING | `requested_top_k`, `clamped_top_k` |
 
 Removed: `hybrid_search_applied`, `fts_query_failed`, `reranker_applied` (with `query_preview`), `reranker_failed`, `reranker_load_failed`, `document_retrieval_filtered`.
 
@@ -561,7 +562,7 @@ Removed: `hybrid_search_applied`, `fts_query_failed`, `reranker_applied` (with `
 - **OR FTS noise.** Even with the stoplist, `ts_rank_cd` without IDF can surface long chunks dense with common terms. S4's keep-or-revert rule (requirement 7) bounds the damage.
 - **Vendor nondeterminism and drift.** Hosted model versions can change silently. The bake-off records the model id and date; the exit gate re-runs on the chosen configuration.
 - **Run-to-run variance from embeddings.** OpenAI embeddings are not bit-stable, so the 3-run min/max gate is conservative by design.
-- **Lower tool limit.** The tool's maximum `top_k` drops from 20 to 10 (R11). An LLM-written step with `top_k` above 10 now fails validation, as a value above 20 did before.
+- **Tool `top_k` clamping.** A plan step asking for more than 10 chunks gets at most 10 (R11). The `top_k_clamped` warning makes this visible; frequent warnings mean plans want more context than Phase 1 returns.
 - **Model ids not yet verified.** The R7 model names (for example Cohere Rerank 5 Fast, Voyage rerank-3) are taken from the review. A candidate whose id cannot be confirmed in vendor docs at implementation is dropped from the bake-off, and the reason is recorded.
 
 ### Decisions deferred
