@@ -819,6 +819,60 @@ def test_print_chunk_table(capsys):
     assert "A.htm" in out and "19" in out
 
 
+class _FakeLog:
+    def __init__(self):
+        self.events = []
+
+    def info(self, event, **kw):
+        self.events.append((event, kw))
+
+
+@pytest.fixture
+def seed_main_fakes(monkeypatch, tmp_path):
+    """``_seed_main`` with every collaborator faked: no network, DB or ingestion."""
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    async def no_schema_problems():
+        return None
+
+    async def fake_seed_documents(session_factory, entries, files, **target):
+        return {"chunk_counts": {"A.htm": 12, "B.htm": 7}}
+
+    fake_log = _FakeLog()
+    monkeypatch.setattr(seed_corpus, "check_schema", no_schema_problems)
+    monkeypatch.setattr(seed_corpus, "EdgarClient", FakeClient)
+    monkeypatch.setattr(seed_corpus, "fetch_corpus", lambda client, entries: {"A.htm": tmp_path / "A.htm"})
+    monkeypatch.setattr(seed_corpus, "seed_documents", fake_seed_documents)
+    monkeypatch.setattr(seed_corpus, "log", fake_log)
+    return fake_log
+
+
+async def test_seed_logs_whole_run_elapsed(seed_main_fakes, monkeypatch, capsys):
+    async def go_on(*a, **kw):
+        return True
+
+    monkeypatch.setattr(seed_corpus, "prepare_seed", go_on)
+    assert await seed_corpus._seed_main([{"document": "A.htm"}], reset=False) == 0
+    (event, kw), = [e for e in seed_main_fakes.events if e[0] == "seed_completed"]
+    assert kw["documents"] == 2 and kw["total_chunks"] == 19 and kw["smoke"] is False
+    assert isinstance(kw["elapsed_s"], float) and kw["elapsed_s"] >= 0
+    assert f"seed elapsed_s: {kw['elapsed_s']}" in capsys.readouterr().err
+
+
+async def test_already_seeded_logs_no_seed_completed(seed_main_fakes, monkeypatch):
+    async def already_seeded(*a, **kw):
+        return False
+
+    monkeypatch.setattr(seed_corpus, "prepare_seed", already_seeded)
+    assert await seed_corpus._seed_main([{"document": "A.htm"}], reset=False) == 0
+    assert seed_main_fakes.events == []
+
+
 # ── idempotent re-run and --reset (test 19) ─────────────────────────────────
 
 async def _prepare(session_factory, seed_inputs, clerk_id, tmp_path, *, reset=False):

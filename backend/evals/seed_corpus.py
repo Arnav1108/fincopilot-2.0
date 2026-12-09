@@ -790,8 +790,11 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 
 async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool = False) -> int:
+    """Schema check, download, ingestion and manifest. A completed seed logs
+    ``seed_completed`` with the whole-run ``elapsed_s`` (spec req 83; plan A22)."""
     from app.database import AsyncSessionFactory, engine
 
+    started = time.monotonic()
     try:
         await check_schema()
 
@@ -813,8 +816,17 @@ async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool 
         manifest = await seed_documents(AsyncSessionFactory, entries, files, **target)
     finally:
         await engine.dispose()
+    elapsed_s = round(time.monotonic() - started, 1)
+    log.info(
+        "seed_completed",
+        smoke=smoke,
+        documents=len(manifest["chunk_counts"]),
+        total_chunks=sum(manifest["chunk_counts"].values()),
+        elapsed_s=elapsed_s,
+    )
     print_chunk_table(manifest)
     print(f"wrote {target['manifest_path']}", file=sys.stderr)
+    print(f"seed elapsed_s: {elapsed_s}", file=sys.stderr)
     return EXIT_OK
 
 
