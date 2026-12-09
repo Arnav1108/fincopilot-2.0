@@ -26,9 +26,13 @@ SCALE_WORDS: dict[str, float] = {
     "b": 1e9,
     "trillion": 1e12,
 }
-# Units that also try implicit scales for numbers written without a scale word.
-IMPLICIT_SCALE_UNITS = frozenset({"usd", "shares"})
-IMPLICIT_SCALES = (1e3, 1e6, 1e9)
+# Implicit scales each unit also tries for numbers written without a scale word
+# ("count" extends spec req 65, so "1,653" in a thousands-of-barrels table matches 1,653,000).
+IMPLICIT_SCALES: dict[str, tuple[float, ...]] = {
+    "usd": (1e3, 1e6, 1e9),
+    "shares": (1e3, 1e6, 1e9),
+    "count": (1e3, 1e6),
+}
 # Integers in this range look like years and never get an implicit scale.
 YEAR_RANGE = (1900, 2100)
 RELATIVE_TOLERANCE = 0.005
@@ -107,19 +111,15 @@ def number_matches(value: float, unit: str, num: ExtractedNumber) -> bool:
 
     Match when ``|x - v| <= max(0.005*|v|, 0.5 * 10**-d * s)``, with ``d`` the
     decimals shown in ``x`` and ``s`` its scale multiplier. ``pct`` figures match
-    only percentages. ``usd`` and ``shares`` figures also try ``x`` times 1e3, 1e6
-    and 1e9 when ``x`` has no scale word, except for year-like integers.
+    only percentages. When ``x`` has no scale word and is not a year-like integer,
+    ``usd`` and ``shares`` figures also try ``x`` times 1e3, 1e6 and 1e9, and
+    ``count`` figures ``x`` times 1e3 and 1e6 (``IMPLICIT_SCALES``).
     """
     if unit == "pct" and not num.percent:
         return False
     candidates = [(num.value, num.scale)]
-    if (
-        unit in IMPLICIT_SCALE_UNITS
-        and not num.has_scale_word
-        and not num.percent
-        and not _is_year_like(num)
-    ):
-        candidates.extend((num.value * s, s) for s in IMPLICIT_SCALES)
+    if not num.has_scale_word and not num.percent and not _is_year_like(num):
+        candidates.extend((num.value * s, s) for s in IMPLICIT_SCALES.get(unit, ()))
     for x, scale in candidates:
         tolerance = max(RELATIVE_TOLERANCE * abs(value), 0.5 * 10 ** (-num.decimals) * scale)
         if abs(x - value) <= tolerance:

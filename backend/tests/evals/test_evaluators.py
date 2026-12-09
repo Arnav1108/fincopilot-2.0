@@ -101,10 +101,40 @@ def test_year_never_matches_through_implicit_scale():
     assert figure_match("Revenue was 2,200 (millions).", [_fig(2_200_000_000, "usd")], True) == 1
 
 
-def test_implicit_scales_only_for_usd_and_shares():
+def test_implicit_scales_by_unit():
     assert figure_match("EPS was 6.11", [_fig(6.11, "usd_per_share")], True) == 1
-    assert figure_match("15,550 employees", [_fig(15_550_000, "count")], True) == 0
+    assert figure_match("EPS was 6.11", [_fig(6_110, "usd_per_share")], True) == 0  # no implicit scale
+    assert figure_match("Leverage was 1.5", [_fig(1_500, "ratio")], True) == 0  # no implicit scale
     assert figure_match("15,550 (thousands of shares)", [_fig(15_550_000, "shares")], True) == 1
+
+
+# count figures also try x1,000 and x1,000,000 (extends spec req 65; golden q045/q050 store barrels per day).
+US_LIQUIDS = _fig(1_653_000, "count")
+
+
+def test_count_matches_thousands_table_value_without_scale_word():
+    assert figure_match("U.S. liquids production was 1,653 thousand barrels daily", [US_LIQUIDS], True) == 1
+    assert figure_match("U.S. liquids production was 1,653 (thousands of barrels daily)", [US_LIQUIDS], True) == 1
+    assert figure_match("15,550 employees", [_fig(15_550_000, "count")], True) == 1
+
+
+def test_count_matches_millions_value_without_scale_word():
+    assert figure_match("Production averaged 4.7 (millions of oil-equivalent barrels daily)",
+                        [_fig(4_700_000, "count")], True) == 1
+
+
+def test_count_plain_value_still_matches():
+    assert figure_match("approximately 223,000 people", [_fig(223_000, "count")], True) == 1
+
+
+def test_count_non_matches():
+    # The prior-year column is outside the 0.5% tolerance at every scale.
+    assert figure_match("U.S. liquids production was 1,494", [US_LIQUIDS], True) == 0
+    # count does not try x1e9 (usd does).
+    assert figure_match("1,653 units", [_fig(1_653_000_000_000, "count")], True) == 0
+    assert figure_match("1,653 units", [_fig(1_653_000_000_000, "usd")], True) == 1
+    # A year never matches through an implicit scale.
+    assert figure_match("In 2025 headcount grew.", [_fig(2_025_000, "count")], True) == 0
 
 
 def test_tolerance_uses_shown_decimals():
