@@ -1,0 +1,518 @@
+"""Tests for RetrievalService.retrieve(return_trace=True) (spec tests 29-33).
+
+DB-backed against fincopilot_test. The fixture helpers are copied from
+test_retrieval_service.py, where they are private to that module.
+"""
+import json
+import random
+import uuid
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import langsmith
+import pytest
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.config import settings
+from app.models.conversation import Conversation
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.user import User
+from app.services import retrieval
+from app.services.retrieval import RetrievalService, RetrievalTrace, retrieval_service
+
+_base, _ = settings.DATABASE_URL.rsplit("/", 1)
+_TEST_DB_URL = f"{_base}/fincopilot_test"
+
+TIMING_KEYS = {"embed", "vector", "fts", "merge", "rerank", "total"}
+
+
+@asynccontextmanager
+async def _fresh_session():
+    """Open a brand-new NullPool connection, independent of all fixture sessions."""
+    engine = create_async_engine(_TEST_DB_URL, echo=False, poolclass=NullPool)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+# ── Local fixture overrides (as in test_retrieval_service.py) ──────────────
+
+@pytest.fixture
+async def db():
+    async with _fresh_session() as session:
+        yield session
+
+
+async def _make_user(db: AsyncSession) -> User:
+    user = User(clerk_user_id=f"test_{uuid.uuid4()}")
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+@pytest.fixture
+async def test_user(db: AsyncSession):
+    user = await _make_user(db)
+    user_id = user.id
+    yield user
+    await db.execute(delete(User).where(User.id == user_id))
+    await db.commit()
+
+
+@pytest.fixture
+async def test_user_2(db: AsyncSession):
+    user = await _make_user(db)
+    user_id = user.id
+    yield user
+    await db.execute(delete(User).where(User.id == user_id))
+    await db.commit()
+
+
+# ── Helpers (copied from test_retrieval_service.py) ────────────────────────
+
+async def make_conversation(db: AsyncSession, user_id: uuid.UUID) -> Conversation:
+    conv = Conversation(user_id=user_id)
+    db.add(conv)
+    await db.commit()
+    await db.refresh(conv)
+    return conv
+
+
+async def make_document(
+    db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID, filename: str = "test.pdf"
+) -> Document:
+    doc = Document(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        filename=filename,
+        doc_type=DocumentType.other,
+        status=DocumentStatus.ready,
+    )
+    db.add(doc)
+    await db.commit()
+    await db.refresh(doc)
+    return doc
+
+
+async def make_chunk(
+    db: AsyncSession,
+    document_id: uuid.UUID,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    content: str,
+    embedding: list[float],
+    chunk_index: int = 0,
+) -> DocumentChunk:
+    chunk = DocumentChunk(
+        document_id=document_id,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        chunk_index=chunk_index,
+        content=content,
+        embedding=embedding,
+    )
+    db.add(chunk)
+    await db.commit()
+    await db.refresh(chunk)
+    return chunk
+
+
+def _mock_openai(query_embedding: list[float]) -> MagicMock:
+    mock_response = MagicMock()
+    mock_response.data = [MagicMock(embedding=query_embedding)]
+    mock_instance = MagicMock()
+    mock_instance.embeddings.create = AsyncMock(return_value=mock_response)
+    return mock_instance
+
+
+def _rand_emb(seed: int) -> list[float]:
+    rng = random.Random(seed)
+    return [rng.random() for _ in range(1536)]
+
+
+QUERY_EMB = [0.0] * 1535 + [1.0]
+
+
+async def _retrieve(user_id, conv_id, query, top_k, doc_ids=None, *, return_trace=False):
+    async with _fresh_session() as rdb:
+        with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=_mock_openai(QUERY_EMB)):
+            return await retrieval_service.retrieve(
+                rdb, user_id, conv_id, query, top_k=top_k, doc_ids=doc_ids, return_trace=return_trace
+            )
+
+
+async def _both(user_id, conv_id, query, top_k, doc_ids=None):
+    """Run the default and the traced call; return (default, traced_results, trace)."""
+    default = await _retrieve(user_id, conv_id, query, top_k, doc_ids)
+    traced, trace = await _retrieve(user_id, conv_id, query, top_k, doc_ids, return_trace=True)
+    assert isinstance(default, list)
+    assert isinstance(trace, RetrievalTrace)
+    return default, traced, trace
+
+
+def _key(results):
+    return [(r.chunk_id, r.similarity_score) for r in results]
+
+
+# ── Scenarios ──────────────────────────────────────────────────────────────
+
+async def _ten_random_chunks(db, user):
+    conv = await make_conversation(db, user.id)
+    doc = await make_document(db, user.id, conv.id)
+    for i in range(10):
+        await make_chunk(db, doc.id, user.id, conv.id, f"chunk {i}", _rand_emb(i), chunk_index=i)
+    return conv
+
+
+async def _fts_corpus(db, user):
+    """Chunks where 'revenue' matches some contents and not others, with distinct vectors."""
+    conv = await make_conversation(db, user.id)
+    doc = await make_document(db, user.id, conv.id)
+    contents = [
+        "Total revenue grew strongly; revenue from services rose.",
+        "Revenue declined in the hardware segment.",
+        "Operating expenses increased due to research.",
+        "The board declared a dividend.",
+        "Revenue recognition policy for subscriptions.",
+        "Cash and equivalents at year end.",
+    ]
+    chunks = []
+    for i, text in enumerate(contents):
+        chunks.append(await make_chunk(db, doc.id, user.id, conv.id, text, _rand_emb(100 + i), chunk_index=i))
+    return conv, chunks
+
+
+# ── Test 29: the traced call returns the default call's results ────────────
+
+async def test_parity_top_k(db, test_user):
+    conv = await _ten_random_chunks(db, test_user)
+    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 3)
+    assert len(default) == 3
+    assert _key(traced) == _key(default)
+    assert trace.top_k == 3 and trace.candidate_k == 9
+
+
+async def test_parity_sorting(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    best = await make_chunk(db, doc.id, test_user.id, conv.id, "best", [0.0] * 1535 + [1.0], 0)
+    await make_chunk(db, doc.id, test_user.id, conv.id, "mid", [0.0] * 1534 + [1.0, 0.0], 1)
+    await make_chunk(db, doc.id, test_user.id, conv.id, "last", [1.0] + [0.0] * 1535, 2)
+    default, traced, _ = await _both(test_user.id, conv.id, "best", 3)
+    assert default[0].chunk_id == best.id
+    assert _key(traced) == _key(default)
+
+
+async def test_parity_user_isolation(db, test_user, test_user_2):
+    conv1 = await make_conversation(db, test_user.id)
+    conv2 = await make_conversation(db, test_user_2.id)
+    doc1 = await make_document(db, test_user.id, conv1.id)
+    doc2 = await make_document(db, test_user_2.id, conv2.id)
+    mine = await make_chunk(db, doc1.id, test_user.id, conv1.id, "user1", QUERY_EMB, 0)
+    theirs = await make_chunk(db, doc2.id, test_user_2.id, conv2.id, "user2", QUERY_EMB, 0)
+    default, traced, _ = await _both(test_user.id, conv1.id, "query", 10)
+    assert {r.chunk_id for r in default} == {mine.id}
+    assert theirs.id not in {r.chunk_id for r in traced}
+    assert _key(traced) == _key(default)
+
+
+async def test_parity_doc_ids_filter(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    doc_a = await make_document(db, test_user.id, conv.id, "a.pdf")
+    doc_b = await make_document(db, test_user.id, conv.id, "b.pdf")
+    await make_chunk(db, doc_a.id, test_user.id, conv.id, "Q2 revenue guidance", QUERY_EMB, 0)
+    await make_chunk(db, doc_b.id, test_user.id, conv.id, "Q3 revenue guidance", QUERY_EMB, 0)
+    default, traced, _ = await _both(test_user.id, conv.id, "revenue guidance", 5, [doc_a.id])
+    assert [r.document_id for r in default] == [doc_a.id]
+    assert _key(traced) == _key(default)
+
+
+async def test_parity_empty_conversation(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    default, traced, _ = await _both(test_user.id, conv.id, "revenue", 5)
+    assert default == traced == []
+
+
+async def test_parity_fts_match(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    default, traced, _ = await _both(test_user.id, conv.id, "revenue", 2)
+    assert len(default) == 2
+    assert _key(traced) == _key(default)
+
+
+async def test_parity_fts_no_match(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    default, traced, _ = await _both(test_user.id, conv.id, "zebra", 2)
+    assert len(default) == 2
+    assert _key(traced) == _key(default)
+
+
+# ── Test 30: trace contents ────────────────────────────────────────────────
+
+async def test_trace_empty_conversation(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    _, _, trace = await _both(test_user.id, conv.id, "revenue", 5)
+    # Empty stages and the skipped_empty mode, with the timings reached so far.
+    assert trace.rerank_mode == "skipped_empty"
+    assert trace.vector == trace.fts == trace.merged == trace.final == []
+    assert trace.merged_pre_truncation_count == 0
+    assert trace.hybrid_search_applied is False and trace.fts_error is None
+    assert set(trace.timings_ms) == {"embed", "vector", "total"}
+
+
+async def test_trace_fts_match(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    default, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    # Hybrid applied: a non-empty merged pool with both score parts.
+    assert trace.hybrid_search_applied is True
+    assert trace.fts_error is None
+    assert len(trace.fts) == 3
+    assert trace.merged and all(c.bm25_norm is not None for c in trace.merged)
+    assert trace.merged_pre_truncation_count >= len(trace.merged)
+    assert len(trace.merged) <= trace.candidate_k
+    alpha = settings.HYBRID_SEARCH_ALPHA
+    for c in trace.merged:
+        assert c.hybrid_score == pytest.approx(alpha * c.vector_score + (1 - alpha) * c.bm25_norm)
+    hybrid = [c.hybrid_score for c in trace.merged]
+    assert hybrid == sorted(hybrid, reverse=True)
+    # Rerank is disabled by default, so the final list is the head of the pool.
+    assert trace.rerank_mode == "disabled"
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[:2]]
+    assert _key(default) == [(c.chunk_id, c.score) for c in trace.final]
+
+
+async def test_trace_fts_no_match_pool_is_vector(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "zebra", 2)
+    # Plan A12 / O1: the pool is the vector candidates, in order.
+    assert trace.hybrid_search_applied is False
+    assert trace.fts == [] and trace.fts_error is None
+    assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
+    for merged, vector in zip(trace.merged, trace.vector):
+        assert merged.bm25_norm is None
+        assert merged.vector_score == pytest.approx(vector.score)
+        assert merged.hybrid_score == pytest.approx(vector.score)
+    assert trace.merged_pre_truncation_count == len(trace.vector)
+
+
+async def test_trace_stages_respect_scope(db, test_user, test_user_2):
+    conv1 = await make_conversation(db, test_user.id)
+    conv2 = await make_conversation(db, test_user_2.id)
+    doc1 = await make_document(db, test_user.id, conv1.id)
+    doc2 = await make_document(db, test_user_2.id, conv2.id)
+    mine = await make_chunk(db, doc1.id, test_user.id, conv1.id, "user1", QUERY_EMB, 0)
+    theirs = await make_chunk(db, doc2.id, test_user_2.id, conv2.id, "user2", QUERY_EMB, 0)
+    _, _, trace = await _both(test_user.id, conv1.id, "query", 10)
+    stage_ids = {c.chunk_id for stage in (trace.vector, trace.fts, trace.merged, trace.final) for c in stage}
+    assert stage_ids == {mine.id}
+    assert theirs.id not in stage_ids
+
+async def test_fts_raises_sets_fts_error_and_keeps_results(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    normal = await _retrieve(test_user.id, conv.id, "zebra", 2)
+    boom = AsyncMock(side_effect=RuntimeError("tsquery boom"))
+    with patch.object(RetrievalService, "_fts_query", boom):
+        default, traced, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    assert trace.fts_error == "tsquery boom"
+    assert trace.fts == []
+    assert trace.hybrid_search_applied is False
+    assert _key(traced) == _key(default)
+    # With FTS failing, the results are the pure-vector ones (same as a no-match query).
+    assert _key(default) == _key(normal)
+    assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
+
+
+async def test_vector_stage_sorted_and_timings_complete(db, test_user):
+    conv = await _ten_random_chunks(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    scores = [c.score for c in trace.vector]
+    assert len(scores) == 6
+    assert scores == sorted(scores, reverse=True)
+    assert set(trace.timings_ms) == TIMING_KEYS
+    assert all(v >= 0 for v in trace.timings_ms.values())
+    assert trace.timings_ms["total"] >= trace.timings_ms["vector"]
+
+
+async def test_rerank_modes(db, test_user, monkeypatch):
+    conv = await _ten_random_chunks(db, test_user)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+
+    def failing(chunks, query, top_k):
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(retrieval, "_rerank_sync", failing)
+    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    assert trace.rerank_mode == "fallback"
+    assert _key(traced) == _key(default)
+
+    def reverse(chunks, query, top_k):
+        return list(reversed(chunks))[:top_k]
+
+    monkeypatch.setattr(retrieval, "_rerank_sync", reverse)
+    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
+    assert trace.rerank_mode == "applied"
+    assert _key(traced) == _key(default)
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in reversed(trace.merged)][:2]
+
+
+async def test_trace_holds_no_content_or_query(db, test_user):
+    conv, chunks = await _fts_corpus(db, test_user)
+    _, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
+    dumped = json.dumps(trace.model_dump(mode="json"))
+    assert "revenue" not in dumped.lower()
+    for chunk in chunks:
+        assert chunk.content not in dumped
+    assert str(chunks[0].id) in dumped or str(chunks[1].id) in dumped
+
+
+# ── Tests 31-33: metadata-only LangSmith spans ─────────────────────────────
+
+SPAN_NAMES = {
+    "retrieval",
+    "retrieval.embed",
+    "retrieval.vector_search",
+    "retrieval.fts",
+    "retrieval.merge",
+    "retrieval.rerank",
+}
+SPAN_QUERY = "revenue OR quokka"
+
+
+def _mock_ls_client() -> MagicMock:
+    return MagicMock(spec=langsmith.Client)
+
+
+def _runs(client: MagicMock, method: str) -> list[dict]:
+    return [call.kwargs for call in getattr(client, method).call_args_list]
+
+
+def _walk_lists(value):
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _walk_lists(v)
+    elif isinstance(value, (list, tuple)):
+        yield value
+        for v in value:
+            yield from _walk_lists(v)
+
+
+async def _traced_retrieve(client, user_id, conv_id, query=SPAN_QUERY, top_k=2):
+    with langsmith.tracing_context(enabled=True, client=client):
+        results = await _retrieve(user_id, conv_id, query, top_k)
+        assert langsmith.get_current_run_tree() is None
+    return results
+
+
+async def test_spans_parent_and_five_children_metadata_only(db, test_user):
+    conv, chunks = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    results = await _traced_retrieve(client, test_user.id, conv.id)
+    assert len(results) == 2
+
+    created = _runs(client, "create_run")
+    updated = _runs(client, "update_run")
+    assert sorted(r["name"] for r in created) == sorted(SPAN_NAMES)
+    assert sorted(r["name"] for r in updated) == sorted(SPAN_NAMES)
+    by_name = {r["name"]: r for r in created}
+    parent = by_name["retrieval"]
+    for name in SPAN_NAMES - {"retrieval"}:
+        assert by_name[name]["parent_run_id"] == parent["id"]
+        assert by_name[name]["run_type"] == "chain"
+        assert by_name[name]["inputs"] == {}
+    assert parent["inputs"] == {
+        "top_k": 2, "candidate_k": 6, "query_length": len(SPAN_QUERY), "doc_ids_count": 0,
+    }
+
+    outputs = {r["name"]: r["outputs"] for r in updated}
+    assert outputs["retrieval.embed"]["model"] == "text-embedding-3-small"
+    assert outputs["retrieval.embed"]["dims"] == 1536
+    assert outputs["retrieval.vector_search"]["count"] == 6
+    assert outputs["retrieval.fts"]["count"] == 3 and outputs["retrieval.fts"]["fts_error"] is None
+    assert outputs["retrieval.merge"]["hybrid_search_applied"] is True
+    assert outputs["retrieval.rerank"]["rerank_mode"] == "disabled"
+    assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
+    assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]
+    for out in outputs.values():
+        assert out["latency_ms"] >= 0
+
+    payloads = created + updated
+    dumped = json.dumps(payloads, default=str)
+    assert SPAN_QUERY not in dumped and "quokka" not in dumped
+    for chunk in chunks:
+        assert chunk.content not in dumped
+    assert "AsyncSession" not in dumped
+    assert not any(len(lst) == 1536 for p in payloads for lst in _walk_lists(p))
+
+
+async def test_spans_closed_on_early_return(db, test_user):
+    conv = await make_conversation(db, test_user.id)
+    client = _mock_ls_client()
+    assert await _traced_retrieve(client, test_user.id, conv.id) == []
+    names = {"retrieval", "retrieval.embed", "retrieval.vector_search"}
+    assert {r["name"] for r in _runs(client, "create_run")} == names
+    updated = {r["name"]: r for r in _runs(client, "update_run")}
+    assert set(updated) == names
+    assert updated["retrieval"]["outputs"]["rerank_mode"] == "skipped_empty"
+
+
+async def test_spans_closed_when_retrieve_raises(db, test_user):
+    conv, _ = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    failing = MagicMock()
+    failing.embeddings.create = AsyncMock(side_effect=RuntimeError("openai down for " + SPAN_QUERY))
+    with langsmith.tracing_context(enabled=True, client=client):
+        async with _fresh_session() as rdb:
+            with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=failing):
+                with pytest.raises(RuntimeError, match="openai down"):
+                    await retrieval_service.retrieve(rdb, test_user.id, conv.id, SPAN_QUERY, top_k=2)
+        assert langsmith.get_current_run_tree() is None
+    updated = {r["name"]: r for r in _runs(client, "update_run")}
+    assert set(updated) == {"retrieval", "retrieval.embed"}
+    assert all(r["error"] == "RuntimeError" for r in updated.values())
+    assert SPAN_QUERY not in json.dumps(_runs(client, "create_run") + list(updated.values()), default=str)
+
+
+def test_span_error_keeps_first_line_only():
+    err = "(asyncpg.Error) bad tsquery\n[SQL: SELECT ...]\n[parameters: ('secret query',)]"
+    assert retrieval._span_error(err) == "(asyncpg.Error) bad tsquery"
+    assert retrieval._span_error(None) is None
+    assert len(retrieval._span_error("x" * 1000)) == 300
+
+
+# Tests 32-33: tracing disabled, and tracing failures.
+
+async def test_no_client_calls_with_tracing_disabled(db, test_user, monkeypatch):
+    conv, _ = await _fts_corpus(db, test_user)
+    client = _mock_ls_client()
+    trace_spy = MagicMock(side_effect=AssertionError("span opened with tracing off"))
+    monkeypatch.setattr(retrieval, "_trace", trace_spy)
+    with langsmith.tracing_context(enabled=False, client=client):
+        results = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+    assert len(results) == 2
+    assert client.mock_calls == []
+    trace_spy.assert_not_called()
+
+
+@pytest.mark.parametrize("broken", ["_trace", "_tracing_enabled"])
+async def test_tracing_failure_is_swallowed_and_logged_once(db, test_user, monkeypatch, broken):
+    conv, _ = await _fts_corpus(db, test_user)
+    expected = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("langsmith exploded")
+
+    monkeypatch.setattr(retrieval, broken, boom)
+    log = MagicMock()
+    monkeypatch.setattr(retrieval, "logger", log)
+    with langsmith.tracing_context(enabled=True, client=_mock_ls_client()):
+        results = await _retrieve(test_user.id, conv.id, SPAN_QUERY, 2)
+    assert _key(results) == _key(expected)
+    failures = [c for c in log.warning.call_args_list if c.args and c.args[0] == "retrieval_span_failed"]
+    assert len(failures) == 1
+    assert failures[0].kwargs == {"error": "langsmith exploded"}

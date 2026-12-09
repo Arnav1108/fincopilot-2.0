@@ -1,0 +1,633 @@
+"""Retrieval eval: score ``RetrievalService.retrieve`` over the golden set (spec reqs 42-50).
+
+Run from ``backend/`` as ``python -m evals.run_retrieval``. Only ``app.config`` may be
+imported before ``bootstrap()`` (spec req 3), so every other ``app.*`` import happens
+inside the functions below.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import structlog
+
+from evals import metrics
+from evals.common import (
+    DEFAULT_MANIFEST_PATH,
+    SMOKE_MANIFEST_PATH,
+    EXIT_FAILURE,
+    EXIT_OK,
+    bootstrap,
+    config_snapshot,
+    fail,
+    load_manifest,
+    redact_secrets,
+    results_path,
+    verify_manifest,
+)
+
+log = structlog.get_logger("evals.run_retrieval")
+
+DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
+SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
+HEADLINE_K = 5
+DIAGNOSTIC_K = 50
+SCHEMA_VERSION = 1
+# A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
+RETRIES = 3
+RETRY_DELAY_S = 2.0
+_sleep = asyncio.sleep  # module-level so tests can skip the back-off
+
+HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
+STAGES = ("vector", "fts", "merged")
+# Per-question k=50 values averaged into ``diagnostic_k50`` (``ann_truncated`` is summed).
+DIAGNOSTIC_KEYS = ("pool_recall", "vector_stage_coverage", "fts_stage_coverage", "merged_stage_coverage")
+
+
+# ── Inputs ─────────────────────────────────────────────────────────────────
+
+def load_golden(path: str | Path) -> list[dict[str, Any]]:
+    """Read a golden ``.jsonl`` file. Exits 2 if it is missing or not valid JSON lines.
+
+    Schema checks belong to ``python -m evals.golden.validate``; the runner only needs
+    each line's ``id``, ``question``, ``category``, ``answerable`` and ``evidence``.
+    """
+    path = Path(path)
+    if not path.is_file():
+        fail(f"golden file not found: {path}")
+    questions: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        fail(f"golden file unreadable: {path}: {exc}")
+    for lineno, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail(f"{path}:{lineno}: invalid JSON ({exc}); run python -m evals.golden.validate")
+        missing = [k for k in ("id", "question", "category", "answerable", "evidence") if k not in item]
+        if missing:
+            fail(f"{path}:{lineno}: missing {', '.join(missing)}; run python -m evals.golden.validate")
+        questions.append(item)
+    if not questions:
+        fail(f"golden file has no questions: {path}")
+    return questions
+
+
+async def load_chunks(db: Any, conversation_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID, str]]:
+    """Every ``(chunk_id, document_id, normalised content)`` of the manifest conversation."""
+    from sqlalchemy import select
+
+    from app.models.document import DocumentChunk
+
+    rows = await db.execute(
+        select(DocumentChunk.id, DocumentChunk.document_id, DocumentChunk.content).where(
+            DocumentChunk.conversation_id == conversation_id
+        )
+    )
+    return [(cid, did, metrics.normalise(content or "")) for cid, did, content in rows.all()]
+
+
+def relevant_sets(
+    evidence: list[dict[str, Any]], chunks: list[tuple[uuid.UUID, uuid.UUID, str]]
+) -> list[set[uuid.UUID]]:
+    """Chunk ids relevant to each evidence item (spec reqs 34, 42)."""
+    sets: list[set[uuid.UUID]] = []
+    for item in evidence:
+        windows = metrics.quote_windows(item["answer_quote"])
+        sets.append({cid for cid, _, text in chunks if metrics.matches_windows(text, windows)})
+    return sets
+
+
+# ── retrieve with retries ──────────────────────────────────────────────────
+
+class RetrieveFailed(Exception):
+    """``retrieve`` still raised after every retry."""
+
+
+def _error_text(exc: BaseException) -> str:
+    """First line of an error, at most 300 characters, with secrets redacted."""
+    text = f"{type(exc).__name__}: {exc}".split("\n", 1)[0][:300]
+    return redact_secrets(text)
+
+
+async def call_retrieve(
+    session_factory: Any,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    query: str,
+    *,
+    top_k: int,
+    doc_ids: list[uuid.UUID] | None = None,
+    return_trace: bool = False,
+) -> Any:
+    """``retrieval_service.retrieve`` in a fresh session, retried up to 3 times 2 s apart."""
+    from app.services.retrieval import retrieval_service
+
+    kwargs: dict[str, Any] = {"top_k": top_k}
+    if doc_ids is not None:
+        kwargs["doc_ids"] = doc_ids
+    if return_trace:
+        kwargs["return_trace"] = True
+    last: BaseException | None = None
+    for attempt in range(1 + RETRIES):
+        if attempt:
+            await _sleep(RETRY_DELAY_S)
+        try:
+            async with session_factory() as db:
+                return await retrieval_service.retrieve(db, user_id, conversation_id, query, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - recorded per question (spec edge case)
+            last = exc
+    raise RetrieveFailed(_error_text(last)) from last
+
+
+# ── Scoring ────────────────────────────────────────────────────────────────
+
+def score_k5(
+    results: list[Any], sets: list[set[uuid.UUID]], evidence_doc_ids: list[uuid.UUID | None]
+) -> dict[str, Any]:
+    """Headline metrics for one ``top_k=5`` call (spec reqs 36-40, 43)."""
+    ids = [r.chunk_id for r in results]
+    scored = metrics.score_at_k(ids, sets, HEADLINE_K)
+    scored["doc_matched_hit"] = metrics.doc_matched_hit_at_k(
+        [(r.chunk_id, r.document_id) for r in results], sets, evidence_doc_ids, HEADLINE_K
+    )
+    scored["returned"] = [
+        {
+            "chunk_id": str(r.chunk_id),
+            "document_id": str(r.document_id),
+            "score": float(r.similarity_score),
+            "relevant_to": [i for i, s in enumerate(sets) if r.chunk_id in s],
+        }
+        for r in results
+    ]
+    return scored
+
+
+def _stage_coverage(ids: set[uuid.UUID], sets: list[set[uuid.UUID]]) -> float:
+    """Fraction of evidence items with at least one relevant id in ``ids``."""
+    return sum(1 for s in sets if s & ids) / len(sets)
+
+
+def score_k50(
+    results: list[Any], trace: Any, sets: list[set[uuid.UUID]], conversation_chunks: int
+) -> dict[str, Any]:
+    """Diagnostic metrics for one ``top_k=50, return_trace=True`` call (spec req 44).
+
+    ``merged`` is the actual pre-rerank pool (plan A12): the vector candidates when FTS
+    found nothing or raised. ``ann_truncated`` flags a vector stage that returned fewer
+    than ``candidate_k`` rows although the conversation holds at least that many chunks
+    (audit F4).
+    """
+    ids = [r.chunk_id for r in results]
+    ranks = metrics.first_ranks(ids[:DIAGNOSTIC_K], sets)
+    stages = {
+        "vector": [c.chunk_id for c in trace.vector],
+        "fts": [c.chunk_id for c in trace.fts],
+        "merged": [c.chunk_id for c in trace.merged],
+    }
+    return {
+        "first_ranks": ranks,
+        "pool_recall": metrics.evidence_coverage_at_k(ranks, DIAGNOSTIC_K),
+        "stage_coverage": {name: _stage_coverage(set(stage), sets) for name, stage in stages.items()},
+        "ann_truncated": len(trace.vector) < trace.candidate_k and conversation_chunks >= trace.candidate_k,
+        "counts": {**{name: len(stage) for name, stage in stages.items()}, "final": len(results)},
+    }
+
+
+# ── Output ─────────────────────────────────────────────────────────────────
+
+def summarise(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``headline_k5`` and ``diagnostic_k50``, overall and per category (spec reqs 41, 48)."""
+    flat = []
+    for r in records:
+        k5, k50 = r["k5"] or {}, r["k50"] or {}
+        coverage = k50.get("stage_coverage") or {}
+        flat.append({
+            "category": r["category"],
+            "error": r["error"],
+            **{k: k5.get(k) for k in HEADLINE_KEYS},
+            "pool_recall": k50.get("pool_recall"),
+            **{f"{stage}_stage_coverage": coverage.get(stage) for stage in STAGES},
+            "ann_truncated": k50.get("ann_truncated"),
+        })
+    agg = metrics.aggregate(flat, HEADLINE_KEYS + DIAGNOSTIC_KEYS)
+
+    def section(group: dict[str, Any], category: str | None) -> dict[str, Any]:
+        members = [f for f in flat if not f["error"] and category in (None, f["category"])]
+        return {
+            "n": group["n"],
+            "n_errors": group["n_errors"],
+            "headline_k5": {k: group[k] for k in HEADLINE_KEYS},
+            "diagnostic_k50": {
+                **{k: group[k] for k in DIAGNOSTIC_KEYS},
+                "ann_truncated_count": sum(1 for f in members if f["ann_truncated"]),
+            },
+        }
+
+    return (
+        section(agg["overall"], None),
+        {cat: section(g, cat) for cat, g in agg["by_category"].items()},
+    )
+
+
+def print_headline(summary: dict[str, Any]) -> None:
+    print(f"answerable: {summary['n_answerable']}  errors: {summary['n_errors']}  complete: {summary['complete']}")
+    for key in HEADLINE_KEYS:
+        value = summary["headline_k5"][key]
+        label = f"{key}@5" + (" (diagnostic)" if key in ("any_hit", "doc_matched_hit") else "")
+        print(f"  {label:<28} {'n/a' if value is None else f'{value:.3f}'}")
+    for key, value in summary["diagnostic_k50"].items():
+        shown = "n/a" if value is None else (str(value) if isinstance(value, int) else f"{value:.3f}")
+        print(f"  {key + ' (diagnostic)':<28} {shown}")
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool) or isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, (dict, list)):
+        return "`" + json.dumps(value, sort_keys=True) + "`"
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _table(header: list[str], rows: list[list[Any]]) -> list[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(_fmt(cell) for cell in row) + " |" for row in rows]
+    return lines
+
+
+def config_rows(config: dict[str, Any]) -> list[list[Any]]:
+    """Config snapshot rows; the EXPLAIN plans stay in the JSON, only ``uses_hnsw`` is shown."""
+    rows: list[list[Any]] = []
+    for key, value in config.items():
+        if key == "explain":
+            rows.append(["explain.uses_hnsw", value.get("uses_hnsw")])
+        else:
+            rows.append([key, value])
+    return rows
+
+
+def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
+    """The Markdown report (spec req 49): config, headline, per-category and diagnostics
+    tables, then the questions with ``hit_at_5 == 0``. ``questions`` maps id to text."""
+    summary = output["summary"]
+    title = "Retrieval eval" + (" (smoke)" if output["config"].get("smoke") else "")
+    lines = [f"# {title}: {output['mode']}", "", f"- run_id: `{output['run_id']}`",
+             f"- answerable: {summary['n_answerable']}, errors: {summary['n_errors']}, "
+             f"complete: {summary['complete']}",
+             f"- skipped_unanswerable: {output['skipped_unanswerable']['count']}", ""]
+    lines += ["## Config", ""] + _table(["setting", "value"], config_rows(output["config"])) + [""]
+
+    head = summary["headline_k5"]
+    lines += ["## Headline (top_k=5)", ""] + _table(["metric", "value"], [
+        ["hit@5", head["hit"]], ["mrr@5", head["mrr"]], ["ndcg@5", head["ndcg"]],
+        ["evidence_coverage@5", head["evidence_coverage"]],
+        ["any_hit@5 (diagnostic)", head["any_hit"]],
+        ["doc_matched_hit@5 (diagnostic)", head["doc_matched_hit"]],
+    ]) + [""]
+
+    lines += ["## By category (top_k=5)", ""] + _table(
+        ["category", "n", "errors", *(f"{k}@5" for k in HEADLINE_KEYS)],
+        [[cat, sec["n"], sec["n_errors"], *(sec["headline_k5"][k] for k in HEADLINE_KEYS)]
+         for cat, sec in output["by_category"].items()],
+    ) + [""]
+
+    diag_keys = list(summary["diagnostic_k50"])
+    lines += ["## Diagnostics (top_k=50, diagnostic)", ""] + _table(
+        ["scope", "n", *diag_keys],
+        [["overall", summary["n_answerable"] - summary["n_errors"], *summary["diagnostic_k50"].values()]]
+        + [[cat, sec["n"], *(sec["diagnostic_k50"][k] for k in diag_keys)]
+           for cat, sec in output["by_category"].items()],
+    ) + [""]
+
+    misses = [q for q in output["questions"] if not q["error"] and q["k5"] and q["k5"]["hit"] == 0]
+    lines += ["## Questions with hit@5 = 0", ""]
+    if misses:
+        lines += _table(["id", "category", "question"], [[q["id"], q["category"], questions.get(q["id"], "")]
+                                                         for q in misses])
+    else:
+        lines.append("None.")
+    errored = [q for q in output["questions"] if q["error"]]
+    if errored:
+        lines += ["", "## Errored questions", ""] + _table(["id", "category", "error"],
+                                                           [[q["id"], q["category"], q["error"]] for q in errored])
+    return "\n".join(lines) + "\n"
+
+
+# ── Golden mode ────────────────────────────────────────────────────────────
+
+async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
+    """Run the retrieval eval (golden or replay mode) and write the results. Returns the exit code."""
+    manifest = load_manifest(args.manifest)
+    golden = load_golden(args.golden)
+    replay = load_replay(args.replay, golden) if args.replay else None
+    user_id = uuid.UUID(str(manifest["user_id"]))
+    conversation_id = uuid.UUID(str(manifest["conversation_id"]))
+    doc_ids = {name: uuid.UUID(str(i)) for name, i in manifest["documents"].items()}
+
+    async with session_factory() as db:
+        problems = await verify_manifest(db, manifest)
+        if problems:
+            for problem in problems:
+                print(f"  {problem}", file=sys.stderr)
+            fail("database does not match the manifest; reseed with python -m evals.seed_corpus seed --reset")
+        config = await config_snapshot(
+            db, runner="retrieval", cli_args=args, golden_path=args.golden, manifest_path=args.manifest
+        )
+        chunks = await load_chunks(db, conversation_id)
+
+    if replay is not None:
+        return await run_replay(
+            args, golden=golden, replay=replay, config=config, chunks=chunks, doc_ids=doc_ids,
+            user_id=user_id, conversation_id=conversation_id, session_factory=session_factory,
+        )
+    answerable = [q for q in golden if q["answerable"]]
+    skipped = [q["id"] for q in golden if not q["answerable"]]
+    run_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    log.info("eval_run_started", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=0.0)
+
+    records: list[dict[str, Any]] = []
+    for q in answerable:
+        sets = relevant_sets(q["evidence"], chunks)
+        evidence_doc_ids = [doc_ids.get(e["document"]) for e in q["evidence"]]
+        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None, "k5": None, "k50": None}
+        try:
+            # One call per k: a k=50 list is never sliced to score k=5 (spec reqs 43-45, audit F3).
+            results = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"], top_k=HEADLINE_K
+            )
+            record["k5"] = score_k5(results, sets, evidence_doc_ids)
+            results50, trace = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"],
+                top_k=DIAGNOSTIC_K, return_trace=True,
+            )
+            record["k50"] = score_k50(results50, trace, sets, len(chunks))
+        except RetrieveFailed as exc:
+            record["error"] = str(exc)
+            log.error("eval_question_failed", id=q["id"], error=str(exc))
+        records.append(record)
+
+    overall, by_category = summarise(records)
+    n_errors = overall["n_errors"]
+    duration_s = round(time.perf_counter() - started, 3)
+    output = {
+        "kind": "retrieval",
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "mode": "golden",
+        "config": config,
+        "duration_s": duration_s,
+        "summary": {
+            "n_answerable": len(answerable),
+            "n_errors": n_errors,
+            "complete": n_errors == 0,
+            "headline_k5": overall["headline_k5"],
+            "diagnostic_k50": overall["diagnostic_k50"],
+        },
+        "skipped_unanswerable": {"count": len(skipped), "ids": skipped},
+        "by_category": by_category,
+        "questions": records,
+    }
+    stem = results_path("retrieval", smoke=args.smoke, out_dir=args.out, sha=config["git_sha"])
+    json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
+    write_json(json_path, output)
+    md_path.write_text(render_markdown(output, {q["id"]: q["question"] for q in golden}), encoding="utf-8")
+    log.info("eval_run_completed", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=duration_s)
+    print_headline(output["summary"])
+    print(f"wrote {json_path}")
+    print(f"wrote {md_path}")
+    return EXIT_FAILURE if n_errors else EXIT_OK
+
+
+# ── Replay mode (spec req 47) ──────────────────────────────────────────────
+
+def load_replay(path: Path, golden: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """``{question id: retrieval_queries}`` from an answers JSON file.
+
+    Exits 2 if the file is missing or unreadable, is not an answers file, has an
+    example without ``retrieval_queries``, or names a question the golden file lacks.
+    """
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"replay file unreadable: {path}: {exc}")
+    examples = data.get("examples") if isinstance(data, dict) else None
+    if not isinstance(examples, list) or not examples:
+        fail(f"replay file has no examples: {path}")
+    missing = [str(e.get("id")) for e in examples if not isinstance(e.get("retrieval_queries"), list)]
+    if missing:
+        fail(f"replay file {path} has no retrieval_queries for: {', '.join(missing)}")
+    known = {q["id"] for q in golden}
+    unknown = sorted(str(e.get("id")) for e in examples if e.get("id") not in known)
+    if unknown:
+        fail(f"replay file {path} names questions not in the golden file: {', '.join(unknown)}")
+    return {e["id"]: e["retrieval_queries"] for e in examples}
+
+
+def _replay_question(q: dict[str, Any], pairs: list[dict[str, Any]], sets: list[set[uuid.UUID]]) -> dict[str, Any]:
+    """Question-level hit and any_hit: an item counts when any query found it in its top 5."""
+    found = [False] * len(sets)
+    for pair in pairs:
+        for i, rank in enumerate(pair["k5"]["first_ranks"]):
+            found[i] = found[i] or (rank is not None and rank <= HEADLINE_K)
+    return {"hit": int(all(found)), "any_hit": int(any(found))}
+
+
+async def run_replay(
+    args: argparse.Namespace, *, golden: list[dict[str, Any]], replay: dict[str, list[dict[str, Any]]],
+    config: dict[str, Any], chunks: list[tuple[uuid.UUID, uuid.UUID, str]], doc_ids: dict[str, uuid.UUID],
+    user_id: uuid.UUID, conversation_id: uuid.UUID, session_factory: Any,
+) -> int:
+    """Re-run the agent's captured queries at ``top_k=5`` and score them (spec req 47).
+
+    Captured ``doc_ids`` that are not manifest documents are dropped (as the executor
+    does) and recorded; an empty remainder means no filter. The ticker, doc_type and
+    fiscal_year filters are not re-applied (audit F6).
+
+    A question with no captured queries (the agent never called ``document_retrieval``)
+    has ``hit`` and ``any_hit`` of ``None``, is left out of their denominators, and is
+    counted in ``no_queries`` instead (plan A19).
+    """
+    manifest_ids = {str(i) for i in doc_ids.values()}
+    questions = [q for q in golden if q["id"] in replay and q["answerable"]]
+    skipped = [q["id"] for q in golden if q["id"] in replay and not q["answerable"]]
+    run_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    log.info("eval_run_started", run_id=run_id, kind="retrieval", n=len(questions), duration_s=0.0)
+
+    records: list[dict[str, Any]] = []
+    for q in questions:
+        sets = relevant_sets(q["evidence"], chunks)
+        evidence_doc_ids = [doc_ids.get(e["document"]) for e in q["evidence"]]
+        pairs: list[dict[str, Any]] = []
+        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None}
+        for index, captured in enumerate(replay[q["id"]]):
+            raw = [str(d) for d in captured.get("doc_ids") or []]
+            kept = [uuid.UUID(d) for d in raw if d in manifest_ids]
+            pair = {"query_index": index, "query": captured.get("query"), "doc_ids": [str(d) for d in kept] or None,
+                    "dropped_doc_ids": [d for d in raw if d not in manifest_ids], "error": None, "k5": None}
+            try:
+                results = await call_retrieve(
+                    session_factory, user_id, conversation_id, captured.get("query") or "",
+                    top_k=HEADLINE_K, doc_ids=kept or None,
+                )
+                pair["k5"] = score_k5(results, sets, evidence_doc_ids)
+            except RetrieveFailed as exc:
+                pair["error"] = str(exc)
+                record["error"] = record["error"] or f"query {index}: {exc}"
+                log.error("eval_question_failed", id=q["id"], error=str(exc))
+            pairs.append(pair)
+        scored = [p for p in pairs if p["k5"] is not None]
+        record["no_queries"] = not pairs
+        record.update({"hit": None, "any_hit": None} if not pairs else _replay_question(q, scored, sets))
+        record["n_queries"] = len(pairs)
+        record["dropped_doc_ids"] = sorted({d for p in pairs for d in p["dropped_doc_ids"]})
+        record["queries"] = pairs
+        records.append(record)
+
+    no_queries = [r for r in records if r["no_queries"]]
+    question_level = metrics.aggregate([r for r in records if not r["no_queries"]], ("hit", "any_hit"))
+    empty_group = {"n": 0, "n_errors": 0, "hit": None, "any_hit": None}
+    by_category = {
+        cat: {**question_level["by_category"].get(cat, empty_group),
+              "no_queries": sum(1 for r in no_queries if r["category"] == cat)}
+        for cat in sorted({r["category"] for r in records})
+    }
+    pair_rows = [{"category": r["category"], "error": p["error"], **{k: (p["k5"] or {}).get(k) for k in HEADLINE_KEYS}}
+                 for r in records for p in r["queries"]]
+    pair_level = metrics.aggregate(pair_rows, HEADLINE_KEYS)["overall"] if pair_rows else None
+    n_errors = question_level["overall"]["n_errors"]
+    duration_s = round(time.perf_counter() - started, 3)
+    output = {
+        "kind": "retrieval",
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "mode": "replay",
+        "replay_source": Path(args.replay).name,
+        "config": config,
+        "duration_s": duration_s,
+        "summary": {
+            "n_answerable": len(questions),
+            "n_scored": question_level["overall"]["n"],
+            "no_queries": len(no_queries),
+            "no_queries_ids": [r["id"] for r in no_queries],
+            "n_queries": len(pair_rows),
+            "n_errors": n_errors,
+            "complete": n_errors == 0,
+            "headline_k5": {k: question_level["overall"][k] for k in ("hit", "any_hit")},
+            "pairs_k5": {k: pair_level[k] for k in HEADLINE_KEYS} if pair_level else None,
+            "dropped_doc_ids_count": sum(len(r["dropped_doc_ids"]) for r in records),
+        },
+        "skipped_unanswerable": {"count": len(skipped), "ids": skipped},
+        "by_category": {
+            cat: {"n": g["n"], "n_errors": g["n_errors"], "no_queries": g["no_queries"],
+                  "headline_k5": {k: g[k] for k in ("hit", "any_hit")}}
+            for cat, g in by_category.items()
+        },
+        "questions": records,
+    }
+    stem = results_path("retrieval", smoke=args.smoke, out_dir=args.out, sha=config["git_sha"])
+    json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
+    write_json(json_path, output)
+    md_path.write_text(render_replay_markdown(output, {q["id"]: q["question"] for q in golden}), encoding="utf-8")
+    log.info("eval_run_completed", run_id=run_id, kind="retrieval", n=len(questions), duration_s=duration_s)
+    head = output["summary"]["headline_k5"]
+    print(f"replay: {len(questions)} questions, {len(pair_rows)} queries, errors: {n_errors}, "
+          f"no captured queries: {len(no_queries)} (excluded from hit/any_hit)")
+    print(f"  hit@5 (question level)       {_fmt(head['hit'])}")
+    print(f"  any_hit@5 (question level)   {_fmt(head['any_hit'])}")
+    print(f"wrote {json_path}")
+    print(f"wrote {md_path}")
+    return EXIT_FAILURE if n_errors else EXIT_OK
+
+
+def render_replay_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
+    """Replay report: config, question-level and per-query tables, then the misses."""
+    summary = output["summary"]
+    lines = [f"# Retrieval eval: replay of {output['replay_source']}", "", f"- run_id: `{output['run_id']}`",
+             f"- questions: {summary['n_answerable']}, queries: {summary['n_queries']}, "
+             f"errors: {summary['n_errors']}, complete: {summary['complete']}",
+             f"- no captured queries: {summary['no_queries']} (excluded from hit/any_hit)"
+             + (f": {', '.join(summary['no_queries_ids'])}" if summary["no_queries_ids"] else ""),
+             f"- dropped doc_ids: {summary['dropped_doc_ids_count']} (filters are not re-applied)", ""]
+    lines += ["## Config", ""] + _table(["setting", "value"], config_rows(output["config"])) + [""]
+    lines += ["## Question level (top_k=5, any captured query)", ""] + _table(
+        ["scope", "n", "no_queries", "hit@5", "any_hit@5"],
+        [["overall", summary["n_scored"], summary["no_queries"], summary["headline_k5"]["hit"],
+          summary["headline_k5"]["any_hit"]]]
+        + [[cat, sec["n"], sec["no_queries"], sec["headline_k5"]["hit"], sec["headline_k5"]["any_hit"]]
+           for cat, sec in output["by_category"].items()],
+    ) + [""]
+    pairs = summary["pairs_k5"] or {}
+    lines += ["## Per (question, query) pair (top_k=5)", ""] + _table(
+        ["metric", "value"], [[f"{k}@5", pairs.get(k)] for k in HEADLINE_KEYS]) + [""]
+    misses = [q for q in output["questions"] if not q["error"] and q["hit"] == 0]
+    lines += ["## Questions with hit@5 = 0", ""]
+    lines += (_table(["id", "category", "queries", "question"],
+                     [[q["id"], q["category"], q["n_queries"], questions.get(q["id"], "")] for q in misses])
+              if misses else ["None."])
+    return "\n".join(lines) + "\n"
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m evals.run_retrieval", description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--golden", type=Path, default=None,
+                        help=f"golden .jsonl file (default {DEFAULT_GOLDEN_PATH}, or {SMOKE_GOLDEN_PATH} with --smoke)")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help=f"seed manifest (default {DEFAULT_MANIFEST_PATH}, or {SMOKE_MANIFEST_PATH} with --smoke)")
+    parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
+    parser.add_argument("--replay", type=Path, default=None,
+                        help="re-run the retrieval queries captured in an answers-*.json file")
+    parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
+    parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
+    parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the CLI and fill the ``--golden``/``--manifest`` defaults for ``--smoke``."""
+    args = build_parser().parse_args(argv)
+    if args.golden is None:
+        args.golden = SMOKE_GOLDEN_PATH if args.smoke else DEFAULT_GOLDEN_PATH
+    if args.manifest is None:
+        args.manifest = SMOKE_MANIFEST_PATH if args.smoke else DEFAULT_MANIFEST_PATH
+    return args
+
+
+async def _main(args: argparse.Namespace) -> int:
+    from app.database import AsyncSessionFactory, engine
+
+    try:
+        return await run(args, session_factory=AsyncSessionFactory)
+    finally:
+        await engine.dispose()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
+    return asyncio.run(_main(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

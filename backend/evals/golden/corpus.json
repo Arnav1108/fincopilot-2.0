@@ -1,0 +1,112 @@
+[
+  {
+    "ticker": "AAPL",
+    "cik": 320193,
+    "form": "10-K",
+    "accession": "0000320193-26-000026",
+    "period_of_report": "2026-09-26",
+    "filing_date": "2026-11-03",
+    "primary_document": "aapl-20260926.htm",
+    "sha256": "bc6e71908b83b5260b23271176e4b8b709094670cb0f3bd8a9a44a9c91df8cbb",
+    "document": "AAPL_10-K_2026-09-26.htm"
+  },
+  {
+    "ticker": "AAPL",
+    "cik": 320193,
+    "form": "10-Q",
+    "accession": "0000320193-26-000020",
+    "period_of_report": "2026-06-27",
+    "filing_date": "2026-07-31",
+    "primary_document": "aapl-20260627.htm",
+    "sha256": "4ad5bea67cedfa7542d623900355cc8d143ef95c1acc135a597f2eedabdb9177",
+    "document": "AAPL_10-Q_2026-06-27.htm"
+  },
+  {
+    "ticker": "MSFT",
+    "cik": 789019,
+    "form": "10-K",
+    "accession": "0001193125-26-323660",
+    "period_of_report": "2026-06-30",
+    "filing_date": "2026-07-29",
+    "primary_document": "msft-20260630.htm",
+    "sha256": "4bcf2da2871acc19e32c5a62f36f6d83d6aae03cdc4aaa9a86a9a21ee8223f02",
+    "document": "MSFT_10-K_2026-06-30.htm"
+  },
+  {
+    "ticker": "MSFT",
+    "cik": 789019,
+    "form": "10-Q",
+    "accession": "0001193125-26-436133",
+    "period_of_report": "2026-09-30",
+    "filing_date": "2026-10-28",
+    "primary_document": "msft-20260930.htm",
+    "sha256": "d10f941a8e6d228803e8fb250308384b34a6add1d0d83dee9693a25f9fdb61ae",
+    "document": "MSFT_10-Q_2026-09-30.htm"
+  },
+  {
+    "ticker": "NVDA",
+    "cik": 1045810,
+    "form": "10-K",
+    "accession": "0001045810-26-000021",
+    "period_of_report": "2026-01-25",
+    "filing_date": "2026-02-25",
+    "primary_document": "nvda-20260125.htm",
+    "sha256": "73d81f5a111abcf72426c840871e76f5f5edc9631f436d495a86b6f87306d58b",
+    "document": "NVDA_10-K_2026-01-25.htm"
+  },
+  {
+    "ticker": "NVDA",
+    "cik": 1045810,
+    "form": "10-Q",
+    "accession": "0001045810-26-000075",
+    "period_of_report": "2026-07-26",
+    "filing_date": "2026-08-26",
+    "primary_document": "nvda-20260726.htm",
+    "sha256": "e2634e509c241c5f45e3f6c115dc38a85645e5fdbee760b4a04f5e9035f6f7a9",
+    "document": "NVDA_10-Q_2026-07-26.htm"
+  },
+  {
+    "ticker": "JPM",
+    "cik": 19617,
+    "form": "10-K",
+    "accession": "0001628280-26-008131",
+    "period_of_report": "2025-12-31",
+    "filing_date": "2026-02-13",
+    "primary_document": "jpm-20251231.htm",
+    "sha256": "4d9febdbc2038dcdca8726053286df4cbbfd48885051cbd781efcc3becb66a23",
+    "document": "JPM_10-K_2025-12-31.htm"
+  },
+  {
+    "ticker": "JPM",
+    "cik": 19617,
+    "form": "10-Q",
+    "accession": "0001628280-26-069523",
+    "period_of_report": "2026-09-30",
+    "filing_date": "2026-11-03",
+    "primary_document": "jpm-20260930.htm",
+    "sha256": "3d08b6c5f4b5d8ea82b96dec6d620757783f3abb10d593655ffbc176fda02bf4",
+    "document": "JPM_10-Q_2026-09-30.htm"
+  },
+  {
+    "ticker": "XOM",
+    "cik": 34088,
+    "form": "10-K",
+    "accession": "0000034088-26-000045",
+    "period_of_report": "2025-12-31",
+    "filing_date": "2026-02-18",
+    "primary_document": "xom-20251231.htm",
+    "sha256": "3591db2246ab14c52465d32f69b459b000919c141a5656c81cf59acf0a805be8",
+    "document": "XOM_10-K_2025-12-31.htm"
+  },
+  {
+    "ticker": "XOM",
+    "cik": 34088,
+    "form": "10-Q",
+    "accession": "0000034088-26-000093",
+    "period_of_report": "2026-06-30",
+    "filing_date": "2026-08-03",
+    "primary_document": "xom-20260630.htm",
+    "sha256": "a258b9e876acf7c68dd26a64d1cc51dbe9b6aae76fd1b6ad5b37c83e5721de13",
+    "document": "XOM_10-Q_2026-06-30.htm"
+  }
+]

@@ -1,0 +1,40 @@
+# Tests that already fail or error on the 0a-2 venv (Python 3.11.9), before any Phase 0 change.
+# Gates pass when no failure or error falls outside this list (plan amendment A14).
+# One pytest node ID per line, relative to backend/. Lines starting with # are comments.
+# 0b removed the 95 tests/agent ScopeMismatch entries: all pass after the fix, and none were unmasked by 0b.
+tests/test_agent_stream.py::test_error_path_sse
+tests/test_agent_stream.py::test_ingest_path_sse
+tests/test_agent_stream.py::test_router_emits_node_update
+tests/test_agent_stream.py::test_synthesizer_emits_tokens
+tests/test_agent_stream.py::test_synthesizer_empty_chunks_no_tokens
+tests/test_document_status_stream.py::TestPublishStatus::test_publish_error_does_not_raise
+tests/test_document_status_stream.py::TestPublishStatus::test_publish_failed_no_text
+tests/test_document_status_stream.py::TestPublishStatus::test_publish_processing
+tests/test_document_status_stream.py::TestPublishStatus::test_publish_ready
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_404_other_user
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_already_failed
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_already_ready
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_ping
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_processing_to_ready
+tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_timeout
+tests/test_documents_api.py::TestGetDocument::test_get_other_user_document
+tests/test_documents_api.py::TestGetDocument::test_get_own_document
+tests/test_documents_api.py::TestListDocuments::test_list_isolation
+tests/test_documents_api.py::TestListDocuments::test_list_own_documents
+tests/test_documents_api.py::TestRetrieveDebug::test_retrieve_no_chunks
+tests/test_documents_api.py::TestUploadDocument::test_upload_non_pdf
+tests/test_documents_api.py::TestUploadDocument::test_upload_too_large
+tests/test_documents_api.py::TestUploadDocument::test_upload_valid_pdf
+tests/test_ingestion_task.py::TestIngestDocument::test_happy_path
+tests/test_ingestion_task.py::TestIngestDocument::test_no_extractable_text
+tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted
+tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted_on_failure
+tests/test_memories_api.py::test_delete_memories_does_not_affect_other_user
+tests/test_memories_api.py::test_get_memories_user_isolation
+tests/tools/test_document_finder.py::test_ingestion_timeout_returns_failed
+tests/tools/test_document_finder.py::test_sec_route_returns_ready_output
+tests/tools/test_document_finder.py::test_ticker_not_found_raises
+tests/tools/test_document_finder.py::test_web_route_pdf_download
+tests/tools/test_sec_filing.py::test_preview_returns_correct_schema
+tests/tools/test_sec_filing.py::test_rate_limit_raises_after_timeout
+tests/tools/test_sec_filing.py::test_unknown_ticker_raises_not_found

@@ -3,13 +3,13 @@
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
 ## Project context
-Financial research AI assistant. Full stack: Next.js 14 frontend, FastAPI backend, PostgreSQL with pgvector, Redis, Celery, LangGraph agent (not yet built). All specs live in `docs/specs/`. All prompts are broken into small verifiable steps.
+Financial research AI assistant. Full stack: Next.js 14 frontend, FastAPI backend, PostgreSQL with pgvector, Redis, Celery, LangGraph agent (`backend/app/agent/`). All specs live in `docs/specs/`. All prompts are broken into small verifiable steps.
 
 ## General rules
 - Never skip verification steps
 - Always confirm a step works before moving to the next
 - When in doubt about scope, do less and ask
-- Use `pyproject.toml` not `requirements.txt` for Python deps (note: `requirements.txt` and the Dockerfile still reference it — migrate when touching backend deps)
+- Use `backend/pyproject.toml` for Python deps (the Dockerfiles install with `pip install .`; `backend/requirements.txt` was removed).
 - Python version: 3.11. Node version: 20.
 
 ---
@@ -69,8 +69,8 @@ Browser → Next.js middleware (Clerk JWT check) → App Router page
 - **Settings** (`app/config.py`) are a singleton pydantic-settings object imported as `from app.config import settings` everywhere. Add new env vars there first.
 - **Database** (`app/database.py`): SQLAlchemy async engine using `asyncpg`. All models inherit from `Base` defined here. Use `get_db()` as a FastAPI dependency for sessions.
 - **Auth** (`app/api/auth.py`): `clerk_auth()` is a FastAPI dependency that validates the `Authorization: Bearer <jwt>` header against Clerk's JWKS endpoint. The JWKS response is cached in a module-level dict with no TTL — restart the process to force a refresh.
-- **Celery** (`app/celery_app.py`): broker and result backend both point to Redis. Tasks live in `app/tasks/` (not yet created). Register new task modules in the `include=[]` list.
-- **Migrations**: Alembic is installed but not yet initialized. Run `alembic init alembic` inside `backend/` to set up, then point `sqlalchemy.url` at `settings.DATABASE_URL`.
+- **Celery** (`app/celery_app.py`): broker and result backend both point to Redis. Tasks live in `app/tasks/`. Register new task modules in the `include=[]` list.
+- **Migrations**: Alembic lives in `backend/alembic/`; apply with `alembic upgrade head`.
 
 ### Infrastructure (`docker-compose.yml`)
 - `api` and `celery-worker` build from the same `./backend` Dockerfile; only the `command` differs.
