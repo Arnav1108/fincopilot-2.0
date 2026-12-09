@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import contextvars
 import json
+import re
 import sys
 import time
 import uuid
@@ -263,6 +264,28 @@ def tools_called(tool_results: dict[str, Any] | None) -> list[dict[str, Any]]:
     ]
 
 
+# The executor's error envelope keeps only ``str(exc)`` (``app/agent/executor.py``). These
+# patterns match the messages of openai's ``APITimeoutError`` ("Request timed out.") and
+# ``APIConnectionError`` ("Connection error.") and of httpx timeouts and connection failures.
+_NETWORK_ERROR = re.compile(
+    r"timed out|timeout|connection error|connecterror|connection (?:refused|reset|aborted)", re.IGNORECASE
+)
+
+
+def network_tool_errors(tool_results: dict[str, Any] | None) -> list[str]:
+    """``tool_name@step_key: message`` for each tool call that failed on the network (plan A23).
+
+    A tool that times out or cannot connect did not run; that is an infrastructure
+    failure, not the agent choosing to skip retrieval. Stub errors
+    (``ToolUpstreamError``: "... unavailable in eval harness") do not match.
+    """
+    return [
+        f"{env.get('tool_name')}@{key}: {env.get('error')}"
+        for key, env in (tool_results or {}).items()
+        if env.get("status") == "error" and _NETWORK_ERROR.search(str(env.get("error") or ""))
+    ]
+
+
 def synth_chunks(reranked_chunks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """``[{n, chunk_id, document_id, score}]`` for the chunks the synthesizer numbered."""
     out = []
@@ -319,7 +342,15 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
 def build_record(
     question: dict[str, Any], final: dict[str, Any], counts: dict[str, int], error: str | None, latency_ms: float
 ) -> dict[str, Any]:
-    """The example record of spec req 63, from a final state (empty when the graph raised)."""
+    """The example record of spec req 63, from a final state (empty when the graph raised).
+
+    A tool call that failed on the network makes the example errored (plan A23), so it is
+    excluded from the outcome rates instead of counting as ``routed_away``. An errored
+    example has no ``retrieval_outcome``.
+    """
+    network = network_tool_errors(final.get("tool_results"))
+    if error is None and network:
+        error = _error_text("tool network error: " + "; ".join(network))
     plan = final.get("plan") or []
     queries = retrieval_queries(plan)
     called = tools_called(final.get("tool_results"))
@@ -340,7 +371,9 @@ def build_record(
         "tools_called": called,
         "stubbed_tool_calls": dict(sorted(counts.items())),
         "retrieval_outcome": (
-            evaluators.retrieval_outcome(called, reranked, question["evidence"]) if question["answerable"] else None
+            evaluators.retrieval_outcome(called, reranked, question["evidence"])
+            if question["answerable"] and error is None
+            else None
         ),
         "rag_used": bool(final.get("rag_used")),
         "synth_chunks": chunks,

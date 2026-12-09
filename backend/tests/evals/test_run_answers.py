@@ -594,6 +594,115 @@ async def test_graph_errors_recorded_and_exit_1(session_factory, answers_env, ag
     assert len(set(run_ids)) == 3 and all(isinstance(r, uuid.UUID) for r in run_ids)
 
 
+
+# ── Network tool failures are errors, not routed_away (plan A23) ───────────────
+
+def _env(tool, status, error=None):
+    env = {"tool_name": tool, "status": status}
+    if error is not None:
+        env["error"] = error
+    return env
+
+
+@pytest.mark.parametrize("message", [
+    "Request timed out.",  # openai.APITimeoutError
+    "Connection error.",  # openai.APIConnectionError
+    "ReadTimeout: timed out",
+    "ConnectError: [Errno 111] Connection refused",
+    "Connection reset by peer",
+])
+def test_network_tool_errors_match_timeouts_and_connection_failures(message):
+    results = {"step_0": _env("document_retrieval", "error", message), "step_1": _env("document_retrieval", "ok")}
+    assert run_answers.network_tool_errors(results) == [f"document_retrieval@step_0: {message}"]
+
+
+@pytest.mark.parametrize("message", [
+    "financial_data unavailable in eval harness",  # the stub's ToolUpstreamError
+    "1 validation error for DocumentRetrievalInput",
+    "Error code: 400 - invalid request",
+])
+def test_network_tool_errors_ignore_other_tool_errors(message):
+    assert run_answers.network_tool_errors({"step_0": _env("financial_data", "error", message)}) == []
+    assert run_answers.network_tool_errors(None) == []
+
+
+def _final_with_tools(*envs, rag_used=False, reranked=()):
+    return {"tool_results": {f"step_{i}": env for i, env in enumerate(envs)}, "rag_used": rag_used,
+            "reranked_chunks": list(reranked), "final_output": "No information found.", "plan": []}
+
+
+# Shapes of q012/q013 (every retrieval step timed out) and q009/q010 (one of two timed
+# out) in answers-20261209T194854Z-409b11b.json, where q012/q013 counted as routed_away.
+def test_all_retrieval_steps_timed_out_is_errored_not_routed_away():
+    final = _final_with_tools(_env("document_retrieval", "error", "Request timed out."),
+                              _env("document_retrieval", "error", "Request timed out."))
+    record = run_answers.build_record(GOLDEN_3[0], final, {}, None, 1.0)
+    assert record["error"] == ("tool network error: document_retrieval@step_0: Request timed out.; "
+                               "document_retrieval@step_1: Request timed out.")
+    assert record["retrieval_outcome"] is None
+
+
+def test_one_retrieval_step_timed_out_is_errored():
+    final = _final_with_tools(_env("document_retrieval", "error", "Request timed out."),
+                              _env("document_retrieval", "ok"), rag_used=True, reranked=[{"content": SALES_QUOTE}])
+    record = run_answers.build_record(GOLDEN_3[0], final, {}, None, 1.0)
+    assert record["error"] == "tool network error: document_retrieval@step_0: Request timed out."
+    assert record["retrieval_outcome"] is None
+
+
+def test_stub_error_alone_is_still_routed_away():
+    final = _final_with_tools(_env("financial_data", "error", "financial_data unavailable in eval harness"))
+    record = run_answers.build_record(GOLDEN_3[0], final, {"financial_data": 1}, None, 1.0)
+    assert record["error"] is None and record["retrieval_outcome"] == "routed_away"
+
+
+def test_graph_error_keeps_its_message_and_has_no_outcome():
+    final = _final_with_tools(_env("document_retrieval", "error", "Request timed out."))
+    record = run_answers.build_record(GOLDEN_3[0], final, {}, "synthesizer failed", 1.0)
+    assert record["error"] == "synthesizer failed" and record["retrieval_outcome"] is None
+
+
+def test_summarise_excludes_network_errored_examples_from_routed_away():
+    finals = [
+        _final_with_tools(_env("document_retrieval", "error", "Request timed out.")),  # network: errored
+        _final_with_tools(_env("financial_data", "error", "financial_data unavailable in eval harness")),  # routed
+        _final_with_tools(_env("document_retrieval", "ok"), rag_used=True, reranked=[{"content": SALES_QUOTE}]),
+    ]
+    examples = []
+    for final in finals:
+        record = run_answers.build_record(GOLDEN_3[0], final, {}, None, 1.0)
+        record.update(scores={"figure_match": None, "figure_recall": None, "faithfulness": None,
+                              "abstention_correct": None, "citations_out_of_range": 0},
+                      abstained=None, judge_errors={})
+        examples.append(record)
+    s = run_answers.summarise(examples)
+    assert (s["error_count"], s["n"]) == (1, 3)
+    assert s["routed_away_rate"] == pytest.approx(1 / 2)  # the stub-only example of the two non-errored
+    assert s["retrieval_hit_rate"] == pytest.approx(1 / 2)
+
+
+async def test_retrieval_timeout_in_run_is_errored_and_exits_1(
+    session_factory, answers_env, agent_llm, no_network, monkeypatch
+):
+    """Mocked APITimeoutError inside document_retrieval: no OpenAI or network call is made."""
+    import openai
+
+    async def timed_out(tool_input):
+        raise openai.APITimeoutError(request=httpx.Request("POST", "https://api.openai.com/v1/embeddings"))
+
+    monkeypatch.setitem(TOOL_REGISTRY, "document_retrieval", timed_out)
+    judge = _judge_client()
+    code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
+    assert code == 1
+    examples = _result(answers_env)["examples"]
+    for e in examples:
+        assert e["error"].startswith("tool network error: document_retrieval@") and "Request timed out." in e["error"]
+        assert e["retrieval_outcome"] is None
+    s = _result(answers_env)["summary"]
+    assert (s["error_count"], s["complete"]) == (3, False)
+    assert s["routed_away_rate"] is None  # no non-errored answerable example left
+    judge.chat.completions.create.assert_not_awaited()
+
 async def test_limit_marks_partial(session_factory, answers_env, agent_llm, retrieval_tool, no_network):
     code = await run_answers.run(_args(answers_env, "--limit", "1"), session_factory=session_factory,
                                  judge_client=_judge_client())
