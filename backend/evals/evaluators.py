@@ -213,7 +213,7 @@ NO_DOCS_MESSAGE = "No documents uploaded yet. Please attach a file to get starte
 FAITHFULNESS_PROMPT = """\
 You are grading whether an answer from a financial research assistant is supported by the numbered source chunks it was given.
 
-Split the answer into its atomic factual claims (figures, dates, comparisons, statements about the company). Ignore greetings, hedges, formatting and citation markers such as [1]. For each claim, decide whether the source chunks support it. A claim is supported only if the chunks state it or it follows by simple arithmetic from figures in the chunks. Do not use outside knowledge.
+Split the answer into its atomic factual claims (figures, dates, comparisons, statements about the company). Ignore greetings, hedges, formatting and citation markers such as [1]. Also ignore abstention statements, which say that the requested information is not reported, not in the documents, or cannot be determined: they are not factual claims, so count them as neither supported nor unsupported. Judge every other claim in the answer. For each claim, decide whether the source chunks support it. A claim is supported only if the chunks state it or it follows by simple arithmetic from figures in the chunks. Do not use outside knowledge.
 
 Respond with a JSON object and nothing else:
 {"supported_claims": <int>, "unsupported_claims": <int>, "unsupported": [<short quote of each unsupported claim>]}
@@ -287,16 +287,20 @@ async def faithfulness(
     reranked_chunks: Sequence[Mapping[str, Any]],
     rag_used: bool,
     *,
+    answerable: bool = True,
     model: str = DEFAULT_JUDGE_MODEL,
     client: Any = None,
 ) -> dict[str, Any]:
     """Share of the answer's claims supported by the synthesizer's chunks (spec req 66).
 
-    Runs only when ``rag_used`` and the answer is non-empty; otherwise ``score`` is
-    ``None`` with no judge call. ``score`` is ``None`` too when the answer makes no
-    claims, or when the judge failed twice (then ``judge_error`` is set).
+    Runs only for an answerable question, when ``rag_used`` and the answer is
+    non-empty; otherwise ``score`` is ``None`` with no judge call. Unanswerable
+    questions are scored by the abstention judge instead, so they never enter the
+    faithfulness mean (plan A22). ``score`` is ``None`` too when the answer makes no
+    claims, or when the judge failed twice (then ``judge_error`` is set). The judge
+    ignores abstention statements but checks every other claim (plan A22).
     """
-    if not rag_used or not (final_output or "").strip():
+    if not answerable or not rag_used or not (final_output or "").strip():
         return {"score": None, "judge_error": None, "raw": None}
     user = (
         f"Question:\n{question}\n\nNumbered source chunks:\n{build_judge_context(reranked_chunks)}"

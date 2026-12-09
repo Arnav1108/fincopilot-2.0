@@ -312,6 +312,49 @@ async def test_faithfulness_zero_claims_is_null():
     assert result["score"] is None and result["judge_error"] is None
 
 
+# Regression (plan A22): smoke q005 is unanswerable. The judge counted its abstention
+# sentence as an unsupported claim and scored it 0.0, which dragged the smoke mean to 0.8.
+Q005_QUESTION = "How many iPhone units did Apple sell in fiscal 2026?"
+Q005_ANSWER = (
+    "The document chunks provided do not contain specific information about the number of iPhone units sold "
+    "by Apple in fiscal 2026. They do provide data on the net sales revenue from iPhones, which was $254,098 "
+    "million for the year 2026 [1], [2]. However, without additional data on the average selling price per unit, "
+    "it is not possible to calculate the exact number of units sold. If you require detailed unit sales data, it "
+    "may be necessary to consult additional sources or specific sections of Apple's financial disclosures that "
+    "focus on unit sales metrics."
+)
+Q005_OLD_JUDGE_REPLY = {
+    "supported_claims": 0, "unsupported_claims": 1,
+    "unsupported": ["The document chunks provided do not contain specific information about the number of "
+                    "iPhone units sold by Apple in fiscal 2026."],
+}
+
+
+async def test_faithfulness_skips_unanswerable_q005_without_judge_call():
+    client = _judge_client(Q005_OLD_JUDGE_REPLY)
+    result = await evaluators.faithfulness(Q005_QUESTION, Q005_ANSWER, _rag_chunks(), True,
+                                           answerable=False, client=client)
+    client.chat.completions.create.assert_not_called()
+    assert result == {"score": None, "judge_error": None, "raw": None}
+
+
+async def test_faithfulness_still_judges_all_claims_when_answerable():
+    # The same text on an answerable question is still judged, and every claim counts.
+    client = _judge_client({"supported_claims": 1, "unsupported_claims": 1, "unsupported": ["x"]})
+    result = await evaluators.faithfulness(Q005_QUESTION, Q005_ANSWER, _rag_chunks(), True,
+                                           answerable=True, client=client)
+    assert client.chat.completions.create.await_count == 1
+    assert result["score"] == 0.5
+
+
+def test_faithfulness_prompt_does_not_count_abstention_statements():
+    prompt = evaluators.FAITHFULNESS_PROMPT
+    assert "ignore abstention statements" in prompt
+    assert "not reported, not in the documents" in prompt
+    assert "neither supported nor unsupported" in prompt
+    assert "Judge every other claim" in prompt
+
+
 def test_judge_prompt_sha256():
     shas = evaluators.judge_prompt_sha256()
     assert shas == {

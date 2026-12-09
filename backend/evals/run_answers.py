@@ -373,7 +373,7 @@ async def score_example(
     output = record["final_output"]
     faith = await evaluators.faithfulness(
         question["question"], output, final.get("reranked_chunks") or [], record["rag_used"],
-        model=ctx.judge_model, client=ctx.judge_client,
+        answerable=question["answerable"], model=ctx.judge_model, client=ctx.judge_client,
     )
     abst = await evaluators.abstention(
         question["question"], output, question["answerable"], model=ctx.judge_model, client=ctx.judge_client,
@@ -555,7 +555,8 @@ def summarise(examples: list[dict[str, Any]]) -> dict[str, Any]:
         "error_rate": (len(examples) - len(ok)) / len(examples) if examples else None,
         "figure_match_rate": _mean([float(v) for v in scores(examples, "figure_match")]),
         "figure_recall": _mean(scores(ok, "figure_recall")),
-        "faithfulness_mean": _mean(scores(ok, "faithfulness")),
+        # Answerable only: unanswerable questions are scored by the abstention judge (plan A22).
+        "faithfulness_mean": _mean(scores(answerable, "faithfulness")),
         "correct_abstention_rate": _rate([e["abstained"] for e in unanswerable if e["abstained"] is not None]),
         "false_abstention_rate": _rate([e["abstained"] for e in answerable if e["abstained"] is not None]),
         "rag_used_rate_answerable": _rate([e["rag_used"] for e in answerable]),

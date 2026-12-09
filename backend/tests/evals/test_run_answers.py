@@ -500,6 +500,11 @@ async def test_no_langsmith_run_records_path_fields(
                             "abstention_correct": True, "citations_out_of_range": 1}
     assert q2["scores"]["figure_match"] is None
     assert q3["scores"]["abstention_correct"] is False  # judge said "not abstained" on an unanswerable
+    # Unanswerable: no faithfulness judge call, so it stays out of the mean (plan A22).
+    assert q3["scores"]["faithfulness"] is None and q3["judge_raw"]["faithfulness"] is None
+    faith_calls = [c for c in judge.chat.completions.create.await_args_list
+                   if c.kwargs["messages"][0]["content"] == FAITHFULNESS_PROMPT]
+    assert len(faith_calls) == 2  # q001 and q002 only
     assert q1["judge_raw"]["faithfulness"]["supported_claims"] == 3
     assert q1["judge_raw"]["abstention"] == {"abstained": False}
     assert q1["judge_errors"] == {} and q1["abstained"] is False
@@ -692,6 +697,17 @@ def test_summarise_errors_rates_and_counts():
     assert s["stubbed_tool_calls"] == {"financial_data": 3, "web_search": 1}
     assert s["judge_errors"] == 1 and s["citations_out_of_range_total"] == 2
     assert s["router_override_hits"] == 1 and s["filters_used_count"] == 1
+
+
+def test_summarise_faithfulness_mean_excludes_unanswerable_smoke_q005():
+    # Smoke run 20261209T142902Z: q001-q004 scored 1.0 and the unanswerable q005 scored 0.0,
+    # for a mean of 0.8. The mean is over answerable questions only (plan A22).
+    examples = [_example(i, faith=1.0) for i in range(1, 5)]
+    examples.append(_example(5, "unanswerable", answerable=False, abstained=True, faith=0.0))
+    s = run_answers.summarise(examples)
+    assert s["faithfulness_mean"] == 1.0
+    assert s["correct_abstention_rate"] == 1.0
+    assert run_answers.summarise(examples[4:])["faithfulness_mean"] is None
 
 
 def test_summarise_empty_groups_are_null():
