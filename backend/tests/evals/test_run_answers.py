@@ -3,6 +3,7 @@ import asyncio
 import json
 import uuid
 from datetime import date
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -84,6 +85,21 @@ async def _router_calls_llm(query: str) -> bool:
 
 @pytest.mark.parametrize("query", CRAFTED_QUERIES)
 async def test_router_override_parity_crafted(query):
+    assert router_override_predicate(query) == (not await _router_calls_llm(query))
+
+
+# ── Router parity, golden v1 questions (test 24, complete; plan G3) ────────
+GOLDEN_V1_PATH = Path(__file__).resolve().parents[2] / "evals" / "golden" / "v1.jsonl"
+GOLDEN_V1 = [json.loads(line) for line in GOLDEN_V1_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_golden_v1_has_60_questions():
+    assert len(GOLDEN_V1) == 60 and len({q["id"] for q in GOLDEN_V1}) == 60
+
+
+@pytest.mark.parametrize("question", GOLDEN_V1, ids=[q["id"] for q in GOLDEN_V1])
+async def test_router_override_parity_golden(question):
+    query = question["question"]
     assert router_override_predicate(query) == (not await _router_calls_llm(query))
 
 
