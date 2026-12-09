@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -185,8 +186,10 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
     """Build the corpus entries: per ticker, the first 10-K and first 10-Q in
     ``filings.recent`` (most recent first), each pinned by accession and SHA-256.
 
-    Downloads each primary document to hash it. Exits 1 when a ticker has no such
-    filing or the submissions JSON does not belong to the expected ticker.
+    Downloads each filing index and primary document, and hashes the document after
+    removing EDGAR's bot-protection tag and checking the index-listed size (plan A21).
+    Exits 1 when a ticker has no such filing or the submissions JSON does not belong
+    to the expected ticker.
     """
     entries: list[dict[str, Any]] = []
     for ticker, cik in tickers.items():
@@ -219,7 +222,7 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
                 "filing_date": filing_date,
                 "primary_document": primary,
             }
-            entry["sha256"] = sha256_bytes(client.get_bytes(primary_document_url(entry)))
+            entry["sha256"] = sha256_bytes(download_primary_document(client, entry))
             entry["document"] = f"{ticker}_{form}_{period}.htm"
             entries.append({key: entry[key] for key in CORPUS_ENTRY_KEYS})
     return entries
@@ -322,18 +325,64 @@ def find_primary_document_url(index_data: dict[str, Any], entry: dict[str, Any])
         fail(f"no primary document for accession {entry['accession']}: {exc}", EXIT_FAILURE)
 
 
-def fetch_filing(client: EdgarClient, entry: dict[str, Any], cache_dir: Path = CACHE_DIR) -> Path:
-    """Return the cached, SHA-verified primary document of one corpus entry.
+# EDGAR's CDN (Akamai bot protection) appends one tag of exactly this form to served
+# filing HTML, e.g.
+#   <script type="text/javascript"  src="/ak9-uWlctC/eFZI/hMGBCf/a9YuDVk4tNhbp6/UApRcXVcJg/a34A/UmkfViY"></script>
+# Its path token rotates, so the raw bytes (and their SHA-256) change over time while
+# the filing does not (plan A21). Only this shape matches: that exact ``type``
+# attribute, a root-relative ``src`` of at least four URL-safe path segments, no other
+# attribute and an empty body. Any other <script> is left alone, and the index-size
+# check below then fails.
+BOT_PROTECTION_TAG = re.compile(
+    rb'<script type="text/javascript"\s+src="/(?:[A-Za-z0-9_-]+/){3,}[A-Za-z0-9_-]+"></script>'
+)
 
-    A cached file is used only if its SHA-256 equals ``corpus.json``'s (req 13). Otherwise
-    the filing index is fetched and its primary document must have the pinned filename
-    (req 11), and the downloaded bytes the pinned SHA-256, or the process exits 1.
+
+def strip_bot_protection_tag(data: bytes, where: str) -> bytes:
+    """Remove EDGAR's injected bot-protection tag. 0 matches: unchanged; 1: removed;
+    more than 1: exit 1 rather than guess which one is the injection."""
+    matches = list(BOT_PROTECTION_TAG.finditer(data))
+    if len(matches) > 1:
+        fail(
+            f"{where}: {len(matches)} EDGAR bot-protection script tags found, expected 0 or 1; "
+            "refusing to guess which to strip",
+            EXIT_FAILURE,
+        )
+    if not matches:
+        return data
+    return data[: matches[0].start()] + data[matches[0].end():]
+
+
+def listed_size(index_data: dict[str, Any], primary_document: str) -> int | None:
+    """The size EDGAR's filing index lists for ``primary_document``, in either index
+    shape (``filingDocs.format-files`` or ``directory.item``); ``None`` if absent."""
+    files = ((index_data.get("filingDocs") or {}).get("format-files") or {}).get("files") or []
+    candidates = []
+    for f in files:
+        f = f.get("file", f) if isinstance(f, dict) else {}
+        if isinstance(f, dict) and f.get("doc") == primary_document:
+            candidates.append(f.get("size"))
+    for item in (index_data.get("directory") or {}).get("item") or []:
+        if isinstance(item, dict) and item.get("name") == primary_document:
+            candidates.append(item.get("size"))
+    for size in candidates:
+        try:
+            return int(size)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def download_primary_document(client: EdgarClient, entry: dict[str, Any]) -> bytes:
+    """Fetch the filing index and the primary document; return the document's bytes
+    with the bot-protection tag removed.
+
+    Exits 1 when the index's primary document is not the pinned filename (req 11), when
+    more than one bot-protection tag is found, or when the stripped size differs from
+    the size the index lists (plan A21).
     """
-    path = cache_path(entry, cache_dir)
-    if path.is_file() and sha256_bytes(path.read_bytes()) == entry["sha256"]:
-        return path
-
-    url = find_primary_document_url(client.get_json(index_url(entry)), entry)
+    index_data = client.get_json(index_url(entry))
+    url = find_primary_document_url(index_data, entry)
     found = url.rsplit("/", 1)[-1]
     if found != entry["primary_document"]:
         fail(
@@ -341,7 +390,34 @@ def fetch_filing(client: EdgarClient, entry: dict[str, Any], cache_dir: Path = C
             f"corpus.json pins {entry['primary_document']!r}",
             EXIT_FAILURE,
         )
-    data = client.get_bytes(url)
+    where = f"{entry['accession']} {entry['primary_document']}"
+    data = strip_bot_protection_tag(client.get_bytes(url), where)
+    size = listed_size(index_data, entry["primary_document"])
+    if size is None:
+        fail(f"{where}: the filing index lists no size for the primary document", EXIT_FAILURE)
+    if len(data) != size:
+        fail(
+            f"{where}: {len(data)} bytes after removing the bot-protection tag, "
+            f"the filing index lists {size}",
+            EXIT_FAILURE,
+        )
+    return data
+
+
+def fetch_filing(client: EdgarClient, entry: dict[str, Any], cache_dir: Path = CACHE_DIR) -> Path:
+    """Return the cached, SHA-verified primary document of one corpus entry.
+
+    A cached file is used only if its SHA-256 equals ``corpus.json``'s (req 13). Otherwise
+    the filing index is fetched and its primary document must have the pinned filename
+    (req 11); the downloaded bytes, with EDGAR's bot-protection tag removed, must have
+    the index-listed size and the pinned SHA-256 (plan A21), or the process exits 1.
+    The stripped bytes are what is cached and ingested.
+    """
+    path = cache_path(entry, cache_dir)
+    if path.is_file() and sha256_bytes(path.read_bytes()) == entry["sha256"]:
+        return path
+
+    data = download_primary_document(client, entry)
     actual = sha256_bytes(data)
     if actual != entry["sha256"]:
         fail(

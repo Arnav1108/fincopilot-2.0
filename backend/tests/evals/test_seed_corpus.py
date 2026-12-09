@@ -180,8 +180,16 @@ ROWS = {
 CIKS = {"AAPL": 320193, "MSFT": 789019}
 
 
-def _edgar_handler(rows_by_ticker, ciks, tickers_field=None):
+def _htm_body(name):
+    return f"<html>{name}</html>".encode()
+
+
+def _edgar_handler(rows_by_ticker, ciks, tickers_field=None, inject=b""):
+    """Submissions JSON, new-shape filing indexes (listing each primary document's
+    true size) and documents; ``inject`` is appended to served documents as EDGAR's
+    CDN does."""
     by_cik = {cik: t for t, cik in ciks.items()}
+    primary_by_accession = {r[1]: r[4] for rows in rows_by_ticker.values() for r in rows}
 
     def handler(request):
         url = str(request.url)
@@ -192,11 +200,23 @@ def _edgar_handler(rows_by_ticker, ciks, tickers_field=None):
             if tickers_field is not None:
                 data["tickers"] = tickers_field
             return httpx.Response(200, json=data)
+        if url.endswith("-index.json"):
+            accession = url.rsplit("/", 1)[1].removesuffix("-index.json")
+            primary = primary_by_accession[accession]
+            return httpx.Response(200, json=_new_index("10-K", primary, len(_htm_body(primary))))
         if url.endswith(".htm"):
-            return httpx.Response(200, content=f"<html>{url.rsplit('/', 1)[1]}</html>".encode())
+            return httpx.Response(200, content=_htm_body(url.rsplit("/", 1)[1]) + inject)
         return httpx.Response(404)
 
     return handler
+
+
+def _new_index(form, primary, size):
+    """A trimmed filing index in EDGAR's current shape (plan A20)."""
+    return {"filingInfo": {"type": form}, "filingDocs": {"format-files": {"files": [
+        {"seq": 1, "type": form, "doc": primary, "size": size, "desc": form},
+        {"seq": 2, "type": "EX-31.1", "doc": "exhibit311.htm", "size": 10548, "desc": "EX-31.1"},
+    ]}}}
 
 
 def test_resolve_picks_first_10k_and_10q_in_array_order():
@@ -230,9 +250,18 @@ def test_resolve_downloads_primary_document_by_accession_path():
     seed_corpus.resolve_corpus(client, {"AAPL": 320193})
     assert client.requests == [
         "https://data.sec.gov/submissions/CIK0000320193.json",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/0000320193-24-000123-index.json",
         "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm",
+        "https://www.sec.gov/Archives/edgar/data/320193/000032019325000008/0000320193-25-000008-index.json",
         "https://www.sec.gov/Archives/edgar/data/320193/000032019325000008/aapl-20241228.htm",
     ]
+
+
+def test_resolve_pins_sha256_of_stripped_bytes():
+    """Plan A21: the pin is over the document without EDGAR's bot-protection tag."""
+    client, _ = _client(_edgar_handler(ROWS, CIKS, inject=BOT_TAG))
+    entries = seed_corpus.resolve_corpus(client, {"AAPL": 320193})
+    assert entries[0]["sha256"] == seed_corpus.sha256_bytes(_htm_body("aapl-20240928.htm"))
 
 
 def test_resolve_exits_1_when_form_missing(capsys):
@@ -376,8 +405,11 @@ ENTRY = {
 }
 INDEX = {"directory": {"item": [
     {"name": "R1.htm", "type": ""},
-    {"name": "aapl-20240928.htm", "type": "10-K"},
+    {"name": "aapl-20240928.htm", "type": "10-K", "size": str(len(BODY))},
 ]}}
+# The tag EDGAR's CDN appended to the AAPL 10-K on 2026-12-09 (plan A21), verbatim.
+BOT_TAG = (b'<script type="text/javascript"  src="/ak9-uWlctC/eFZI/hMGBCf/a9YuDVk4tNhbp6/'
+           b'UApRcXVcJg/a34A/UmkfViY"></script>')
 
 
 def _filing_handler(index=INDEX, body=BODY, index_status=200):
@@ -429,12 +461,89 @@ def test_primary_document_name_mismatch_exits_1_showing_both(tmp_path, capsys):
 
 
 def test_sha256_mismatch_exits_1_and_caches_nothing(tmp_path, capsys):
-    client, _ = _client(_filing_handler(body=b"different bytes"))
+    different = b"<html>apple 10-Q</html>"  # same length as BODY, so only the hash differs
+    assert len(different) == len(BODY)
+    client, _ = _client(_filing_handler(body=different))
     with pytest.raises(SystemExit) as exc:
         seed_corpus.fetch_filing(client, ENTRY, tmp_path)
     assert exc.value.code == 1
     assert "SHA-256" in capsys.readouterr().err
     assert not list(tmp_path.iterdir())
+
+
+# ── EDGAR bot-protection tag (plan A21) ────────────────────────────────────
+
+TAGGED_BODY = b"<html><body><p>apple 10-K</p>" + BOT_TAG + b"</body></html>"
+CLEAN_BODY = b"<html><body><p>apple 10-K</p></body></html>"
+CLEAN_ENTRY = {**ENTRY, "sha256": seed_corpus.sha256_bytes(CLEAN_BODY)}
+
+
+@pytest.mark.parametrize("index_shape", ["new", "old"])
+def test_tagged_document_is_stripped_size_and_hash_match_and_cached_stripped(tmp_path, index_shape):
+    index = (_new_index("10-K", "aapl-20240928.htm", len(CLEAN_BODY)) if index_shape == "new" else
+             {"directory": {"item": [{"name": "aapl-20240928.htm", "type": "10-K", "size": str(len(CLEAN_BODY))}]}})
+    client, _ = _client(_filing_handler(index=index, body=TAGGED_BODY))
+    path = seed_corpus.fetch_filing(client, CLEAN_ENTRY, tmp_path)
+    assert path.read_bytes() == CLEAN_BODY  # the stripped bytes are cached, hence ingested
+    assert seed_corpus.sha256_bytes(path.read_bytes()) == CLEAN_ENTRY["sha256"]
+
+
+def test_untagged_document_passes_unchanged(tmp_path):
+    client, _ = _client(_filing_handler(index=_new_index("10-K", "aapl-20240928.htm", len(CLEAN_BODY)),
+                                        body=CLEAN_BODY))
+    assert seed_corpus.fetch_filing(client, CLEAN_ENTRY, tmp_path).read_bytes() == CLEAN_BODY
+
+
+def test_two_bot_protection_tags_exit_1_and_cache_nothing(tmp_path, capsys):
+    body = b"<html><body><p>apple 10-K</p>" + BOT_TAG + BOT_TAG + b"</body></html>"
+    client, _ = _client(_filing_handler(index=_new_index("10-K", "aapl-20240928.htm", len(CLEAN_BODY)), body=body))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, CLEAN_ENTRY, tmp_path)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "2 EDGAR bot-protection script tags found, expected 0 or 1" in err and "0000320193-24-000123" in err
+    assert not list(tmp_path.iterdir())
+
+
+def test_size_mismatch_after_stripping_exits_1_and_caches_nothing(tmp_path, capsys):
+    client, _ = _client(_filing_handler(index=_new_index("10-K", "aapl-20240928.htm", len(CLEAN_BODY) + 1),
+                                        body=TAGGED_BODY))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, CLEAN_ENTRY, tmp_path)
+    assert exc.value.code == 1
+    assert f"{len(CLEAN_BODY)} bytes after removing the bot-protection tag, the filing index lists " \
+           f"{len(CLEAN_BODY) + 1}" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_missing_listed_size_exits_1(tmp_path, capsys):
+    index = {"directory": {"item": [{"name": "aapl-20240928.htm", "type": "10-K"}]}}
+    client, _ = _client(_filing_handler(index=index, body=CLEAN_BODY))
+    with pytest.raises(SystemExit) as exc:
+        seed_corpus.fetch_filing(client, CLEAN_ENTRY, tmp_path)
+    assert exc.value.code == 1
+    assert "lists no size" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("other", [
+    b"<script>alert(1)</script>",
+    b'<script type="text/javascript" src="https://cdn.example.com/a/b/c/d.js"></script>',
+    b'<script type="text/javascript"  src="/a/b"></script>',  # too few path segments
+    b'<script type="text/javascript"  src="/ak9-x/a/b/c" async></script>',  # extra attribute
+    b'<script type="text/javascript"  src="/ak9-x/a/b/c">var x;</script>',  # non-empty body
+])
+def test_other_script_tags_are_not_stripped(other):
+    data = b"<html><body>" + other + b"</body></html>"
+    assert seed_corpus.strip_bot_protection_tag(data, "x") == data
+
+
+def test_listed_size_reads_both_index_shapes():
+    assert seed_corpus.listed_size(_new_index("10-K", "a.htm", 123), "a.htm") == 123
+    wrapped = {"filingDocs": {"format-files": {"files": [{"file": {"type": "10-Q", "doc": "q.htm", "size": 7}}]}}}
+    assert seed_corpus.listed_size(wrapped, "q.htm") == 7
+    assert seed_corpus.listed_size({"directory": {"item": [{"name": "a.htm", "size": "42"}]}}, "a.htm") == 42
+    assert seed_corpus.listed_size(_new_index("10-K", "a.htm", 123), "other.htm") is None
+    assert seed_corpus.listed_size({"directory": {"item": [{"name": "a.htm", "size": ""}]}}, "a.htm") is None
 
 
 def test_no_primary_document_exits_1_naming_accession(tmp_path, capsys):
