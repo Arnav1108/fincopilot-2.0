@@ -172,7 +172,6 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
 
 # ── Config snapshot (spec reqs 74-79) ──────────────────────────────────────
 
-EMBEDDING_MODEL = "text-embedding-3-small"  # hard-coded in retrieval.py and ingestion.py
 REDACTED = "<redacted>"
 
 # Settings recorded verbatim (spec req 75).
@@ -366,6 +365,7 @@ async def config_snapshot(
 
     from app.config import settings
     from app.models.document import Document, DocumentChunk
+    from app.services.retrieval import _EMBEDDING_MODEL
 
     if runner not in RESULT_KINDS:
         raise ValueError(f"runner must be one of {RESULT_KINDS}, got {runner!r}")
@@ -383,7 +383,7 @@ async def config_snapshot(
         "langsmith_version": _package_version("langsmith"),
     }
     snapshot.update({name: getattr(settings, name) for name in RECORDED_SETTINGS})
-    snapshot["embedding_model"] = EMBEDDING_MODEL
+    snapshot["embedding_model"] = _EMBEDDING_MODEL
     for key in ("model", "judge_model"):
         if key in args:
             snapshot[key] = args[key]

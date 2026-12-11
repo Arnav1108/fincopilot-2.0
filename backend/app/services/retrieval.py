@@ -76,6 +76,17 @@ _tracing_enabled = langsmith.utils.tracing_is_enabled
 _EMBEDDING_MODEL = "text-embedding-3-small"
 
 
+async def _embed_query(query: str) -> list[float]:
+    """Embed one query: the only embedding call in retrieval (D12 injection point).
+
+    ``_retrieve`` looks this name up at call time, so ``evals.run_retrieval --offline``
+    can replace it with ``evals.fakes.fake_embed``.
+    """
+    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    response = await client.embeddings.create(model=_EMBEDDING_MODEL, input=[query])
+    return response.data[0].embedding
+
+
 class _RetrievalSpans:
     """Metadata-only LangSmith spans for one ``retrieve`` call.
 
@@ -314,12 +325,7 @@ class RetrievalService:
 
         spans.open("retrieval.embed", metadata={"model": _EMBEDDING_MODEL})
         t_stage = time.perf_counter()
-        client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-        response = await client.embeddings.create(
-            model="text-embedding-3-small",
-            input=[query],
-        )
-        query_vec: list[float] = response.data[0].embedding
+        query_vec: list[float] = await _embed_query(query)
         timings["embed"] = _elapsed_ms(t_stage)
         spans.close(
             "retrieval.embed",
