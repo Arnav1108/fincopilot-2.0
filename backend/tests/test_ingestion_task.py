@@ -8,6 +8,10 @@ import tiktoken
 from app.models.document import DocumentStatus
 from app.tasks.ingestion import _build_chunks, ingest_document
 
+# ingest_document(document_id, file_path, file_type, conversation_id)
+_FILE_TYPE = "pdf"
+_CONVERSATION_ID = str(uuid.uuid4())
+
 
 def _make_text(n_tokens: int) -> str:
     """Return a string that encodes to exactly n_tokens with cl100k_base."""
@@ -89,7 +93,7 @@ class TestIngestDocument:
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
 
         mock_db.add_all.assert_called_once()
         assert mock_doc.status == DocumentStatus.ready
@@ -101,7 +105,7 @@ class TestIngestDocument:
 
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader("")):
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
 
         mock_db.add_all.assert_not_called()
         assert mock_doc.status == DocumentStatus.failed
@@ -118,7 +122,7 @@ class TestIngestDocument:
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
-            ingest_document.apply(args=[doc_id, file_path])
+            ingest_document.apply(args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID])
 
         assert not os.path.exists(file_path)
 
@@ -132,6 +136,6 @@ class TestIngestDocument:
 
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", side_effect=Exception("corrupt pdf")):
-            ingest_document.apply(args=[doc_id, file_path])
+            ingest_document.apply(args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID])
 
         assert not os.path.exists(file_path)
