@@ -134,6 +134,7 @@ def _break(target, path, value=..., delete=False):
     ("answers", ("partial",), True, False, "partial is true"),
     ("retrieval", ("partial",), True, False, "partial is true"),
     ("retrieval", ("config", "smoke"), True, False, "config.smoke is True but --smoke is False"),
+    ("retrieval", ("config", "offline"), True, False, "config.offline is true: an offline run is never"),
     ("answers", ("kind",), "retrieval", False, "kind is 'retrieval', expected 'answers'"),
 ])
 def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete, fragment):
@@ -177,6 +178,41 @@ def test_unknown_schema_version_fails(tmp_path, capsys):
     retrieval["schema_version"] = 99
     assert _run(tmp_path, retrieval, _answers_output()) == 1
     assert "schema_version is 99, expected one of [1, 2]" in capsys.readouterr().out
+
+
+# ── --retrieval-only (plan A8, test X10) ───────────────────────────────────
+
+def _retrieval_only(tmp_path, retrieval, *extra):
+    r, _ = _files(tmp_path, retrieval, _answers_output())
+    return check_results.run(check_results.parse_args(["--retrieval-only", "--retrieval", str(r), *extra]))
+
+
+def test_retrieval_only_valid_file_exits_0(tmp_path, capsys):
+    assert _retrieval_only(tmp_path, _retrieval_output()) == 0
+    assert "retrieval.json passes every check" in capsys.readouterr().out
+
+
+def test_retrieval_only_offline_file_exits_1_with_one_failure(tmp_path, capsys):
+    retrieval = _retrieval_output(smoke=True)
+    retrieval["config"]["offline"] = True
+    assert _retrieval_only(tmp_path, retrieval, "--smoke") == 1
+    fails = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL ")]
+    assert fails == ["FAIL retrieval: config.offline is true: an offline run is never a smoke or baseline run "
+                     "(spec req 91d)"]
+
+
+def test_retrieval_only_with_answers_exits_2(tmp_path):
+    r, a = _files(tmp_path, _retrieval_output(), _answers_output())
+    with pytest.raises(SystemExit) as exc:
+        check_results.parse_args(["--retrieval-only", "--retrieval", str(r), "--answers", str(a)])
+    assert exc.value.code == 2
+
+
+def test_missing_answers_without_retrieval_only_exits_2(tmp_path):
+    r, _ = _files(tmp_path, _retrieval_output(), _answers_output())
+    with pytest.raises(SystemExit) as exc:
+        check_results.parse_args(["--retrieval", str(r)])
+    assert exc.value.code == 2
 
 
 def test_counts_are_not_treated_as_rates(tmp_path):

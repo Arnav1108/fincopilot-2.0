@@ -398,6 +398,38 @@ async def test_markdown_sections_in_order(session_factory, corpus, openai_mock, 
     assert not any(quote in md for quote in QUOTES.values())
 
 
+# ── --offline (spec reqs 91c, 91d) ─────────────────────────────────────────
+
+async def test_offline_run_uses_fake_embed_and_creates_no_openai_client(
+    session_factory, corpus, spy, tmp_path, capsys
+):
+    from app.services import retrieval
+
+    original = retrieval._embed_query
+    with patch("app.services.retrieval.openai.AsyncOpenAI",
+               side_effect=AssertionError("no openai client in offline mode")) as ctor:
+        code = await run_retrieval.run(_args(corpus, tmp_path, offline=True), session_factory=session_factory)
+    assert code == 0
+    ctor.assert_not_called()
+    assert retrieval._embed_query is original  # restored after the run
+    out = _only_json(tmp_path)
+    assert out["config"]["offline"] is True
+    assert len(spy) == 3 * 3
+    assert run_retrieval.OFFLINE_NOTICE in capsys.readouterr().out
+    assert run_retrieval.OFFLINE_NOTICE == "offline: fake embeddings and reranker; metrics are not meaningful"
+
+
+async def test_online_run_records_offline_false(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert _only_json(tmp_path)["config"]["offline"] is False
+    assert "offline:" not in capsys.readouterr().out
+
+
+def test_offline_flag_parses():
+    assert run_retrieval.parse_args(["--offline"]).offline is True
+    assert run_retrieval.parse_args([]).offline is False
+
+
 def test_missing_golden_exits_2(tmp_path):
     with pytest.raises(SystemExit) as exc:
         run_retrieval.load_golden(tmp_path / "nope.jsonl")

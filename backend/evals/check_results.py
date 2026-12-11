@@ -3,13 +3,15 @@
 Run from ``backend/`` as::
 
     python -m evals.check_results --retrieval PATH --answers PATH [--smoke] [--no-langsmith]
+    python -m evals.check_results --retrieval-only --retrieval PATH [--smoke]
 
 Spec req 79e plus plan A9: both runs complete, every key of spec reqs 48 and 72
 present, every non-null rate or score within [0, 1], a LangSmith URL unless
 ``--no-langsmith``, no ``partial`` run, ``config.smoke`` equal to ``--smoke``, and
-(plan A19) no errored answer example: ``summary.error_count`` must be 0.
-Exit 0 when every check passes, 1 when any fails (each one is printed), and 2 when a
-file is missing or unreadable.
+(plan A19) no errored answer example: ``summary.error_count`` must be 0, and (spec req
+91d) no ``config.offline`` run. ``--retrieval-only`` checks a retrieval file alone (plan
+A8). Exit 0 when every check passes, 1 when any fails (each one is printed), and 2 when a
+file is missing or unreadable or the arguments conflict.
 """
 from __future__ import annotations
 
@@ -125,6 +127,8 @@ def _common(c: Checker, data: dict[str, Any], kind: str, smoke: bool, config_key
         c.keys(config.get("explain"), EXPLAIN_KEYS, "config.explain")
         if config.get("smoke") is not smoke:
             c.add(f"config.smoke is {config.get('smoke')!r} but --smoke is {smoke}")
+        if config.get("offline") is True:
+            c.add("config.offline is true: an offline run is never a smoke or baseline run (spec req 91d)")
 
 
 def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
@@ -224,28 +228,47 @@ def load(path: Path) -> Any:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.check_results", description=__doc__.split("\n", 1)[0])
     parser.add_argument("--retrieval", type=Path, required=True, help="retrieval-*.json file")
-    parser.add_argument("--answers", type=Path, required=True, help="answers-*.json file")
-    parser.add_argument("--smoke", action="store_true", help="both files must be smoke runs")
+    parser.add_argument("--answers", type=Path, default=None,
+                        help="answers-*.json file (required unless --retrieval-only)")
+    parser.add_argument("--retrieval-only", action="store_true",
+                        help="check only the retrieval file; --answers must not be given (plan A8)")
+    parser.add_argument("--smoke", action="store_true", help="the files must be smoke runs")
     parser.add_argument("--no-langsmith", action="store_true", help="the answers run used --no-langsmith")
     return parser
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the CLI; conflicting or missing file arguments exit 2."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.retrieval_only and args.answers is not None:
+        parser.error("--answers cannot be combined with --retrieval-only")
+    if not args.retrieval_only and args.answers is None:
+        parser.error("the following arguments are required: --answers (or pass --retrieval-only)")
+    return args
+
+
 def run(args: argparse.Namespace) -> int:
-    retrieval, answers = load(args.retrieval), load(args.answers)
+    retrieval_only = bool(getattr(args, "retrieval_only", False))
+    if not retrieval_only and args.answers is None:
+        fail("--answers is required unless --retrieval-only is given")
+    retrieval = load(args.retrieval)
     problems = check_retrieval(retrieval, smoke=args.smoke)
-    problems += check_answers(answers, smoke=args.smoke, no_langsmith=args.no_langsmith)
+    if not retrieval_only:
+        problems += check_answers(load(args.answers), smoke=args.smoke, no_langsmith=args.no_langsmith)
     for problem in problems:
         print(f"FAIL {problem}")
     if problems:
         print(f"{len(problems)} check(s) failed")
         return EXIT_FAILURE
-    print(f"OK: {args.retrieval.name} and {args.answers.name} pass every check")
+    names = args.retrieval.name if retrieval_only else f"{args.retrieval.name} and {args.answers.name}"
+    print(f"OK: {names} pass{'es' if retrieval_only else ''} every check")
     return EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
     bootstrap()
-    return run(build_parser().parse_args(argv))
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":

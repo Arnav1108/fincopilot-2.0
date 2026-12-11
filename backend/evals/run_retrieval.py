@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -44,6 +45,7 @@ SCHEMA_VERSION = 2  # 2: k10 per question and headline_k10 (spec reqs 73, 89)
 RETRIES = 3
 RETRY_DELAY_S = 2.0
 _sleep = asyncio.sleep  # module-level so tests can skip the back-off
+OFFLINE_NOTICE = "offline: fake embeddings and reranker; metrics are not meaningful"
 
 HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
 HEADLINE_K10_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage")
@@ -364,10 +366,39 @@ def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ── Offline mode (spec reqs 91c, 91d) ──────────────────────────────────────
+
+@contextlib.contextmanager
+def offline_mode(enabled: bool):
+    """With ``--offline``, swap ``retrieval._embed_query`` for ``fake_embed`` for this run.
+
+    No ``openai`` client is created (req 91c). The fake reranker transport joins in S5
+    (plan A6). The original function is restored afterwards.
+    """
+    if not enabled:
+        yield
+        return
+    from app.services import retrieval
+    from evals.fakes import fake_embed
+
+    original = retrieval._embed_query
+    retrieval._embed_query = fake_embed
+    print(OFFLINE_NOTICE)
+    try:
+        yield
+    finally:
+        retrieval._embed_query = original
+
+
 # ── Golden mode ────────────────────────────────────────────────────────────
 
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     """Run the retrieval eval (golden or replay mode) and write the results. Returns the exit code."""
+    with offline_mode(bool(getattr(args, "offline", False))):
+        return await _run(args, session_factory=session_factory)
+
+
+async def _run(args: argparse.Namespace, *, session_factory: Any) -> int:
     manifest = load_manifest(args.manifest)
     golden = load_golden(args.golden)
     replay = load_replay(args.replay, golden) if args.replay else None
@@ -643,6 +674,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
     parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
+    parser.add_argument("--offline", action="store_true",
+                        help="fake embeddings, no network (D12); the file is marked offline and never "
+                             "counts as a smoke or baseline run")
     return parser
 
 

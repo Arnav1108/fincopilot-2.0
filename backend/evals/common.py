@@ -388,6 +388,7 @@ async def config_snapshot(
         if key in args:
             snapshot[key] = args[key]
     snapshot["smoke"] = bool(args.get("smoke", False))
+    snapshot["offline"] = bool(args.get("offline", False))  # spec reqs 81 (S1), 91d
     if runner == "answers":
         snapshot["live_tools"] = bool(args.get("live_tools", False))
         snapshot["stubbed_tools"] = sorted(args.get("stubbed_tools") or [])
