@@ -150,6 +150,9 @@ Headless agent, live-data tools stubbed, judge `gpt-4o`, `--concurrency 2`, n = 
 | retrieval_empty_rate | 0.000 |
 | retrieval_hit_rate | 0.615 |
 
+- figure_match 0.700 was scored under the pre-A25 rule (implicit scales for any number without a scale word).
+- figure_match re-scored offline (A25): 0.700 (was 0.700). Per-question flips: none (0 of 40 examples with key figures). Source: this run's answers file with `golden/v1.jsonl` (SHA-256 matches the run's `golden_sha256`); the pre-change recompute reproduced every recorded score. `figure_recall` was not re-scored. See `rag-eval-harness-plan.md` A25.
+
 ### Counters
 
 | counter | run 1 |
