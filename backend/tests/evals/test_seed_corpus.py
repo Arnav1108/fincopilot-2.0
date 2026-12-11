@@ -12,13 +12,13 @@ from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.user import User
 
 from evals import seed_corpus
 from evals.seed_corpus import EdgarClient
+from tests._db import TEST_DATABASE_URL
 
 UA = "FinCopilot Research Tool test@example.invalid"
 
@@ -324,7 +324,7 @@ def test_production_refused(seed_env, monkeypatch, capsys):
     assert "production" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("db", ["fincopilot_test"])
+@pytest.mark.parametrize("db", ["fincopilot_test", "fincopilot_test_mig", "fincopilot_test_p1"])
 def test_test_database_refused(seed_env, monkeypatch, db):
     monkeypatch.setattr(seed_env, "DATABASE_URL", f"postgresql+asyncpg://u:p@localhost:5432/{db}")
     with pytest.raises(SystemExit) as exc:
@@ -594,8 +594,7 @@ def test_committed_corpus_json_is_valid():
 
 # ── ingestion and manifest (tests 16-18; DB-backed against fincopilot_test) ─
 
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-TEST_URL = f"{_base}/fincopilot_test"
+TEST_URL = TEST_DATABASE_URL
 SYNC_TEST_URL = TEST_URL.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
 
 

@@ -21,9 +21,9 @@ from app.models.document import Document, DocumentChunk, DocumentStatus, Documen
 from app.models.user import User
 from app.services import retrieval
 from app.services.retrieval import RetrievalService, RetrievalTrace, retrieval_service
+from tests._db import TEST_DATABASE_URL
 
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-_TEST_DB_URL = f"{_base}/fincopilot_test"
+_TEST_DB_URL = TEST_DATABASE_URL
 
 TIMING_KEYS = {"embed", "vector", "fts", "merge", "rerank", "total"}
 

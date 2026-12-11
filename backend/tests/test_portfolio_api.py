@@ -13,15 +13,14 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.config import settings
 from app.models.portfolio import Portfolio, PortfolioHolding
 from app.models.user import User
+from tests._db import TEST_DATABASE_URL
 
 # Independent session factory for cross-user test data — same DB as conftest
 # (fincopilot_test), but a separate engine so it doesn't share the fixture-
 # scoped connection that causes "Future attached to a different loop" errors.
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-_TEST_DB_URL = f"{_base}/fincopilot_test"
+_TEST_DB_URL = TEST_DATABASE_URL
 _test_engine = create_async_engine(_TEST_DB_URL, echo=False, poolclass=NullPool)
 _IsolatedSession = async_sessionmaker(
     _test_engine, class_=AsyncSession, expire_on_commit=False

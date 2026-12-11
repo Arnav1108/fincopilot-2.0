@@ -28,6 +28,7 @@ from app.tools import TOOL_REGISTRY
 from app.tools.base import ToolUpstreamError
 from evals import common, run_answers
 from evals.evaluators import FAITHFULNESS_PROMPT, router_override_predicate
+from tests._db import TEST_DATABASE_URL
 
 # ── Router parity, crafted strings (test 24, part; plan A5) ────────────────
 # Substring matching makes "target"/"budget" contain "get" and "second"/"sector"/
@@ -323,8 +324,7 @@ async def test_live_tools_keeps_live_data_tools(db, tmp_path):
 
 # ── Headless run, per-example record (test 27, record fields) ──────────────
 
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-TEST_URL = f"{_base}/fincopilot_test"
+TEST_URL = TEST_DATABASE_URL
 AAPL_K = "AAPL_10-K_2024-09-28.htm"
 SALES_QUOTE = "Total net sales were 391,035 million for the fiscal year ended September 28, 2024"
 ANSWER = "Apple's total net sales were $391.0 billion [1]. See also [4]."

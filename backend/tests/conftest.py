@@ -11,18 +11,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.api.auth import clerk_auth
-from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.user import User
+from tests._db import TEST_DATABASE_NAME, TEST_DATABASE_URL, check_test_db_name, ensure_test_database
 
 # asyncpg has known issues with Windows ProactorEventLoop; SelectorEventLoop works.
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-# Replace only the DB name (last path segment) to avoid hitting the username.
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-TEST_DATABASE_URL = f"{_base}/fincopilot_test"
+# Per-worktree test DB (model-migration spec D5): TEST_DATABASE_NAME, default
+# fincopilot_test. The name is checked here, before any engine is built, and again
+# in ensure_test_database() before any CREATE; the schema DROP below never runs
+# against a refused name.
+try:
+    check_test_db_name(TEST_DATABASE_NAME)
+except ValueError as exc:
+    pytest.exit(str(exc), returncode=2)
 
 # NullPool: never reuse connections across tests — eliminates "Future attached to
 # a different loop" errors that arise when asyncpg protocol Futures from the session
@@ -35,6 +40,7 @@ _TestSession = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
 async def setup_test_db():
+    await ensure_test_database(TEST_DATABASE_NAME)
     async with _engine.begin() as conn:
         await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
         await conn.execute(text("CREATE SCHEMA public"))

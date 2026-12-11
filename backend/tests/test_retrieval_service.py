@@ -8,14 +8,13 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 from app.services.retrieval import retrieval_service
+from tests._db import TEST_DATABASE_URL
 
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-_TEST_DB_URL = f"{_base}/fincopilot_test"
+_TEST_DB_URL = TEST_DATABASE_URL
 
 
 @asynccontextmanager
