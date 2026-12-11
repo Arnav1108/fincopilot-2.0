@@ -270,15 +270,15 @@ def ingest_document(
         chunk_dicts = _build_chunks(full_text, pages)
         log.info("chunking_complete", chunk_count=len(chunk_dicts))
 
-        # 5. Embed chunks in batches of 500 to stay within OpenAI token limits
-        BATCH_SIZE = 200
+        # 5. Embed chunks in batches (EMBEDDING_BATCH_SIZE) to stay within token limits
+        BATCH_SIZE = settings.EMBEDDING_BATCH_SIZE
         all_embeddings = []
-        client = openai.OpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.OpenAI(**settings.embedding_client_kwargs())
         try:
             for i in range(0, len(chunk_dicts), BATCH_SIZE):
                 batch = chunk_dicts[i:i + BATCH_SIZE]
                 response = client.embeddings.create(
-                    model="text-embedding-3-small",
+                    model=settings.EMBEDDING_MODEL_ID,
                     input=[c["content"] for c in batch],
                 )
                 all_embeddings.extend([e.embedding for e in response.data])

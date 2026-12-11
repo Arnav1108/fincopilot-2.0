@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -172,6 +173,17 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
 
 # ── Config snapshot (spec reqs 74-79) ──────────────────────────────────────
 
+DEFAULT_EMBEDDING_HOST = "api.openai.com"
+
+
+def embedding_base_url_host(base_url: str) -> str:
+    """The host of ``EMBEDDING_BASE_URL`` only, never the full URL (it could carry a
+    path or credentials); the SDK default host when it is empty (plan S1-6)."""
+    if not base_url:
+        return DEFAULT_EMBEDDING_HOST
+    parts = urlsplit(base_url if "//" in base_url else f"//{base_url}")
+    return parts.hostname or DEFAULT_EMBEDDING_HOST
+
 REDACTED = "<redacted>"
 
 # Settings recorded verbatim (spec req 75).
@@ -207,6 +219,7 @@ SECRET_SETTINGS = (
     "TAVILY_API_KEY",
     "BRAVE_SEARCH_API_KEY",
     "SERPER_API_KEY",
+    "EMBEDDING_API_KEY",
 )
 
 HNSW_INDEX_NAMES = ("ix_document_chunks_embedding_hnsw", "ix_document_chunks_embedding")
@@ -365,7 +378,6 @@ async def config_snapshot(
 
     from app.config import settings
     from app.models.document import Document, DocumentChunk
-    from app.services.retrieval import _EMBEDDING_MODEL
 
     if runner not in RESULT_KINDS:
         raise ValueError(f"runner must be one of {RESULT_KINDS}, got {runner!r}")
@@ -383,7 +395,9 @@ async def config_snapshot(
         "langsmith_version": _package_version("langsmith"),
     }
     snapshot.update({name: getattr(settings, name) for name in RECORDED_SETTINGS})
-    snapshot["embedding_model"] = _EMBEDDING_MODEL
+    snapshot["embedding_model"] = settings.EMBEDDING_MODEL_ID
+    snapshot["embedding_base_url_host"] = embedding_base_url_host(settings.EMBEDDING_BASE_URL)
+    snapshot["EMBEDDING_BATCH_SIZE"] = settings.EMBEDDING_BATCH_SIZE
     for key in ("model", "judge_model"):
         if key in args:
             snapshot[key] = args[key]

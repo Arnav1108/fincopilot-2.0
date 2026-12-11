@@ -506,14 +506,29 @@ def test_recorded_settings_cover_every_step():
     assert "EVALUATOR_MODEL" not in common.RECORDED_SETTINGS
 
 
-async def test_config_snapshot_embedding_model_comes_from_retrieval(db, test_user, tmp_path, monkeypatch):
-    # Req 48: the model string is defined once, as retrieval._EMBEDDING_MODEL.
-    from app.services import retrieval
-
-    assert not hasattr(common, "EMBEDDING_MODEL")
-    monkeypatch.setattr(retrieval, "_EMBEDDING_MODEL", "embedding-model-sentinel")
+async def test_config_snapshot_embedding_settings(db, test_user, tmp_path, monkeypatch, secret_settings):
+    # Plan S1-6 / A22: the model id is the setting; only the base URL's host is recorded.
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL_ID", "openai/text-embedding-3-small")
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://user:pw@models.example.ai/inference?tok=1")
+    monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 80)
     _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
     snap = await common.config_snapshot(
         db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
     )
-    assert snap["embedding_model"] == "embedding-model-sentinel"
+    assert snap["embedding_model"] == "openai/text-embedding-3-small"
+    assert snap["embedding_base_url_host"] == "models.example.ai"
+    assert snap["EMBEDDING_BATCH_SIZE"] == 80
+    text = json.dumps(snap)
+    assert "inference" not in text and "user:pw" not in text and "tok=1" not in text
+    assert "EMBEDDING_API_KEY" in common.SECRET_SETTINGS
+    assert secret_settings["EMBEDDING_API_KEY"] not in text
+
+
+@pytest.mark.parametrize("url, host", [
+    ("", "api.openai.com"),
+    ("https://models.example.ai/inference", "models.example.ai"),
+    ("http://127.0.0.1:8080/v1", "127.0.0.1"),
+    ("models.example.ai/inference", "models.example.ai"),
+])
+def test_embedding_base_url_host(url, host):
+    assert common.embedding_base_url_host(url) == host

@@ -430,7 +430,7 @@ async def test_spans_parent_and_five_children_metadata_only(db, test_user):
     }
 
     outputs = {r["name"]: r["outputs"] for r in updated}
-    assert outputs["retrieval.embed"]["model"] == "text-embedding-3-small"
+    assert outputs["retrieval.embed"]["model"] == settings.EMBEDDING_MODEL_ID == "text-embedding-3-small"
     assert outputs["retrieval.embed"]["dims"] == 1536
     assert outputs["retrieval.vector_search"]["count"] == 6
     assert outputs["retrieval.fts"]["count"] == 3 and outputs["retrieval.fts"]["fts_error"] is None

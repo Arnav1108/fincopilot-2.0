@@ -73,17 +73,15 @@ def _elapsed_ms(start: float) -> float:
 _trace = langsmith.trace
 _tracing_enabled = langsmith.utils.tracing_is_enabled
 
-_EMBEDDING_MODEL = "text-embedding-3-small"
-
-
 async def _embed_query(query: str) -> list[float]:
     """Embed one query: the only embedding call in retrieval (D12 injection point).
 
     ``_retrieve`` looks this name up at call time, so ``evals.run_retrieval --offline``
-    can replace it with ``evals.fakes.fake_embed``.
+    can replace it with ``evals.fakes.fake_embed``. Endpoint, key and model come from
+    the ``EMBEDDING_*`` settings, read at call time (req 48 as amended by plan A22).
     """
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-    response = await client.embeddings.create(model=_EMBEDDING_MODEL, input=[query])
+    client = openai.AsyncOpenAI(**settings.embedding_client_kwargs())
+    response = await client.embeddings.create(model=settings.EMBEDDING_MODEL_ID, input=[query])
     return response.data[0].embedding
 
 
@@ -323,13 +321,14 @@ class RetrievalService:
             doc_ids_filter_count=len(doc_ids) if doc_ids else 0,
         )
 
-        spans.open("retrieval.embed", metadata={"model": _EMBEDDING_MODEL})
+        embedding_model = settings.EMBEDDING_MODEL_ID
+        spans.open("retrieval.embed", metadata={"model": embedding_model})
         t_stage = time.perf_counter()
         query_vec: list[float] = await _embed_query(query)
         timings["embed"] = _elapsed_ms(t_stage)
         spans.close(
             "retrieval.embed",
-            lambda: {"model": _EMBEDDING_MODEL, "dims": len(query_vec), "latency_ms": timings["embed"]},
+            lambda: {"model": embedding_model, "dims": len(query_vec), "latency_ms": timings["embed"]},
         )
 
         # Fetch extra candidates so the reranker has a pool to work with.

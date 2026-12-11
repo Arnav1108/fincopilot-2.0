@@ -196,3 +196,28 @@ class TestIngestDocument:
 
         assert mock_doc.status == DocumentStatus.failed
         assert not os.path.exists(file_path)
+
+    def test_embedding_batch_size_setting(self, monkeypatch):
+        # Plan S1-6 (X11): 450 chunks in batches of EMBEDDING_BATCH_SIZE=80 -> 6 calls.
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 80)
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = self._mock_db(doc_id)
+        chunks = [{"chunk_index": i, "content": f"chunk {i}", "page_numbers": [0]} for i in range(450)]
+        client = MagicMock()
+        client.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+            data=[MagicMock(embedding=[0.1] * 1536) for _ in input]
+        )
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+             patch("app.tasks.ingestion._build_chunks", return_value=chunks), \
+             patch("app.tasks.ingestion.time.sleep"), \
+             patch("app.tasks.ingestion.openai.OpenAI", return_value=client):
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
+
+        sizes = [len(call.kwargs["input"]) for call in client.embeddings.create.call_args_list]
+        assert sizes == [80, 80, 80, 80, 80, 50]
+        assert mock_doc.status == DocumentStatus.ready and mock_doc.chunk_count == 450

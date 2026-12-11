@@ -67,6 +67,20 @@ class Settings(BaseSettings):
     # 1GB container that OOM-kills uvicorn, so it's off by default; retrieval falls
     # back to hybrid (vector + BM25) ranking. Re-enable once the container has RAM.
     RERANK_ENABLED: bool = False
+    # Embedding endpoint (used by query retrieval and ingestion only; the chat models
+    # always use OPENAI_API_KEY and the SDK default endpoint). Defaults reproduce the
+    # behaviour before these settings existed.
+    EMBEDDING_BASE_URL: str = ""  # empty: the SDK default, api.openai.com
+    EMBEDDING_API_KEY: str = ""  # empty: OPENAI_API_KEY
+    EMBEDDING_MODEL_ID: str = "text-embedding-3-small"
+    EMBEDDING_BATCH_SIZE: int = 200
+
+    def embedding_client_kwargs(self) -> dict[str, str]:
+        """Constructor kwargs for the embedding ``OpenAI``/``AsyncOpenAI`` client."""
+        kwargs = {"api_key": self.EMBEDDING_API_KEY or self.OPENAI_API_KEY}
+        if self.EMBEDDING_BASE_URL:
+            kwargs["base_url"] = self.EMBEDDING_BASE_URL
+        return kwargs
 
     @field_validator("ALLOWED_ORIGINS", mode="before")
     @classmethod

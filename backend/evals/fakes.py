@@ -10,7 +10,7 @@ import hashlib
 import math
 import re
 
-FAKE_EMBED_DIMS = 1536  # text-embedding-3-small's width, so pgvector columns accept it
+FAKE_EMBED_DIMS = 1536  # the stored embedding width, so pgvector columns accept it
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
