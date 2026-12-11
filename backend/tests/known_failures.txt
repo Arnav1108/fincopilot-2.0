@@ -7,16 +7,6 @@ tests/test_agent_stream.py::test_ingest_path_sse
 tests/test_agent_stream.py::test_router_emits_node_update
 tests/test_agent_stream.py::test_synthesizer_emits_tokens
 tests/test_agent_stream.py::test_synthesizer_empty_chunks_no_tokens
-tests/test_document_status_stream.py::TestPublishStatus::test_publish_error_does_not_raise
-tests/test_document_status_stream.py::TestPublishStatus::test_publish_failed_no_text
-tests/test_document_status_stream.py::TestPublishStatus::test_publish_processing
-tests/test_document_status_stream.py::TestPublishStatus::test_publish_ready
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_404_other_user
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_already_failed
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_already_ready
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_ping
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_processing_to_ready
-tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_timeout
 # app defect, see S0-1 commit: ingest_document deletes the temp file only when retries >= max_retries
 tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted
 tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted_on_failure
