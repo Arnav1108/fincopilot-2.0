@@ -236,6 +236,9 @@ def ingest_document(
 
     start_time = time.monotonic()
     db = _SessionLocal()
+    # The uploaded temp file is deleted on every exit (success, non-retryable
+    # failure, final retry) except when a retry is scheduled, which re-reads it.
+    should_delete = True
 
     try:
         # 1. Fetch document and set processing
@@ -336,6 +339,7 @@ def ingest_document(
         )
 
     except Retry:
+        should_delete = False
         raise
 
     except Exception as exc:
@@ -354,6 +358,10 @@ def ingest_document(
 
     finally:
         db.close()
-        # Only delete the temp file if we're not going to retry
-        if os.path.exists(file_path) and self.request.retries >= self.max_retries:
-            os.remove(file_path)
+        if should_delete:
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warning("temp_file_cleanup_failed", file_path=file_path, error=str(exc))

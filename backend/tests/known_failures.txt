@@ -7,9 +7,6 @@ tests/test_agent_stream.py::test_ingest_path_sse
 tests/test_agent_stream.py::test_router_emits_node_update
 tests/test_agent_stream.py::test_synthesizer_emits_tokens
 tests/test_agent_stream.py::test_synthesizer_empty_chunks_no_tokens
-# app defect, see S0-1 commit: ingest_document deletes the temp file only when retries >= max_retries
-tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted
-tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted_on_failure
 tests/test_memories_api.py::test_delete_memories_does_not_affect_other_user
 tests/test_memories_api.py::test_get_memories_user_isolation
 tests/tools/test_document_finder.py::test_ingestion_timeout_returns_failed
