@@ -270,7 +270,39 @@ Deadline: production on gpt-6-luna **by 2027-01-07** (proposed; one week of buff
   5. R7 tests
   6. R9 pin
 
-## Ambiguities (need your decision)
+## Decisions 2026-12-12
+These were made at spec review. Where they conflict with the requirements above, they win.
+
+### Your explicit decisions
+- **D1 (A2). The server chooses the model.** The backend ignores the client's `model` form field and always uses the per-step settings. When a client sends a `model` value, log `client_model_ignored` at DEBUG. Removing the field from the frontend goes on the backlog; there is no frontend change now. (R6 option (a).)
+- **D2 (A3). Temperature is a per-step setting.** Each step gets a `<STEP>_TEMPERATURE: float | None` setting, default unset, which means `temperature` is not sent. If it is set, it is sent. This replaces R4's "remove `temperature`", and R7.4 changes from "never sent" to "not sent while unset". Chart extraction uses `SYNTHESIZER_TEMPERATURE`.
+- **D3. Startup validation of token caps.** Any step whose output-token cap (`max_completion_tokens`) is below 256 must have effort `none`. Otherwise startup fails with a clear message naming the setting, its value, the cap and the reason (reasoning tokens count against the cap). Today that covers the router (10) and title (30). The tool selector (300) and memory extraction (300) are exempt. This has a test. It replaces A11.
+- **D4 (A6).** `JUDGE_REASONING_EFFORT` defaults to `low`.
+- **D5 (A15). conftest creates the test DB.** `tests/conftest.py` creates the per-worktree test database if it is missing, by connecting to the `postgres` maintenance DB. Only names matching `^fincopilot_test(_[a-z0-9]+)?$` are allowed. Anything else, including `fincopilot`, is refused before any DROP or CREATE.
+- **D6 (A16). The smoke run uses a copy.** It runs against `fincopilot_mig_eval`, copied from `fincopilot` with `pg_dump | pg_restore` through `docker exec` (the same pattern as Phase 1 S2-3). An `EndsWith('/fincopilot_mig_eval')` guard on `DATABASE_URL` runs before every command. Nothing ever runs against `fincopilot` itself.
+- **D7 (A18). Two deploy phases, deadline 2027-01-07.** If the Railway service is paused on that date, the deploy happens before it resumes.
+- **D8 (R2).** `SYNTHESIZER_REASONING_EFFORT` defaults to `none`.
+
+### Recommendations you accepted (D9)
+- **A1.** No price conflict found on 2026-12-12; the figures in §Price stand. They are re-read before the cost estimate at the live-smoke stop.
+- **A4.** Keep JSON mode (`json_object`). Strict `json_schema` is a follow-up.
+- **A5.** Keep the `system` role.
+- **A7.** 8 model/effort pairs (router, planner, tool selector, synthesizer, judge, summary, memory extraction, title). Chart extraction shares the synthesizer's settings. Delete the dead `EVALUATOR_MODEL`.
+- **A8.** Delete the `model` field from the dead `ChatRequest` schema (`schemas/chat.py:11`). The class stays.
+- **A9.** Pin `openai>=3.66,<4` in `backend/pyproject.toml`.
+- **A10.** The LangChain mapping does not apply. Nothing changes.
+- **A11.** Superseded by D3.
+- **A12.** The root `tests/` and `requirements.txt` stay untouched.
+- **A13.** The new settings are recorded in the eval config snapshot but are not required keys in `check_results`.
+- **A14.** `TEST_DATABASE_URL` and the name check live in a new `backend/tests/_db.py`. `conftest.py` and the 7 other test files import from it.
+- **A16 / `--model`.** Because of D1, `run_answers --model` and `--judge-model` set the settings for the eval process (`settings.SYNTHESIZER_MODEL` and `settings.JUDGE_MODEL`) before the graph runs. Their defaults are the current settings. The recorded `model` and `judge_model` keys stay.
+- **A17.** No second smoke run on `gpt-5.4-mini`. The rollback is covered by the mocked env-swap tests only. The risk stays listed under Rollback.
+- **Backlog notes (no code now):**
+  - The frontend stops sending `model`.
+  - Move to strict `json_schema`.
+  - Try synthesizer effort `low` with a full answers run.
+
+## Ambiguities (resolved, see Decisions 2026-12-12)
 - **A1. Price conflict not found.** Both pages show $0.10 / $0.01 / $0.50 (Standard, short context) on 2026-12-12. Which conflict did you see? It may have been cache writes ($0.125, model page only), the long-context or Batch rows, or the page changed since.
 - **A2. Client `model` field (R6).** Ignore it (recommended), allowlist it, or remove it? If ignored, should `run_answers --model` keep working by setting the synthesizer model for the eval process, or be removed in favour of `SYNTHESIZER_MODEL=... python -m evals.run_answers`?
 - **A3. Dropping temperature.** The docs don't confirm gpt-6-luna accepts `temperature`, so it is dropped everywhere, including the temperature-0 judges and router. Acceptable? The alternative is per-step `*_TEMPERATURE` settings, default unset (more scope).
