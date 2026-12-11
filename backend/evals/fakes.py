@@ -11,27 +11,23 @@ import math
 import re
 
 FAKE_EMBED_DIMS = 1536  # text-embedding-3-small's width, so pgvector columns accept it
-_HASHES_PER_TOKEN = 4
-_TOKEN_RE = re.compile(r"\w+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _fake_vector(text: str) -> list[float]:
-    """Signed feature hashing of lower-cased word tokens, L2-normalised.
+    """Spec req 91a: lower-cased ``[a-z0-9]+`` tokens, each hashed (SHA-256, first
+    4 bytes mod 1536) into a count vector, L2-normalised; all-zero maps to e0.
 
-    Texts that share tokens share coordinates, so their cosine is higher than for
-    texts that share none. sha256 keeps it stable across processes (unlike ``hash``).
+    Texts that share tokens share coordinates, so their cosine is higher.
     """
     vec = [0.0] * FAKE_EMBED_DIMS
-    tokens = _TOKEN_RE.findall(text.lower()) or [""]
-    for token in tokens:
+    for token in _TOKEN_RE.findall(text.lower()):
         digest = hashlib.sha256(token.encode("utf-8")).digest()
-        for i in range(_HASHES_PER_TOKEN):
-            chunk = digest[4 * i : 4 * i + 4]
-            index = int.from_bytes(chunk[:3], "big") % FAKE_EMBED_DIMS
-            vec[index] += 1.0 if chunk[3] & 1 else -1.0
+        vec[int.from_bytes(digest[:4], "big") % FAKE_EMBED_DIMS] += 1.0
     norm = math.sqrt(sum(v * v for v in vec))
-    if norm == 0.0:  # every hash cancelled out; fall back to a fixed unit vector
-        vec[0], norm = 1.0, 1.0
+    if norm == 0.0:
+        vec[0] = 1.0
+        return vec
     return [v / norm for v in vec]
 
 

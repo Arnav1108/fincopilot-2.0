@@ -49,7 +49,7 @@ _TestSession = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit
 
 # ── Outbound network guard (D12, req 91e) ──────────────────────────────────
 # Allows loopback (127.0.0.0/8, ::1, "localhost") and AF_UNIX only. Anything
-# else raises RuntimeError("network access blocked (D12): <host>"). Wraps every
+# else raises RuntimeError("network access blocked in tests (D12): <host>") (req 91e). Wraps every
 # connect and resolve path, including asyncio's and Windows Proactor's ConnectEx,
 # which bypasses socket.socket.connect.
 
@@ -75,7 +75,7 @@ def _check_address(address, family=None) -> None:
         return
     host = address[0] if isinstance(address, tuple) and address else address
     if not _host_allowed(host):
-        raise RuntimeError(f"network access blocked (D12): {host}")
+        raise RuntimeError(f"network access blocked in tests (D12): {host}")
 
 
 def _install_network_guard():
@@ -106,12 +106,12 @@ def _install_network_guard():
 
     def getaddrinfo(host, *args, **kwargs):
         if not _host_allowed(host):
-            raise RuntimeError(f"network access blocked (D12): {host}")
+            raise RuntimeError(f"network access blocked in tests (D12): {host}")
         return orig_getaddrinfo(host, *args, **kwargs)
 
     async def create_connection(self, protocol_factory, host=None, port=None, *args, **kwargs):
         if not _host_allowed(host):
-            raise RuntimeError(f"network access blocked (D12): {host}")
+            raise RuntimeError(f"network access blocked in tests (D12): {host}")
         return await orig_create_connection(self, protocol_factory, host, port, *args, **kwargs)
 
     def wrap_sock_connect(cls):

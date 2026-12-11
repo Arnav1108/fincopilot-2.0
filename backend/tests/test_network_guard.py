@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-BLOCKED = r"network access blocked \(D12\)"
+BLOCKED = r"network access blocked in tests \(D12\)"
 win32_only = pytest.mark.skipif(sys.platform != "win32", reason="Proactor loop is win32 only")
 
 
