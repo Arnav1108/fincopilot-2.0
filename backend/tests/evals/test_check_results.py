@@ -21,24 +21,33 @@ def _config(*, smoke=False, answers=False):
     return config
 
 
-def _retrieval_output(smoke=False):
+def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
+    """A file as run_retrieval writes it; ``schema_version=1`` drops the S1 keys (Phase 0 shape)."""
     a, b, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     doc = uuid.uuid4()
     sets = [{a}, {b}]
     results = [MagicMock(chunk_id=cid, document_id=doc, similarity_score=0.8) for cid in (a, other, b)]
     trace = MagicMock(vector=[MagicMock(chunk_id=c) for c in (a, other, b)], fts=[MagicMock(chunk_id=a)],
-                      merged=[MagicMock(chunk_id=c) for c in (a, other, b)], candidate_k=150)
+                      merged=[MagicMock(chunk_id=c) for c in (a, other, b)], candidate_k=150,
+                      timings_ms={"embed": 1.0, "vector": 2.0, "total": 5.0})
     records = [{
         "id": "q001", "category": "cross_company", "error": None,
         "k5": run_retrieval.score_k5(results, sets, [doc, doc]),
+        "k10": run_retrieval.score_k10(results, trace, sets),
         "k50": run_retrieval.score_k50(results, trace, sets, 30),
     }]
     overall, by_category = run_retrieval.summarise(records)
+    summary = {"n_answerable": 1, "n_errors": 0, "complete": True, "headline_k5": overall["headline_k5"],
+               "headline_k10": overall["headline_k10"], "diagnostic_k50": overall["diagnostic_k50"]}
+    if schema_version == 1:
+        del summary["headline_k10"]
+        for record in records:
+            del record["k10"]
+        for section in by_category.values():
+            del section["headline_k10"]
     return {
-        "kind": "retrieval", "schema_version": 1, "run_id": str(uuid.uuid4()), "mode": "golden",
-        "config": _config(smoke=smoke), "duration_s": 1.0,
-        "summary": {"n_answerable": 1, "n_errors": 0, "complete": True,
-                    "headline_k5": overall["headline_k5"], "diagnostic_k50": overall["diagnostic_k50"]},
+        "kind": "retrieval", "schema_version": schema_version, "run_id": str(uuid.uuid4()), "mode": "golden",
+        "config": _config(smoke=smoke), "duration_s": 1.0, "summary": summary,
         "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
     }
 
@@ -136,6 +145,38 @@ def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete,
     assert _run(tmp_path, retrieval, answers) == 1
     out = capsys.readouterr().out
     assert f"FAIL {which}: " in out and fragment in out
+
+
+def test_schema_1_and_schema_2_files_pass_against_their_own_version(tmp_path):
+    # Spec req 89: Phase 0 files (schema 1, no k10) still pass; the runner now writes 2.
+    assert run_retrieval.SCHEMA_VERSION == 2
+    assert _run(tmp_path, _retrieval_output(schema_version=1), _answers_output()) == 0
+    assert _run(tmp_path, _retrieval_output(schema_version=2), _answers_output()) == 0
+
+
+@pytest.mark.parametrize("path, fragment", [
+    (("summary", "headline_k10"), "missing key summary.headline_k10"),
+    (("by_category", "cross_company", "headline_k10"), "missing key by_category.cross_company.headline_k10"),
+    (("summary", "headline_k10", "ndcg"), "missing key summary.headline_k10.ndcg"),
+    (("questions", 0, "k10"), "missing key questions[0].k10"),
+    (("questions", 0, "k10", "timings_ms"), "missing key questions[0].k10.timings_ms"),
+])
+def test_schema_2_file_without_k10_keys_fails(tmp_path, capsys, path, fragment):
+    assert _run(tmp_path, _break(_retrieval_output(), path, delete=True), _answers_output()) == 1
+    assert fragment in capsys.readouterr().out
+
+
+def test_schema_2_k10_rates_are_checked(tmp_path, capsys):
+    retrieval = _break(_retrieval_output(), ("summary", "headline_k10", "ndcg"), 1.5)
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert "summary.headline_k10.ndcg = 1.5 is outside [0, 1]" in capsys.readouterr().out
+
+
+def test_unknown_schema_version_fails(tmp_path, capsys):
+    retrieval = _retrieval_output()
+    retrieval["schema_version"] = 99
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert "schema_version is 99, expected one of [1, 2]" in capsys.readouterr().out
 
 
 def test_counts_are_not_treated_as_rates(tmp_path):

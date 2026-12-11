@@ -43,6 +43,17 @@ K5_KEYS = ("first_ranks", "hit", "any_hit", "mrr", "ndcg", "returned")
 K5_RATE_KEYS = ("hit", "any_hit", "mrr", "ndcg", "evidence_coverage", "doc_matched_hit")
 RETURNED_KEYS = ("chunk_id", "document_id", "score", "relevant_to")
 K50_KEYS = ("first_ranks", "pool_recall", "stage_coverage", "ann_truncated", "counts")
+HEADLINE_K10_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage")
+K10_KEYS = ("first_ranks", "hit", "mrr", "ndcg", "evidence_coverage", "returned", "timings_ms")
+# Required retrieval keys per schema version (spec req 89): a file is checked against
+# its own version, so Phase 0 (1) and earlier Phase 1 files still pass.
+RETRIEVAL_SCHEMAS: dict[int, dict[str, tuple[str, ...]]] = {
+    1: {"sections": ("headline_k5", "diagnostic_k50"), "question": ("id", "category", "error", "k5", "k50")},
+    2: {  # S1: the top_k=10 pass (spec reqs 72-73)
+        "sections": ("headline_k5", "headline_k10", "diagnostic_k50"),
+        "question": ("id", "category", "error", "k5", "k10", "k50"),
+    },
+}
 STAGES = ("vector", "fts", "merged")
 COUNT_KEYS = ("vector", "fts", "merged", "final")
 
@@ -121,13 +132,17 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
     c = Checker("retrieval")
     if not c.keys(data, RETRIEVAL_TOP_KEYS, "file"):
         return c.problems
+    schema = RETRIEVAL_SCHEMAS.get(data["schema_version"])
+    if schema is None:
+        c.add(f"schema_version is {data['schema_version']!r}, expected one of {sorted(RETRIEVAL_SCHEMAS)}")
+        return c.problems
     _common(c, data, "retrieval", smoke, CONFIG_KEYS)
 
     sections = [("summary", data["summary"])]
     if isinstance(data["by_category"], dict):
         sections += [(f"by_category.{cat}", sec) for cat, sec in data["by_category"].items()]
     for where, section in sections:
-        if not c.keys(section, ("headline_k5", "diagnostic_k50"), where):
+        if not c.keys(section, schema["sections"], where):
             continue
         if where == "summary":
             c.keys(section, ("n_answerable", "n_errors", "complete"), where)
@@ -135,6 +150,10 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
             c.keys(section, ("n",), where)
         if "headline_k5" in section and c.keys(section["headline_k5"], HEADLINE_KEYS, f"{where}.headline_k5"):
             c.rates(section["headline_k5"], HEADLINE_KEYS, f"{where}.headline_k5")
+        if "headline_k10" in schema["sections"] and "headline_k10" in section and c.keys(
+            section["headline_k10"], HEADLINE_K10_KEYS, f"{where}.headline_k10"
+        ):
+            c.rates(section["headline_k10"], HEADLINE_K10_KEYS, f"{where}.headline_k10")
         if "diagnostic_k50" in section and c.keys(
             section["diagnostic_k50"], DIAGNOSTIC_KEYS, f"{where}.diagnostic_k50"
         ):
@@ -142,12 +161,16 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
 
     for i, q in enumerate(data["questions"] if isinstance(data["questions"], list) else []):
         where = f"questions[{i}]"
-        if not c.keys(q, ("id", "category", "error", "k5", "k50"), where) or q.get("error"):
+        if not c.keys(q, schema["question"], where) or q.get("error"):
             continue
         if "k5" in q and c.keys(q["k5"], K5_KEYS, f"{where}.k5"):
             c.rates(q["k5"], K5_RATE_KEYS, f"{where}.k5")
             for j, item in enumerate(q["k5"].get("returned") or []):
                 c.keys(item, RETURNED_KEYS, f"{where}.k5.returned[{j}]")
+        if "k10" in schema["question"] and "k10" in q and c.keys(q["k10"], K10_KEYS, f"{where}.k10"):
+            c.rates(q["k10"], HEADLINE_K10_KEYS, f"{where}.k10")
+            for j, item in enumerate(q["k10"].get("returned") or []):
+                c.keys(item, RETURNED_KEYS, f"{where}.k10.returned[{j}]")
         if "k50" in q and c.keys(q["k50"], K50_KEYS, f"{where}.k50"):
             c.rates(q["k50"], ("pool_recall",), f"{where}.k50")
             coverage = q["k50"].get("stage_coverage")

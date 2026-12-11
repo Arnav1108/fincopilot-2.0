@@ -37,14 +37,16 @@ log = structlog.get_logger("evals.run_retrieval")
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 HEADLINE_K = 5
+GATE_K = 10  # spec reqs 72-73: nDCG@10 is the Phase 1 gate metric
 DIAGNOSTIC_K = 50
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: k10 per question and headline_k10 (spec reqs 73, 89)
 # A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
 RETRIES = 3
 RETRY_DELAY_S = 2.0
 _sleep = asyncio.sleep  # module-level so tests can skip the back-off
 
 HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
+HEADLINE_K10_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage")
 STAGES = ("vector", "fts", "merged")
 # Per-question k=50 values averaged into ``diagnostic_k50`` (``ann_truncated`` is summed).
 DIAGNOSTIC_KEYS = ("pool_recall", "vector_stage_coverage", "fts_stage_coverage", "merged_stage_coverage")
@@ -151,6 +153,19 @@ async def call_retrieve(
 
 # ── Scoring ────────────────────────────────────────────────────────────────
 
+def _returned(results: list[Any], sets: list[set[uuid.UUID]]) -> list[dict[str, Any]]:
+    """Ids, scores and relevance of the returned chunks; never their content (spec req 48)."""
+    return [
+        {
+            "chunk_id": str(r.chunk_id),
+            "document_id": str(r.document_id),
+            "score": float(r.similarity_score),
+            "relevant_to": [i for i, s in enumerate(sets) if r.chunk_id in s],
+        }
+        for r in results
+    ]
+
+
 def score_k5(
     results: list[Any], sets: list[set[uuid.UUID]], evidence_doc_ids: list[uuid.UUID | None]
 ) -> dict[str, Any]:
@@ -160,16 +175,22 @@ def score_k5(
     scored["doc_matched_hit"] = metrics.doc_matched_hit_at_k(
         [(r.chunk_id, r.document_id) for r in results], sets, evidence_doc_ids, HEADLINE_K
     )
-    scored["returned"] = [
-        {
-            "chunk_id": str(r.chunk_id),
-            "document_id": str(r.document_id),
-            "score": float(r.similarity_score),
-            "relevant_to": [i for i, s in enumerate(sets) if r.chunk_id in s],
-        }
-        for r in results
-    ]
+    scored["returned"] = _returned(results, sets)
     return scored
+
+
+def score_k10(results: list[Any], trace: Any, sets: list[set[uuid.UUID]]) -> dict[str, Any]:
+    """Gate metrics for one ``top_k=10, return_trace=True`` call (spec reqs 73, 95).
+
+    ``timings_ms`` is the trace's; retrieval+rerank latency is ``total - embed``.
+    """
+    scored = metrics.score_at_k([r.chunk_id for r in results], sets, GATE_K)
+    return {
+        "first_ranks": scored["first_ranks"],
+        **{key: scored[key] for key in HEADLINE_K10_KEYS},
+        "returned": _returned(results, sets),
+        "timings_ms": dict(trace.timings_ms),
+    }
 
 
 def _stage_coverage(ids: set[uuid.UUID], sets: list[set[uuid.UUID]]) -> float:
@@ -206,20 +227,23 @@ def score_k50(
 # ── Output ─────────────────────────────────────────────────────────────────
 
 def summarise(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """``headline_k5`` and ``diagnostic_k50``, overall and per category (spec reqs 41, 48)."""
+    """``headline_k5``, ``headline_k10`` and ``diagnostic_k50``, overall and per category
+    (spec reqs 41, 48, 73)."""
     flat = []
     for r in records:
-        k5, k50 = r["k5"] or {}, r["k50"] or {}
+        k5, k10, k50 = r["k5"] or {}, r.get("k10") or {}, r["k50"] or {}
         coverage = k50.get("stage_coverage") or {}
         flat.append({
             "category": r["category"],
             "error": r["error"],
             **{k: k5.get(k) for k in HEADLINE_KEYS},
+            **{f"k10_{k}": k10.get(k) for k in HEADLINE_K10_KEYS},
             "pool_recall": k50.get("pool_recall"),
             **{f"{stage}_stage_coverage": coverage.get(stage) for stage in STAGES},
             "ann_truncated": k50.get("ann_truncated"),
         })
-    agg = metrics.aggregate(flat, HEADLINE_KEYS + DIAGNOSTIC_KEYS)
+    k10_keys = tuple(f"k10_{k}" for k in HEADLINE_K10_KEYS)
+    agg = metrics.aggregate(flat, HEADLINE_KEYS + k10_keys + DIAGNOSTIC_KEYS)
 
     def section(group: dict[str, Any], category: str | None) -> dict[str, Any]:
         members = [f for f in flat if not f["error"] and category in (None, f["category"])]
@@ -227,6 +251,7 @@ def summarise(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, 
             "n": group["n"],
             "n_errors": group["n_errors"],
             "headline_k5": {k: group[k] for k in HEADLINE_KEYS},
+            "headline_k10": {k: group[f"k10_{k}"] for k in HEADLINE_K10_KEYS},
             "diagnostic_k50": {
                 **{k: group[k] for k in DIAGNOSTIC_KEYS},
                 "ann_truncated_count": sum(1 for f in members if f["ann_truncated"]),
@@ -245,6 +270,9 @@ def print_headline(summary: dict[str, Any]) -> None:
         value = summary["headline_k5"][key]
         label = f"{key}@5" + (" (diagnostic)" if key in ("any_hit", "doc_matched_hit") else "")
         print(f"  {label:<28} {'n/a' if value is None else f'{value:.3f}'}")
+    if "headline_k10" in summary:  # golden mode only; spec req 74
+        value = summary["headline_k10"]["ndcg"]
+        print(f"  {'ndcg@10':<28} {'n/a' if value is None else f'{value:.3f}'}")
     for key, value in summary["diagnostic_k50"].items():
         shown = "n/a" if value is None else (str(value) if isinstance(value, int) else f"{value:.3f}")
         print(f"  {key + ' (diagnostic)':<28} {shown}")
@@ -300,6 +328,12 @@ def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
         ["evidence_coverage@5", head["evidence_coverage"]],
         ["any_hit@5 (diagnostic)", head["any_hit"]],
         ["doc_matched_hit@5 (diagnostic)", head["doc_matched_hit"]],
+    ]) + [""]
+
+    head10 = summary["headline_k10"]
+    lines += ["## Headline (top_k=10)", ""] + _table(["metric", "value"], [
+        ["hit@10", head10["hit"]], ["mrr@10", head10["mrr"]], ["ndcg@10", head10["ndcg"]],
+        ["evidence_coverage@10", head10["evidence_coverage"]],
     ]) + [""]
 
     lines += ["## By category (top_k=5)", ""] + _table(
@@ -367,13 +401,20 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     for q in answerable:
         sets = relevant_sets(q["evidence"], chunks)
         evidence_doc_ids = [doc_ids.get(e["document"]) for e in q["evidence"]]
-        record: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None, "k5": None, "k50": None}
+        record: dict[str, Any] = {
+            "id": q["id"], "category": q["category"], "error": None, "k5": None, "k10": None, "k50": None,
+        }
         try:
-            # One call per k: a k=50 list is never sliced to score k=5 (spec reqs 43-45, audit F3).
+            # One call per k: a longer list is never sliced to score a shorter k
+            # (spec reqs 43-45, 72; audit F3).
             results = await call_retrieve(
                 session_factory, user_id, conversation_id, q["question"], top_k=HEADLINE_K
             )
             record["k5"] = score_k5(results, sets, evidence_doc_ids)
+            results10, trace10 = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"], top_k=GATE_K, return_trace=True,
+            )
+            record["k10"] = score_k10(results10, trace10, sets)
             results50, trace = await call_retrieve(
                 session_factory, user_id, conversation_id, q["question"],
                 top_k=DIAGNOSTIC_K, return_trace=True,
@@ -399,6 +440,7 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
             "n_errors": n_errors,
             "complete": n_errors == 0,
             "headline_k5": overall["headline_k5"],
+            "headline_k10": overall["headline_k10"],
             "diagnostic_k50": overall["diagnostic_k50"],
         },
         "skipped_unanswerable": {"count": len(skipped), "ids": skipped},

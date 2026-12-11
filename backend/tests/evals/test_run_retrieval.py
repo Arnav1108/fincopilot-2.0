@@ -199,7 +199,7 @@ async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, sp
     assert code == 0
     out = _only_json(tmp_path)
 
-    assert out["kind"] == "retrieval" and out["schema_version"] == 1 and out["mode"] == "golden"
+    assert out["kind"] == "retrieval" and out["schema_version"] == 2 and out["mode"] == "golden"
     uuid.UUID(out["run_id"])
     assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
     summary = out["summary"]
@@ -257,18 +257,43 @@ async def test_manifest_mismatch_exits_2_before_any_openai_call(
 
 # ── test 9 (k=50 diagnostic pass) ──────────────────────────────────────────
 
-async def test_one_k5_and_one_k50_trace_call_per_answerable_question(
+async def test_one_k5_one_k10_and_one_k50_trace_call_per_answerable_question(
     session_factory, corpus, openai_mock, spy, tmp_path
 ):
+    # Spec req 72: k5 without return_trace (unchanged), k10 and k50 with it.
     await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
-    assert len(spy) == 2 * 3
+    assert len(spy) == 3 * 3
     for question in (g["question"] for g in GOLDEN[:3]):
         calls = [kw for q, kw in spy if q == question]
         k5 = [kw for kw in calls if kw.get("top_k") == 5]
+        k10 = [kw for kw in calls if kw.get("top_k") == 10]
         k50 = [kw for kw in calls if kw.get("top_k") == 50]
-        assert len(k5) == 1 and len(k50) == 1 and len(calls) == 2
+        assert len(k5) == 1 and len(k10) == 1 and len(k50) == 1 and len(calls) == 3
         assert "return_trace" not in k5[0]
+        assert k10[0]["return_trace"] is True and "doc_ids" not in k10[0]
         assert k50[0]["return_trace"] is True and "doc_ids" not in k50[0]
+
+
+async def test_k10_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    out = _only_json(tmp_path)
+    head10 = out["summary"]["headline_k10"]
+    assert set(head10) == {"hit", "mrr", "ndcg", "evidence_coverage"}
+    assert head10["hit"] == 1.0 and head10["ndcg"] == 1.0
+    for section in out["by_category"].values():
+        assert set(section["headline_k10"]) == set(head10)
+
+    q1 = {q["id"]: q for q in out["questions"]}["q001"]["k10"]
+    assert set(q1) == {"first_ranks", "hit", "mrr", "ndcg", "evidence_coverage", "returned", "timings_ms"}
+    assert q1["first_ranks"] == [1] and q1["hit"] == 1 and q1["mrr"] == 1.0
+    assert len(q1["returned"]) == 10
+    assert set(q1["returned"][0]) == {"chunk_id", "document_id", "score", "relevant_to"}
+    # Spec req 95: retrieval latency is total - embed from this call's trace.
+    assert {"embed", "total"} <= set(q1["timings_ms"])
+    assert q1["timings_ms"]["total"] >= q1["timings_ms"]["embed"] >= 0
+    printed = capsys.readouterr().out
+    assert "ndcg@10" in printed
+    assert printed.index("ndcg@10") > printed.index("doc_matched_hit@5")  # after the @5 lines (req 74)
 
 
 async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
@@ -362,7 +387,7 @@ async def test_markdown_sections_in_order(session_factory, corpus, openai_mock, 
     md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
     headings = [line for line in md.splitlines() if line.startswith("## ")]
     assert headings == [
-        "## Config", "## Headline (top_k=5)", "## By category (top_k=5)",
+        "## Config", "## Headline (top_k=5)", "## Headline (top_k=10)", "## By category (top_k=5)",
         "## Diagnostics (top_k=50, diagnostic)", "## Questions with hit@5 = 0",
     ]
     assert "any_hit@5 (diagnostic)" in md and "doc_matched_hit@5 (diagnostic)" in md
