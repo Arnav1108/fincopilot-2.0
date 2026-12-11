@@ -4,7 +4,7 @@ import structlog
 
 from app.agent.state import AgentState
 from app.agent.stream_context import emit_event
-from app.config import settings
+from app.services.llm_params import chat_params
 from app.services.openai_client import openai_client
 
 _SYSTEM_PROMPT = """\
@@ -112,13 +112,11 @@ async def router_node(state: AgentState) -> dict:
             return {"classification": "complex"}
 
         response = await openai_client.chat.completions.create(
-            model=settings.ROUTER_MODEL,
+            **chat_params("router"),
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_message},
             ],
-            max_tokens=10,
-            temperature=0,
         )
 
         raw_output = response.choices[0].message.content or ""

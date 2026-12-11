@@ -214,3 +214,35 @@ async def test_no_available_documents_falls_back_to_has_documents_only():
     user_msg = next(m["content"] for m in captured_messages if m["role"] == "user")
     assert "[has_documents: true]" in user_msg
     assert "[available_documents:" not in user_msg
+
+
+# ---------------------------------------------------------------------------
+# Exact request kwargs (model-migration spec R4, R7.1)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_KWARGS = {"temperature", "top_p", "max_tokens", "n", "seed", "stop", "tools"}
+
+
+async def test_planner_sends_exact_kwargs():
+    patcher, mock_client = _mock_openai(json.dumps({"steps": []}))
+    with patcher:
+        await planner_node(_make_state())
+    kwargs = mock_client.chat.completions.create.await_args.kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "messages", "response_format"}
+    assert kwargs["model"] == "gpt-6-luna"
+    assert kwargs["reasoning_effort"] == "none"
+    assert kwargs["response_format"] == {"type": "json_object"}
+    assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_planner_sends_temperature_when_set(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "PLANNER_TEMPERATURE", 0.0)
+    monkeypatch.setattr(settings, "PLANNER_REASONING_EFFORT", "low")
+    patcher, mock_client = _mock_openai(json.dumps({"steps": []}))
+    with patcher:
+        await planner_node(_make_state())
+    kwargs = mock_client.chat.completions.create.await_args.kwargs
+    assert kwargs["temperature"] == 0.0
+    assert kwargs["reasoning_effort"] == "low"

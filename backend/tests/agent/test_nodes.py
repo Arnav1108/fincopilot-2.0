@@ -70,3 +70,35 @@ async def test_router_openai_error():
         mock_client.chat.completions.create = AsyncMock(side_effect=Exception("api error"))
         result = await router_node(_make_router_state())
     assert "error" in result
+
+
+# ---------------------------------------------------------------------------
+# Exact request kwargs (model-migration spec R4, R7.1)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_KWARGS = {"temperature", "top_p", "max_tokens", "n", "seed", "stop", "tools"}
+
+
+async def test_router_sends_exact_kwargs():
+    patcher, mock_client = _mock_openai_client("simple", "app.agent.router.openai_client")
+    with patcher:
+        await router_node(_make_router_state())
+    kwargs = mock_client.chat.completions.create.await_args.kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "max_completion_tokens", "messages"}
+    assert kwargs["model"] == "gpt-6-luna"
+    assert kwargs["reasoning_effort"] == "none"
+    assert kwargs["max_completion_tokens"] == 10
+    assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_router_sends_temperature_when_set(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "ROUTER_TEMPERATURE", 0.0)
+    monkeypatch.setattr(settings, "ROUTER_MODEL", "gpt-5.4-mini")
+    patcher, mock_client = _mock_openai_client("simple", "app.agent.router.openai_client")
+    with patcher:
+        await router_node(_make_router_state())
+    kwargs = mock_client.chat.completions.create.await_args.kwargs
+    assert kwargs["temperature"] == 0.0
+    assert kwargs["model"] == "gpt-5.4-mini"
