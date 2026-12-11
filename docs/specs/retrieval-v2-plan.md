@@ -26,6 +26,7 @@
   - The cost table uses `gpt-6-luna`.
   - The final session's answers run becomes the new answers baseline.
   - Details are in A30.
+- **Amendment A31 (2026-12-12), from the G-S0 review.** Two steps are added: S0-3 (stale `test_document_status_stream.py` fixtures, tests only) and F1 (ingestion temp-file cleanup, an app fix, right after S1-1). Details are in A31.
 
 ## Conventions
 - **Location.** Everything happens in worktree `C:\Users\KIIT0001\Desktop\fincopilot-rag-p1`, branch `rag/p1-retrieval`, as one sequential session with no terminal lanes. Python runs from `backend\` with `venv\Scripts\activate` (Python 3.11.9). Git runs from the worktree root, and paths in this plan are relative to it.
@@ -46,11 +47,12 @@
 - **GATE procedure** (from `backend\`; `<id>` names the gate):
   ```
   python -m pytest -q -rfE | Tee-Object -FilePath $S\gate-<id>.txt        # S0: add -p netblock, PYTHONPATH as above
-  $got   = Select-String -Path $S\gate-<id>.txt -Pattern '^(FAILED|ERROR) (\S+)' | % { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique
+  $got   = Select-String -CaseSensitive -Path $S\gate-<id>.txt -Pattern '^(FAILED|ERROR) (\S+)' | % { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique
   $known = Get-Content tests\known_failures.txt | ? { $_ -and $_ -notmatch '^\s*#' }
   Compare-Object @($known) @($got) | ? SideIndicator -eq '=>'
   ```
   Pass: the last command prints nothing, and the log has no collection error.
+  - `-CaseSensitive`: `Select-String` ignores case by default, and the pattern must match only pytest's upper-case `FAILED`/`ERROR` summary lines, not captured log text.
 - **Step-end check** (req 2; after every S-step from S1 on, not a STOP):
   1. The GATE procedure.
   2. `python -m pytest tests/evals/test_e2e_mocked.py -q` passes (the offline smoke inside the synthetic corpus).
@@ -126,7 +128,7 @@
 - **Depends on:** Setup. **Req:** Baseline-numbers line; M1 decision rule.
 - **Verify:**
   - `git diff --stat` touches only the spec.
-  - Each number equals `baseline.md` lines 82–91 and 45–47. Check with `Select-String docs\evals\baseline.md -Pattern '0\.558|0\.485|0\.504|0\.279|0\.875|0\.962'`.
+  - Each number equals `baseline.md` lines 82–92 (`ann_truncated_count` is line 92), 45–46 (`hnsw_ef_search`, `pgvector_version`) and 59 (`explain.uses_hnsw`). Check with `Select-String docs\evals\baseline.md -Pattern '0\.558|0\.485|0\.504|0\.279|0\.875|0\.962'`.
 - **Commit:** `docs(spec): record Phase 0 cross-check values for retrieval v2 M1` — `docs/specs/retrieval-v2.md` [~25]
 
 ---
@@ -148,6 +150,15 @@
 - **Depends on:** S0-1. **Req:** 4, D11.
 - **Verify:** `python -m pytest tests/test_documents_api.py -q -p netblock` passes, and the diff is tests only.
 - **Commit:** `test: fix stale documents API tests (S0)` [~80]
+
+### S0-3: document status stream tests (A31; after G-S0)
+- **Files:** E `backend/tests/test_document_status_stream.py`, E `backend/tests/known_failures.txt` (remove the entries this step fixes).
+  - `TestStreamDocumentStatus`: `documents.conversation_id` is a NOT NULL FK, so `_make_doc` creates the document inside a conversation of its owner (same helper pattern as S0-2).
+  - `TestPublishStatus`: the task now takes `file_type` and `conversation_id`, so the `apply(args=…)` calls pass them.
+  - Scope rule: fixture-only and ≤ ~100 lines. Any test that needs an app change stays listed, and the commit body says why.
+- **Depends on:** G-S0. **Req:** 4, D11, A31.
+- **Verify:** `$env:PYTHONPATH="$S\netblock"; python -m pytest tests/test_document_status_stream.py -q -p netblock` passes, and `git diff --stat` shows only the two files.
+- **Commit:** `test: fix stale document status stream tests (S0)` [~40]
 
 ### ⛔ STOP G-S0: network-blocked full suite
 - Run the GATE procedure with `-p netblock` and `$env:PYTHONPATH="$S\netblock"`.
@@ -181,6 +192,17 @@
   - `python -m pytest tests/test_network_guard.py -q` passes, with all 8 cases.
   - The GATE procedure, without the plugin, passes. This proves no currently passing test needed the network.
 - **Commit:** `test: block outbound network (sync, async, Proactor, DNS) in the test suite (D12)` — `backend/tests/conftest.py backend/tests/test_network_guard.py` [~160]
+
+### F1: ingestion temp-file cleanup (A31; app fix, right after S1-1)
+- **Files:** E `backend/app/tasks/ingestion.py`, E `backend/tests/test_ingestion_task.py`, E `backend/tests/known_failures.txt` (remove the 2 `# app defect, see S0-1 commit` entries and their comment).
+  - The uploaded temp file is deleted when the task succeeds, fails with a non-retryable error, or fails on its final retry.
+  - It is kept only when a retryable error will be retried, because the retry reads the file.
+  - One cleanup path: a `should_delete` flag that starts true and is cleared only on the retry path, and the `finally` block deletes the file when the flag is set. No scattered deletes.
+- **Depends on:** S1-1. **Req:** A31.
+- **Tests:** `test_tmp_file_deleted` and `test_tmp_file_deleted_on_failure` pass; new `test_tmp_file_kept_when_retrying` (a retryable embedding error with retries left raises `Retry` and leaves the file). The task body is called directly, as the existing tests do; no Celery broker.
+- **Verify:** `python -m pytest tests/test_ingestion_task.py -q` passes under the S1-1 guard, then the GATE procedure.
+- **Commit:** `fix(ingestion): always clean up temp upload file except before a retry` — `backend/app/tasks/ingestion.py backend/tests/test_ingestion_task.py backend/tests/known_failures.txt` [~60]
+- **After it passes (no commit):** list the `tmp*.pdf` files in `%TEMP%` that the ingestion tests left behind (name, size, time), then delete exactly those with literal paths. Nothing else in `%TEMP%` is touched.
 
 ### E0: figure_match precision guard (plan amendment A25; evals only)
 - **Rule (A25).** Implicit scales (A24's `IMPLICIT_SCALES`) apply to an extracted number only when it has **≥3 significant digits** or a **`$` sign**. Significant digits are the digits from the first non-zero digit on, with separators ignored, so `1,653` has 4, `4.7` has 2 and `4,000` has 4.
@@ -1059,3 +1081,7 @@ E0 (plan amendment A25), S1-6 to S1-8 and J-1/J-2 implement your review items, n
      - `run_answers` records `model`/`judge_model` from its CLI arguments, so `gpt-6-luna` is recorded once the migration changes those defaults.
      - J-1's rubric texts are copied from the prompt constants at J-1 time. If the migration branch changes those prompts before J-1, the rubric takes the new text, and its SHAs record that.
 - **A29. The external judge's output format is defined by this plan.** It is one record per exported example: `{id, rubric_id, faithfulness, abstained}`. That matches what the internal judges produce today, so merged files score exactly as internal ones would. Who or what acts as the external judge is out of scope, and only the `--label` records it.
+- **A31. Test-debt and temp-file amendment (2026-12-12, from the G-S0 review).**
+  1. **S0-3** fixes the `test_document_status_stream.py` tests that fail only because of stale fixtures (`documents.conversation_id` NOT NULL, and the task's `file_type`/`conversation_id` arguments). Tests only, ≤ ~100 lines; anything needing an app change stays in `known_failures.txt` with a reason.
+  2. **F1** fixes the app defect S0-1 recorded: `ingest_document` deleted the temp file only when `retries >= max_retries`, so a successful or non-retryable run leaked the file into `%TEMP%`. The file is now deleted on every exit except a scheduled retry, through one flag-guarded `finally` path. F1 is the only `backend/app` change outside the S-steps, and it does not touch retrieval code.
+  3. **Gate wording.** The GATE procedure's `Select-String` is `-CaseSensitive`, and Step 1's `baseline.md` line references are corrected (`explain.uses_hnsw` line 59, `ann_truncated_count` line 92).
