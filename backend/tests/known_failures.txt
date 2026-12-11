@@ -17,14 +17,6 @@ tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_alre
 tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_ping
 tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_processing_to_ready
 tests/test_document_status_stream.py::TestStreamDocumentStatus::test_stream_timeout
-tests/test_documents_api.py::TestGetDocument::test_get_other_user_document
-tests/test_documents_api.py::TestGetDocument::test_get_own_document
-tests/test_documents_api.py::TestListDocuments::test_list_isolation
-tests/test_documents_api.py::TestListDocuments::test_list_own_documents
-tests/test_documents_api.py::TestRetrieveDebug::test_retrieve_no_chunks
-tests/test_documents_api.py::TestUploadDocument::test_upload_non_pdf
-tests/test_documents_api.py::TestUploadDocument::test_upload_too_large
-tests/test_documents_api.py::TestUploadDocument::test_upload_valid_pdf
 # app defect, see S0-1 commit: ingest_document deletes the temp file only when retries >= max_retries
 tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted
 tests/test_ingestion_task.py::TestIngestDocument::test_tmp_file_deleted_on_failure
