@@ -3,6 +3,12 @@
 - **Status:** reviewed 2026-12-10; the review answers R1–R11 are applied below and no questions remain open. Amended 2026-12-10 for the no-live-calls policy (D12): config flags for every behaviour change, a code exit gate, and a Deferred measurements section. Branch `rag/p1-retrieval`.
 - **Inputs:** `docs/audits/rag-p1-retrieval.md` (findings F-P1-01 to F-P1-20), the Phase 1 decisions recorded below (D1–D11), `docs/specs/rag-eval-harness.md` and plan amendments A15–A22, `docs/audits/rag-p0-eval.md`.
 - **Baseline numbers:** measured in the final measurement session as rung M1 (`FUSION=linear`, `FTS_MODE=and`, `RERANK_PROVIDER=passthrough`; see Deferred measurements). Phase 0's `docs/evals/baseline.md`, if filled in, is a cross-check only.
+  - Phase 0 cross-check values (from `docs/evals/baseline.md` at commit `9fa94fd`; runs on SHA `409b11bd5a0540a08997fbc54c3ed11bdd9b3f77`; golden v1, 52 answerable):
+    - Hit@5 0.558, MRR@5 0.485, nDCG@5 0.504, evidence_coverage@5 0.625;
+    - pool Recall@50 0.875, vector coverage@50 0.962, FTS coverage@50 0.279, merged coverage@50 0.962;
+    - run-to-run |Δ| 0.000;
+    - `hnsw_ef_search` 40, `explain.uses_hnsw` false, pgvector 0.8.2, `ann_truncated_count` 0;
+    - **nDCG@10: not measured in Phase 0.**
 
 ## Goal
 Give users of the document Q&A agent better-grounded answers. One fused dense + full-text candidate pool feeds a hosted reranker. Filters run in SQL. Every behaviour change ships behind a config flag, so one final measurement session, held after all phases' code is complete, can measure each change on the golden set against the Phase 0 behaviour and choose production settings (D12).
@@ -590,7 +596,7 @@ These run once, after the code of all RAG v2 phases is complete, in one session 
 
 | ID | Moved from | Measurement | Configuration | Output | Decision rule |
 |---|---|---|---|---|---|
-| M1 | S1 baseline runs (old req 6) | Baseline, 3 golden runs | `FUSION=linear`, `FTS_MODE=and`, `RERANK_PROVIDER=passthrough` | "Phase 1 baseline" section of `docs/evals/baseline.md`: per run `ndcg@10`, `hit@5`, `mrr@5`, `fts_stage_coverage`, `merged_stage_coverage`, retrieval p50/p95 (requirement 95); the mean and range of each | If Phase 0's `baseline.md` has @5 values, a mean that differs from them by more than M1's range is investigated before M2 |
+| M1 | S1 baseline runs (old req 6) | Baseline, 3 golden runs | `FUSION=linear`, `FTS_MODE=and`, `RERANK_PROVIDER=passthrough` | "Phase 1 baseline" section of `docs/evals/baseline.md`: per run `ndcg@10`, `hit@5`, `mrr@5`, `fts_stage_coverage`, `merged_stage_coverage`, retrieval p50/p95 (requirement 95); the mean and range of each | A mean that differs from the Phase 0 cross-check @5 values (Hit@5 0.558, MRR@5 0.485, nDCG@5 0.504, evidence_coverage@5 0.625; see Baseline numbers) by more than M1's range is investigated before M2 |
 | M2 | new rung | RRF fusion, 3 runs | `rrf`, `and`, `passthrough` | `phase1-exit.md` | Informational rung of the ladder |
 | M3 | S4 keep/revert (old req 7) | FTS OR, 3 runs | `rrf`, `or`, `passthrough` | `phase1-exit.md` | Keep `or` only if mean `fts_stage_coverage` > M2's and mean `hit@5` ≥ M2's mean − M2's `hit@5` range. Otherwise `FTS_MODE=and` for all later rungs and production |
 | M4 | S6 bake-off (old reqs 92–94, 96) | Vendor bake-off, 3 runs per candidate | `rrf`, `FTS_MODE` from M3, and per candidate (R7): Cohere Rerank 5 Fast; Voyage rerank-3; Voyage rerank-3-lite; Voyage rerank-2.5-lite (cheap fallback); `passthrough` (the control, reusing M3's runs); `local` cross-encoder (offline comparison point, dev venv with the `rerank-local` extra, `APP_ENV` not `production`) | `docs/evals/rerank-bakeoff.md`: per configuration, mean and range of `ndcg@10`, `hit@5`, `mrr@5`; p50/p95 retrieval+rerank latency (requirement 95); fallback and `circuit_open` counts; cost per 1,000 queries from the vendor's billing unit × the 50-document request at list price (with the date read); result file names | Only hosted candidates are eligible. Among those with p95 < 600 ms and zero fallback/`circuit_open` calls, pick the highest mean `ndcg@10`. If the top two differ by less than the larger of their `ndcg@10` ranges, pick the cheaper. Drop a candidate whose terms do not exclude training (D9) or whose model id cannot be confirmed |
