@@ -5,6 +5,7 @@ embeddings are mocked as in ``test_retrieval_service.py``: every chunk gets a on
 embedding, and each golden question's query embedding points at its evidence chunks.
 """
 import argparse
+import hashlib
 import json
 import math
 import uuid
@@ -648,3 +649,118 @@ async def test_replay_unknown_question_or_unreadable_file_exits_2(session_factor
         with pytest.raises(SystemExit) as exc:
             await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
         assert exc.value.code == 2
+
+
+# ── --embed-cache (plan S1-7, tests X12) ───────────────────────────────────
+
+@pytest.fixture
+def embed_spy(monkeypatch):
+    """Counts calls that reach the real retrieval._embed_query (OpenAI itself is mocked)."""
+    from app.services import retrieval
+
+    calls: list[str] = []
+    original = retrieval._embed_query
+
+    async def counting(query):
+        calls.append(query)
+        return await original(query)
+
+    monkeypatch.setattr(retrieval, "_embed_query", counting)
+    return calls
+
+
+def _cache_args(corpus, tmp_path, cache, **overrides):
+    return _args(corpus, tmp_path, embed_cache=cache, **overrides)
+
+
+def _write_cache(path, **header_overrides):
+    header = {"version": 1, "embedding_model_id": settings.EMBEDDING_MODEL_ID,
+              "base_url_host": "api.openai.com", "dims": DIMS, **header_overrides}
+    dims = header["dims"]
+    path.write_text(json.dumps({"header": header, "entries": {"0" * 64: [0.0] * dims}}), encoding="utf-8")
+
+
+async def test_embed_cache_cold_then_full_hit(session_factory, corpus, openai_mock, spy, embed_spy, tmp_path):
+    cache = tmp_path / "embed-cache.json"
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory) == 0
+    questions = sorted(g["question"] for g in GOLDEN[:3])
+    assert sorted(embed_spy) == questions  # one call per unique question
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    assert set(data["entries"]) == {hashlib.sha256(q.encode()).hexdigest() for q in questions}
+    cold = _only_json(tmp_path)["config"]["embed_cache"]
+    assert cold == {"path": cache.as_posix(), "hits": 6, "misses": 3, "source_host": "api.openai.com"}
+
+    for f in (tmp_path / "results").glob("retrieval-*"):
+        f.unlink()
+    embed_spy.clear()
+    spy.clear()
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory) == 0
+    assert embed_spy == []  # a full-hit run makes no embedding call
+    warm = _only_json(tmp_path)["config"]["embed_cache"]
+    assert warm["misses"] == 0 and warm["hits"] == len(spy) == 9
+
+
+@pytest.mark.parametrize("header, raw", [
+    ({"embedding_model_id": "other-model"}, None),
+    ({"base_url_host": "models.example.ai"}, None),
+    ({"dims": 3}, None),
+    (None, "{not json"),
+    (None, json.dumps({"header": {"version": 1}, "entries": {}})),
+])
+async def test_embed_cache_mismatch_or_corrupt_exits_2_before_any_call(
+    session_factory, corpus, openai_mock, spy, embed_spy, tmp_path, header, raw
+):
+    cache = tmp_path / "embed-cache.json"
+    if raw is None:
+        _write_cache(cache, **header)
+    else:
+        cache.write_text(raw, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory)
+    assert exc.value.code == 2
+    assert embed_spy == [] and spy == []
+    openai_mock.assert_not_called()
+
+
+async def test_embed_cache_with_offline_exits_2(session_factory, corpus, spy, tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_cache_args(corpus, tmp_path, tmp_path / "c.json", offline=True),
+                                session_factory=session_factory)
+    assert exc.value.code == 2 and spy == []
+
+
+async def test_embed_cache_in_replay_mode(
+    session_factory, corpus, openai_mock, spy, embed_spy, replay_vectors, tmp_path
+):
+    cache = tmp_path / "embed-cache.json"
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [_rq(APPLE_Q)]},
+        {"id": "q002", "retrieval_queries": [_rq(APPLE_Q), _rq(MSFT_Q)]},
+    ])
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache, replay=replay),
+                                   session_factory=session_factory) == 0
+    assert sorted(embed_spy) == sorted([APPLE_Q, MSFT_Q])
+    assert _only_json(tmp_path)["config"]["embed_cache"]["hits"] == 1
+    for f in (tmp_path / "results").glob("retrieval-*"):
+        f.unlink()
+    embed_spy.clear()
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache, replay=replay),
+                                   session_factory=session_factory) == 0
+    assert embed_spy == []
+
+
+async def test_embed_cache_file_holds_no_question_text_or_key(
+    session_factory, corpus, openai_mock, spy, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "embedding-key-sentinel-123")
+    cache = tmp_path / "embed-cache.json"
+    await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory)
+    text = cache.read_text(encoding="utf-8")
+    assert not any(g["question"] in text for g in GOLDEN)
+    assert "embedding-key-sentinel-123" not in text and settings.OPENAI_API_KEY not in text
+
+
+def test_embed_cache_flag_parses():
+    assert run_retrieval.parse_args(["--embed-cache", "evals/results/embed-cache.json"]).embed_cache == Path(
+        "evals/results/embed-cache.json")
+    assert run_retrieval.parse_args([]).embed_cache is None

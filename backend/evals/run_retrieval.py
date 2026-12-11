@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
 import sys
 import time
 import uuid
@@ -26,6 +28,7 @@ from evals.common import (
     EXIT_OK,
     bootstrap,
     config_snapshot,
+    embedding_base_url_host,
     fail,
     load_manifest,
     redact_secrets,
@@ -46,6 +49,8 @@ RETRIES = 3
 RETRY_DELAY_S = 2.0
 _sleep = asyncio.sleep  # module-level so tests can skip the back-off
 OFFLINE_NOTICE = "offline: fake embeddings and reranker; metrics are not meaningful"
+DEFAULT_EMBED_CACHE = Path("evals/results/embed-cache.json")  # inside the gitignored results/
+EMBED_CACHE_VERSION = 1
 
 HEADLINE_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage", "any_hit", "doc_matched_hit")
 HEADLINE_K10_KEYS = ("hit", "mrr", "ndcg", "evidence_coverage")
@@ -390,15 +395,104 @@ def offline_mode(enabled: bool):
         retrieval._embed_query = original
 
 
+# ── Query-embedding cache (plan S1-7) ──────────────────────────────────────
+
+class EmbedCache:
+    """``--embed-cache``: query vectors keyed by ``sha256(text)``, never the text itself.
+
+    The header pins ``embedding_model_id``, ``base_url_host`` and ``dims``; a file whose
+    header differs from the current settings, or a corrupt file, exits 2 before any
+    embedding call. A miss calls the real ``_embed_query`` once and rewrites the file
+    atomically, so an aborted run keeps what it paid for. ``stats`` is the run's
+    ``config.embed_cache`` and is updated as the run proceeds.
+    """
+
+    def __init__(self, path: Path, header: dict[str, Any], entries: dict[str, list[float]]) -> None:
+        self.path, self.header, self.entries = path, header, entries
+        self.stats: dict[str, Any] = {"path": path.as_posix(), "hits": 0, "misses": 0,
+                                      "source_host": header["base_url_host"]}
+
+    @classmethod
+    def open(cls, path: Path) -> EmbedCache:
+        from app.config import settings
+        from app.models.document import DocumentChunk
+
+        expected = {"version": EMBED_CACHE_VERSION, "embedding_model_id": settings.EMBEDDING_MODEL_ID,
+                    "base_url_host": embedding_base_url_host(settings.EMBEDDING_BASE_URL),
+                    "dims": DocumentChunk.embedding.type.dim}
+        if not path.exists():
+            return cls(path, expected, {})
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            header, entries = data["header"], data["entries"]
+            dims = int(header["dims"])
+            valid = isinstance(entries, dict) and all(
+                isinstance(v, list) and len(v) == dims and all(isinstance(x, (int, float)) for x in v)
+                for v in entries.values()
+            )
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+            fail(f"embed cache {path} is corrupt: {type(exc).__name__}; delete it or pass another path")
+        if not valid:
+            fail(f"embed cache {path} is corrupt: bad entries; delete it or pass another path")
+        for key, value in expected.items():
+            if header.get(key) != value:
+                fail(f"embed cache {path} has {key}={header.get(key)!r}, current settings give {value!r}; "
+                     "use another cache file")
+        return cls(path, header, entries)
+
+    def _flush(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps({"header": self.header, "entries": self.entries}), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def wrap(self, embed: Any) -> Any:
+        async def cached_embed(query: str) -> list[float]:
+            key = hashlib.sha256(query.encode("utf-8")).hexdigest()
+            if key in self.entries:
+                self.stats["hits"] += 1
+                return list(self.entries[key])
+            vector = await embed(query)
+            if len(vector) != self.header["dims"]:
+                fail(f"embedding endpoint returned {len(vector)} dims, the cache expects {self.header['dims']}")
+            self.entries[key] = [float(x) for x in vector]
+            self.stats["misses"] += 1
+            self._flush()
+            return vector
+
+        return cached_embed
+
+
+@contextlib.contextmanager
+def embed_cache_mode(cache: EmbedCache | None):
+    """Route ``retrieval._embed_query`` through ``cache`` for this run; restored afterwards."""
+    if cache is None:
+        yield
+        return
+    from app.services import retrieval
+
+    original = retrieval._embed_query
+    retrieval._embed_query = cache.wrap(original)
+    try:
+        yield
+    finally:
+        retrieval._embed_query = original
+
+
 # ── Golden mode ────────────────────────────────────────────────────────────
 
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     """Run the retrieval eval (golden or replay mode) and write the results. Returns the exit code."""
-    with offline_mode(bool(getattr(args, "offline", False))):
-        return await _run(args, session_factory=session_factory)
+    offline = bool(getattr(args, "offline", False))
+    cache_path = getattr(args, "embed_cache", None)
+    if offline and cache_path:
+        fail("--embed-cache cannot be combined with --offline")
+    cache = EmbedCache.open(Path(cache_path)) if cache_path else None
+    with offline_mode(offline), embed_cache_mode(cache):
+        return await _run(args, session_factory=session_factory, embed_cache=cache)
 
 
-async def _run(args: argparse.Namespace, *, session_factory: Any) -> int:
+async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: EmbedCache | None) -> int:
     manifest = load_manifest(args.manifest)
     golden = load_golden(args.golden)
     replay = load_replay(args.replay, golden) if args.replay else None
@@ -415,6 +509,7 @@ async def _run(args: argparse.Namespace, *, session_factory: Any) -> int:
         config = await config_snapshot(
             db, runner="retrieval", cli_args=args, golden_path=args.golden, manifest_path=args.manifest
         )
+        config["embed_cache"] = embed_cache.stats if embed_cache else None  # filled in as the run goes
         chunks = await load_chunks(db, conversation_id)
 
     if replay is not None:
@@ -674,6 +769,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--no-trace", action="store_true", help="turn LangSmith tracing off")
     parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
+    parser.add_argument("--embed-cache", type=Path, default=None, metavar="PATH",
+                        help=f"cache query embeddings in PATH (documented location {DEFAULT_EMBED_CACHE.as_posix()}"
+                             "); a hit makes no embedding call")
     parser.add_argument("--offline", action="store_true",
                         help="fake embeddings, no network (D12); the file is marked offline and never "
                              "counts as a smoke or baseline run")
