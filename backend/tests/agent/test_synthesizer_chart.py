@@ -88,7 +88,7 @@ async def test_extract_chart_data_returns_bar_payload():
 
     with patch("app.agent.synthesizer.openai_client") as mock_client:
         mock_client.chat.completions.create = AsyncMock(return_value=json_resp)
-        result = await _extract_chart_data(successful, "gpt-4o", logger)
+        result = await _extract_chart_data(successful, logger)
 
     assert result is not None
     assert result["chart_type"] == "bar"
@@ -105,7 +105,7 @@ async def test_extract_chart_data_returns_none_when_chart_type_null():
 
     with patch("app.agent.synthesizer.openai_client") as mock_client:
         mock_client.chat.completions.create = AsyncMock(return_value=json_resp)
-        result = await _extract_chart_data(successful, "gpt-4o", logger)
+        result = await _extract_chart_data(successful, logger)
 
     assert result is None
 
@@ -119,7 +119,7 @@ async def test_extract_chart_data_returns_none_when_field_missing():
 
     with patch("app.agent.synthesizer.openai_client") as mock_client:
         mock_client.chat.completions.create = AsyncMock(return_value=json_resp)
-        result = await _extract_chart_data(successful, "gpt-4o", logger)
+        result = await _extract_chart_data(successful, logger)
 
     assert result is None
 
@@ -131,7 +131,7 @@ async def test_extract_chart_data_returns_none_on_exception():
 
     with patch("app.agent.synthesizer.openai_client") as mock_client:
         mock_client.chat.completions.create = AsyncMock(side_effect=Exception("API error"))
-        result = await _extract_chart_data(successful, "gpt-4o", logger)
+        result = await _extract_chart_data(successful, logger)
 
     assert result is None
 
@@ -145,7 +145,7 @@ async def test_extract_chart_data_uses_full_untruncated_data():
 
     with patch("app.agent.synthesizer.openai_client") as mock_client:
         mock_client.chat.completions.create = AsyncMock(return_value=json_resp)
-        await _extract_chart_data(successful, "gpt-4o", logger)
+        await _extract_chart_data(successful, logger)
 
     call_kwargs = mock_client.chat.completions.create.call_args
     user_content = next(
@@ -274,3 +274,42 @@ async def test_synthesizer_node_chart_data_none_when_type_is_null():
 
     assert result.get("chart_data") is None
     assert result.get("final_output") == "Revenue was strong."
+
+
+# ---------------------------------------------------------------------------
+# Exact request kwargs (model-migration spec R4, R7.1; chart shares synthesizer settings)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_KWARGS = {"temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop", "tools"}
+
+
+async def test_extract_chart_data_sends_exact_kwargs():
+    logger = structlog.get_logger()
+    with patch("app.agent.synthesizer.openai_client") as mock_client:
+        mock_client.chat.completions.create = AsyncMock(return_value=_make_json_response({"chart_type": None}))
+        await _extract_chart_data({"step_0": _ok_envelope()}, logger)
+    kwargs = mock_client.chat.completions.create.await_args.kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "messages", "response_format"}
+    assert kwargs["model"] == "gpt-6-luna"
+    assert kwargs["reasoning_effort"] == "none"
+    assert kwargs["response_format"] == {"type": "json_object"}
+    assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_synthesizer_temperature_reaches_both_calls(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "SYNTHESIZER_TEMPERATURE", 0.2)
+    state = _make_state(
+        tool_results={"step_0": _ok_envelope()},
+        query="Show me a bar chart of Apple's revenue for the last 4 quarters",
+    )
+    with patch("app.agent.synthesizer.openai_client") as mock_client:
+        mock_client.chat.completions.create = AsyncMock(
+            side_effect=[_fake_text_stream(), _make_json_response(_bar_chart_payload())]
+        )
+        await synthesizer_node(state)
+    stream_call, chart_call = mock_client.chat.completions.create.await_args_list
+    assert stream_call.kwargs["temperature"] == 0.2 and stream_call.kwargs["stream"] is True
+    assert chart_call.kwargs["temperature"] == 0.2
+    assert chart_call.kwargs["model"] == stream_call.kwargs["model"] == "gpt-6-luna"

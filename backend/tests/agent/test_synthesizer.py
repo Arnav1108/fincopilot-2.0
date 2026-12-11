@@ -198,3 +198,37 @@ async def test_multi_document_chunks_show_distinct_filenames():
     user_content = next(m["content"] for m in messages if m["role"] == "user")
     assert "[Source: Apple_2024_10K.pdf]" in user_content
     assert "[Source: Apple_Q3_2024_earnings.pdf]" in user_content
+
+
+# ---------------------------------------------------------------------------
+# Exact request kwargs and server-side model (model-migration spec R4, R7.1, D1)
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_KWARGS = {"temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop", "tools"}
+
+
+async def test_synthesizer_sends_exact_kwargs():
+    _, mock_create = await _run_with_stream_mock(_make_state(reranked_chunks=[_chunk()]))
+    kwargs = mock_create.await_args_list[0].kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "messages", "stream"}
+    assert kwargs["model"] == "gpt-6-luna"
+    assert kwargs["reasoning_effort"] == "none"
+    assert kwargs["stream"] is True
+    assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_synthesizer_ignores_state_model():
+    """D1: a client-chosen model in state never reaches OpenAI."""
+    _, mock_create = await _run_with_stream_mock(_make_state(model="gpt-4o", reranked_chunks=[_chunk()]))
+    assert mock_create.await_args_list[0].kwargs["model"] == "gpt-6-luna"
+
+
+async def test_synthesizer_uses_settings_swap(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "SYNTHESIZER_MODEL", "gpt-5.4-mini")
+    monkeypatch.setattr(settings, "SYNTHESIZER_REASONING_EFFORT", "low")
+    monkeypatch.setattr(settings, "SYNTHESIZER_TEMPERATURE", 0.2)
+    _, mock_create = await _run_with_stream_mock(_make_state(reranked_chunks=[_chunk()]))
+    kwargs = mock_create.await_args_list[0].kwargs
+    assert (kwargs["model"], kwargs["reasoning_effort"], kwargs["temperature"]) == ("gpt-5.4-mini", "low", 0.2)

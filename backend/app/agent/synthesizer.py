@@ -7,7 +7,7 @@ import structlog
 
 from app.agent.state import AgentState
 from app.agent.stream_context import emit_event
-from app.config import settings
+from app.services.llm_params import chat_params
 from app.services.openai_client import openai_client
 
 _SYSTEM_PROMPT_RAG = """\
@@ -116,11 +116,12 @@ _REQUIRED_CHART_FIELDS = {"chart_type", "title", "x_axis_label", "y_axis_label",
 
 async def _extract_chart_data(
     successful: dict,
-    model: str,
     logger: structlog.BoundLogger,
 ) -> dict | None:
+    # Chart extraction shares the synthesizer's model settings (spec A7).
+    params = chat_params("synthesizer")
     t0 = time.monotonic()
-    logger.debug("chart_extraction_started", model=model, tool_count=len(successful))
+    logger.debug("chart_extraction_started", model=params["model"], tool_count=len(successful))
     try:
         tool_data_lines = [
             f"{envelope['tool_name']}: {json.dumps(envelope['data'])}"
@@ -129,13 +130,12 @@ async def _extract_chart_data(
         user_message = "Tool results:\n" + "\n".join(tool_data_lines)
 
         response = await openai_client.chat.completions.create(
-            model=model,
+            **params,
             messages=[
                 {"role": "system", "content": _CHART_EXTRACTION_PROMPT},
                 {"role": "user", "content": user_message},
             ],
             response_format={"type": "json_object"},
-            temperature=0.0,
         )
         raw = response.choices[0].message.content or "{}"
         payload = json.loads(raw)
@@ -187,7 +187,9 @@ async def synthesizer_node(state: AgentState) -> dict:
         else:
             system_prompt = _SYSTEM_PROMPT_LLM_ONLY
 
-        model = state.get("model") or settings.SYNTHESIZER_MODEL
+        # The server chooses the model (spec D1); state["model"] is not read here.
+        params = chat_params("synthesizer")
+        model = params["model"]
 
         # Build user message
         parts: list[str] = []
@@ -231,13 +233,12 @@ async def synthesizer_node(state: AgentState) -> dict:
         user_message = "\n\n".join(parts)
 
         response = await openai_client.chat.completions.create(
-            model=model,
+            **params,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message},
             ],
             stream=True,
-            temperature=0.2,
         )
 
         tokens: list[str] = []
@@ -257,7 +258,7 @@ async def synthesizer_node(state: AgentState) -> dict:
         elif not _chart_requested(state["query"]):
             logger.debug("chart_extraction_skipped", reason="not_requested")
         else:
-            chart_data = await _extract_chart_data(successful, model, logger)
+            chart_data = await _extract_chart_data(successful, logger)
 
         logger.debug(
             "synthesizer_completed",
