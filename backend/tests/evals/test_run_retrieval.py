@@ -17,6 +17,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User

@@ -18,15 +18,14 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 from evals import check_results, run_retrieval
 from evals.fakes import fake_embed
+from tests._db import TEST_DATABASE_URL
 
-_base, _ = settings.DATABASE_URL.rsplit("/", 1)
-TEST_URL = f"{_base}/fincopilot_test"
+TEST_URL = TEST_DATABASE_URL
 
 # (filename, doc_type, ticker, number of chunks): 14 + 13 + 13 = 40 chunks.
 DOCUMENTS = [
