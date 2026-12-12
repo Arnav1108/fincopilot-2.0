@@ -232,7 +232,7 @@ All tests patch the client's `chat.completions.create` (`AsyncMock` for async cl
   - Cost: 7.5× input and 9× output compared with gpt-6-luna.
 - **Caveat:** the docs don't say whether gpt-5.4-mini accepts JSON mode or temperature either. Temperature is no longer sent, so that one doesn't matter. Its JSON-mode behaviour is as unverified as luna's. A17 asks whether to add a second smoke run on gpt-5.4-mini.
 - **Single-step rollback** is possible (e.g. only `SYNTHESIZER_MODEL`), because each step is independent.
-- **Before 2027-01-14 only:** the same mechanism can point back at `gpt-4o-mini`/`gpt-4o`, with **empty** `*_REASONING_EFFORT` (these models are not reasoning models). That `max_completion_tokens` is accepted by gpt-4o was not re-verified from the docs.
+- **Before 2027-01-14 only:** the same mechanism can point back at `gpt-4o-mini`/`gpt-4o`, with **empty** `*_REASONING_EFFORT` (these models are not reasoning models). That `max_completion_tokens` is accepted by gpt-4o was not re-verified from the docs. Router and title are the exception (P1): D3 refuses an empty effort for them, so they stay on gpt-6-luna/`none` or roll back to gpt-5.4-mini/`none`.
 - **Effort rollback:** if a capped step (router, tool selector, title, memory) was raised above `none` and returns empty output, set its effort back to `none`.
 
 ## Railway deploy checklist
@@ -242,11 +242,11 @@ Deadline: production on gpt-6-luna **by 2027-01-07** (proposed; one week of buff
    - Mocked suite green in this worktree on `fincopilot_test_mig`.
    - Live `--smoke` approved and passed.
    - The PR is reviewed. Merging is yours; this branch is never pushed or merged by me.
-2. **Phase A: ship the code, keep the old models** (if before Jan 14; separates code risk from model risk). Set on the Railway service:
-   - `ROUTER_MODEL=gpt-4o-mini`, `PLANNER_MODEL=gpt-4o-mini`, `TOOL_SELECTOR_MODEL=gpt-4o-mini`, `SUMMARY_MODEL=gpt-4o-mini`, `MEMORY_EXTRACTION_MODEL=gpt-4o-mini`, `TITLE_MODEL=gpt-4o-mini`, `SYNTHESIZER_MODEL=gpt-4o`
-   - every `*_REASONING_EFFORT=` (empty)
+2. **Phase A: ship the code, keep the old models for five steps** (if before Jan 14; separates code risk from model risk). Set on the Railway service:
+   - `PLANNER_MODEL=gpt-4o-mini`, `TOOL_SELECTOR_MODEL=gpt-4o-mini`, `SUMMARY_MODEL=gpt-4o-mini`, `MEMORY_EXTRACTION_MODEL=gpt-4o-mini`, `SYNTHESIZER_MODEL=gpt-4o`, each with its `*_REASONING_EFFORT=` (empty; these are not reasoning models).
+   - `ROUTER_MODEL=gpt-6-luna`, `ROUTER_REASONING_EFFORT=none`, `TITLE_MODEL=gpt-6-luna`, `TITLE_REASONING_EFFORT=none`. **Changed at plan review (P1, accepted 2026-12-12):** D3 requires effort `none` for the router (cap 10) and title (cap 30) steps, and startup fails otherwise. An empty effort is refused, and the docs don't say whether `gpt-4o-mini` accepts `reasoning_effort="none"`, so these two steps go straight to gpt-6-luna in Phase A. The live smoke run (`docs/evals/model-migration-smoke.md`) exercised the router on gpt-6-luna/`none`. The title step is not in the eval graph and is first checked by the Phase A smoke check.
 
-   Then deploy the merged code. Run the smoke check (below). Expect old-model behaviour, except that temperature is no longer sent. That change is real and is reviewed in the smoke check.
+   Then deploy the merged code. Run the smoke check (below). Expect old-model behaviour for the five old-model steps, except that temperature is no longer sent. That change is real and is reviewed in the smoke check.
 3. **Phase B: switch models (env only).** Set all seven `*_MODEL=gpt-6-luna` and all seven `*_REASONING_EFFORT=none` (or the chosen synthesizer effort). Setting them explicitly, not relying on code defaults, avoids the env-drift problem in audit item 25 (`docs/audits/PRIORITIZED-BACKLOG.md:59`). Redeploy and run the smoke check.
 4. **Smoke check** (after each phase; ~5 live messages, a few cents):
    - Deploy logs: the app starts. A settings validation error would show here.
