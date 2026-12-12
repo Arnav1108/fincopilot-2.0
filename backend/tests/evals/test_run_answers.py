@@ -124,7 +124,7 @@ def test_initial_state_has_exactly_the_agent_state_keys():
         "user_id": str(USER_ID),
         "conversation_id": str(CONV_ID),
         "query": "What were Apple's FY24 net sales?",
-        "model": "gpt-4o",
+        "model": "gpt-6-luna",  # SYNTHESIZER_MODEL default (spec R1)
         "classification": "simple",
         "plan": [],
         "tool_results": {},
@@ -409,7 +409,7 @@ def agent_llm(monkeypatch):
         calls.append(kwargs)
         if kwargs.get("stream"):
             return _stream(ANSWER)
-        if kwargs.get("max_tokens") == 10:
+        if kwargs.get("max_completion_tokens") == 10:
             return _completion("simple")
         query = kwargs["messages"][-1]["content"].splitlines()[-1]
         tool_input = {"query": query}
@@ -534,7 +534,7 @@ async def test_stubbed_tool_calls_counted_per_example(
     async def create(**kwargs):
         if kwargs.get("stream"):
             return _stream("Live data is unavailable.")
-        if kwargs.get("max_tokens") == 10:
+        if kwargs.get("max_completion_tokens") == 10:
             return _completion("simple")
         return _completion(json.dumps({"tool_name": "financial_data", "input": {"ticker": "AAPL"}}))
 
@@ -726,7 +726,10 @@ async def test_manifest_mismatch_exits_2_before_openai(session_factory, answers_
 
 def test_cli_defaults():
     args = run_answers.parse_args([])
-    assert (args.model, args.judge_model, args.concurrency) == ("gpt-4o", "gpt-4o", 2)
+    from app.config import settings
+
+    assert (args.model, args.judge_model, args.concurrency) == (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL, 2)
+    assert (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL) == ("gpt-6-luna", "gpt-6-luna")
     assert args.limit is None and args.live_tools is False and args.no_langsmith is False
     with pytest.raises(SystemExit):
         run_answers.parse_args(["--limit", "0"])
@@ -1044,3 +1047,29 @@ async def test_smoke_no_langsmith_writes_smoke_files(
     assert await run_answers.run(args, session_factory=session_factory, judge_client=_judge_client()) == 0
     (json_path,) = answers_env["out"].glob("answers-smoke-*.json")
     assert json.loads(json_path.read_text(encoding="utf-8"))["config"]["smoke"] is True
+
+
+# ── --model / --judge-model apply to settings during the run (spec D1, A16) ──
+
+async def test_model_args_set_settings_for_the_run_only(monkeypatch):
+    from app.config import settings
+
+    seen = {}
+
+    async def fake_run(args, **kwargs):
+        seen["models"] = (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL)
+        return 0
+
+    monkeypatch.setattr(run_answers, "_run", fake_run)
+    before = (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL)
+    args = run_answers.parse_args(["--model", "gpt-5.4-mini", "--judge-model", "judge-x", "--no-langsmith"])
+    assert await run_answers.run(args, session_factory=None) == 0
+    assert seen["models"] == ("gpt-5.4-mini", "judge-x")
+    assert (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL) == before
+
+
+def test_initial_state_model_defaults_to_setting():
+    from app.config import settings
+
+    state = run_answers.build_initial_state(query="q", user_id="u", conversation_id="c", available_documents=[])
+    assert state["model"] == settings.SYNTHESIZER_MODEL

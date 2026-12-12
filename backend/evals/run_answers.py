@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger("evals.run_answers")
 
-DEFAULT_MODEL = "gpt-4o"  # matches chat.py's Form default
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 DEFAULT_CONCURRENCY = 2
@@ -183,18 +182,20 @@ def build_initial_state(
     user_id: uuid.UUID | str,
     conversation_id: uuid.UUID | str,
     available_documents: list[dict[str, Any]],
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """An ``AgentState`` with exactly the keys ``chat.py:220-243`` sets.
 
     Memory fields are empty (no summary, no recent messages, no analyst profile) so
     questions never contaminate each other.
     """
+    from app.config import settings
+
     return {
         "user_id": str(user_id),
         "conversation_id": str(conversation_id),
         "query": query,
-        "model": model,
+        "model": model or settings.SYNTHESIZER_MODEL,
         "classification": "simple",
         "plan": [],
         "tool_results": {},
@@ -715,7 +716,26 @@ async def run(
     args: argparse.Namespace, *, session_factory: Any, graph: Any = None, judge_client: Any = None,
     ls_client: Any = None, aevaluate_fn: Any = None,
 ) -> int:
-    """Run the answer eval and write the results. Returns the exit code."""
+    """Run the answer eval and write the results. Returns the exit code.
+
+    The server chooses the synthesizer model (spec D1), so ``--model`` and
+    ``--judge-model`` are applied to the settings for the length of the run.
+    """
+    from app.config import settings
+
+    saved = (settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL)
+    settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL = args.model, args.judge_model
+    try:
+        return await _run(args, session_factory=session_factory, graph=graph, judge_client=judge_client,
+                          ls_client=ls_client, aevaluate_fn=aevaluate_fn)
+    finally:
+        settings.SYNTHESIZER_MODEL, settings.JUDGE_MODEL = saved
+
+
+async def _run(
+    args: argparse.Namespace, *, session_factory: Any, graph: Any, judge_client: Any,
+    ls_client: Any, aevaluate_fn: Any,
+) -> int:
     from app.config import settings
 
     if not args.no_langsmith and not settings.LANGSMITH_API_KEY:
@@ -801,8 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, default=None,
                         help=f"seed manifest (default {DEFAULT_MANIFEST_PATH}, or {SMOKE_MANIFEST_PATH} with --smoke)")
     parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="agent model (default gpt-4o)")
-    parser.add_argument("--judge-model", default=evaluators.DEFAULT_JUDGE_MODEL, help="judge model (default gpt-4o)")
+    parser.add_argument("--model", default=None, help="synthesizer model (default: the SYNTHESIZER_MODEL setting)")
+    parser.add_argument("--judge-model", default=None, help="judge model (default: the JUDGE_MODEL setting)")
     parser.add_argument("--concurrency", type=_positive_int, default=DEFAULT_CONCURRENCY, help="parallel examples")
     parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--live-tools", action="store_true", help="un-stub the live-data tools (not document_finder)")
@@ -821,6 +841,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.golden = SMOKE_GOLDEN_PATH if args.smoke else DEFAULT_GOLDEN_PATH
     if args.manifest is None:
         args.manifest = SMOKE_MANIFEST_PATH if args.smoke else DEFAULT_MANIFEST_PATH
+    from app.config import settings
+
+    if args.model is None:
+        args.model = settings.SYNTHESIZER_MODEL
+    if args.judge_model is None:
+        args.judge_model = settings.JUDGE_MODEL
     return args
 
 

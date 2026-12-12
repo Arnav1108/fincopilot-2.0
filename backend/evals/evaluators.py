@@ -203,7 +203,8 @@ def router_override_predicate(query: str) -> bool:
 
 # ── LLM judges (spec reqs 66-68) ───────────────────────────────────────────
 
-DEFAULT_JUDGE_MODEL = "gpt-4o"
+# The judge model and effort come from the JUDGE_* settings (model-migration spec D4);
+# a ``model`` argument (``--judge-model``) overrides the model only.
 JUDGE_ATTEMPTS = 2  # one retry on unparsable JSON (spec edge case)
 
 # The synthesizer's hard-coded no-docs reply (synthesizer.py:178). An answer equal to it
@@ -254,7 +255,7 @@ def _check_abstention(data: Any) -> None:
         raise ValueError('judge reply must be {"abstained": bool}')
 
 
-async def _judge(system: str, user: str, check: Any, *, model: str, client: Any) -> tuple[dict | None, str | None]:
+async def _judge(system: str, user: str, check: Any, *, model: str | None, client: Any) -> tuple[dict | None, str | None]:
     """Ask the judge for JSON; retry once when the reply is unparsable or invalid.
 
     Returns ``(data, None)`` or, after the retry, ``(None, judge_error)``. API errors
@@ -264,12 +265,16 @@ async def _judge(system: str, user: str, check: Any, *, model: str, client: Any)
         from app.services.openai_client import openai_client
 
         client = openai_client
+    from app.services.llm_params import chat_params
+
+    params = chat_params("judge")
+    if model is not None:
+        params["model"] = model
     error = "no judge attempt made"
     for _ in range(JUDGE_ATTEMPTS):
         try:
             response = await client.chat.completions.create(
-                model=model,
-                temperature=0,
+                **params,
                 response_format={"type": "json_object"},
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             )
@@ -288,7 +293,7 @@ async def faithfulness(
     rag_used: bool,
     *,
     answerable: bool = True,
-    model: str = DEFAULT_JUDGE_MODEL,
+    model: str | None = None,
     client: Any = None,
 ) -> dict[str, Any]:
     """Share of the answer's claims supported by the synthesizer's chunks (spec req 66).
@@ -318,7 +323,7 @@ async def abstention(
     final_output: str,
     answerable: bool,
     *,
-    model: str = DEFAULT_JUDGE_MODEL,
+    model: str | None = None,
     client: Any = None,
 ) -> dict[str, Any]:
     """Binary abstention judge over the question and answer only (spec req 67).
