@@ -195,7 +195,8 @@ async def test_parity_top_k(db, test_user):
     default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 3)
     assert len(default) == 3
     assert _key(traced) == _key(default)
-    assert trace.top_k == 3 and trace.candidate_k == 9
+    assert trace.top_k == 3 and trace.dense_k == trace.fts_k == trace.rerank_candidates == 9
+    assert (trace.fusion, trace.fts_mode, trace.rrf_k) == ("linear", "and", 60)
 
 
 async def test_parity_sorting(db, test_user):
@@ -261,26 +262,32 @@ async def test_trace_empty_conversation(db, test_user):
     # Empty stages and the skipped_empty mode, with the timings reached so far.
     assert trace.rerank_mode == "skipped_empty"
     assert trace.vector == trace.fts == trace.merged == trace.final == []
-    assert trace.merged_pre_truncation_count == 0
-    assert trace.hybrid_search_applied is False and trace.fts_error is None
+    assert trace.fused_pre_truncation_count == 0
+    assert trace.fts_term_count is None and trace.fts_terms_dropped is None
+    assert trace.hnsw_ef_search is None and trace.hnsw_iterative_scan is None
     assert set(trace.timings_ms) == {"embed", "vector", "total"}
 
 
 async def test_trace_fts_match(db, test_user):
     conv, _ = await _fts_corpus(db, test_user)
     default, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
-    # Hybrid applied: a non-empty merged pool with both score parts.
-    assert trace.hybrid_search_applied is True
-    assert trace.fts_error is None
+    # Linear fusion with an FTS match: fusion_score = alpha*cosine + (1-alpha)*fts_norm,
+    # 0 for a side that did not find the chunk (req 41a).
     assert len(trace.fts) == 3
-    assert trace.merged and all(c.bm25_norm is not None for c in trace.merged)
-    assert trace.merged_pre_truncation_count >= len(trace.merged)
-    assert len(trace.merged) <= trace.candidate_k
+    assert any(c.fts_rank is not None for c in trace.merged)
+    assert trace.fused_pre_truncation_count >= len(trace.merged)
+    assert len(trace.merged) <= trace.rerank_candidates
     alpha = settings.HYBRID_SEARCH_ALPHA
+    fts_ids = [c.chunk_id for c in trace.fts]
     for c in trace.merged:
-        assert c.hybrid_score == pytest.approx(alpha * c.vector_score + (1 - alpha) * c.bm25_norm)
-    hybrid = [c.hybrid_score for c in trace.merged]
-    assert hybrid == sorted(hybrid, reverse=True)
+        dense = c.cosine if c.dense_rank is not None else 0.0
+        assert (c.fts_score is None) == (c.fts_norm is None) == (c.fts_rank is None)
+        if c.fts_rank is not None:
+            assert fts_ids[c.fts_rank - 1] == c.chunk_id and 0.0 <= c.fts_norm <= 1.0
+        assert c.fusion_score == pytest.approx(alpha * dense + (1 - alpha) * (c.fts_norm or 0.0))
+    assert [c.fusion_rank for c in trace.merged] == list(range(1, len(trace.merged) + 1))
+    fused = [c.fusion_score for c in trace.merged]
+    assert fused == sorted(fused, reverse=True)
     # Rerank is disabled by default, so the final list is the head of the pool.
     assert trace.rerank_mode == "disabled"
     assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[:2]]
@@ -291,14 +298,14 @@ async def test_trace_fts_no_match_pool_is_vector(db, test_user):
     conv, _ = await _fts_corpus(db, test_user)
     _, _, trace = await _both(test_user.id, conv.id, "zebra", 2)
     # Plan A12 / O1: the pool is the vector candidates, in order.
-    assert trace.hybrid_search_applied is False
-    assert trace.fts == [] and trace.fts_error is None
+    assert trace.fts == []
     assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
-    for merged, vector in zip(trace.merged, trace.vector):
-        assert merged.bm25_norm is None
-        assert merged.vector_score == pytest.approx(vector.score)
-        assert merged.hybrid_score == pytest.approx(vector.score)
-    assert trace.merged_pre_truncation_count == len(trace.vector)
+    for rank, (merged, vector) in enumerate(zip(trace.merged, trace.vector), start=1):
+        assert merged.dense_rank == merged.fusion_rank == rank and merged.fts_rank is None
+        assert merged.fts_score is None and merged.fts_norm is None
+        assert merged.cosine == pytest.approx(vector.score)
+        assert merged.fusion_score == pytest.approx(vector.score)
+    assert trace.fused_pre_truncation_count == len(trace.vector)
 
 
 async def test_trace_stages_respect_scope(db, test_user, test_user_2):
@@ -313,15 +320,14 @@ async def test_trace_stages_respect_scope(db, test_user, test_user_2):
     assert stage_ids == {mine.id}
     assert theirs.id not in stage_ids
 
-async def test_fts_raises_sets_fts_error_and_keeps_results(db, test_user):
+async def test_fts_raises_keeps_results(db, test_user):
+    # v1 behaviour until S3-6 (then the statement error propagates, req 49).
     conv, _ = await _fts_corpus(db, test_user)
     normal = await _retrieve(test_user.id, conv.id, "zebra", 2)
     boom = AsyncMock(side_effect=RuntimeError("tsquery boom"))
     with patch.object(RetrievalService, "_fts_query", boom):
         default, traced, trace = await _both(test_user.id, conv.id, "revenue", 2)
-    assert trace.fts_error == "tsquery boom"
     assert trace.fts == []
-    assert trace.hybrid_search_applied is False
     assert _key(traced) == _key(default)
     # With FTS failing, the results are the pure-vector ones (same as a no-match query).
     assert _key(default) == _key(normal)
@@ -362,13 +368,50 @@ async def test_rerank_modes(db, test_user, monkeypatch):
 
 
 async def test_trace_holds_no_content_or_query(db, test_user):
+    # Req 78: no chunk content, query text, FTS terms or query vector, v2 fields included.
     conv, chunks = await _fts_corpus(db, test_user)
-    _, _, trace = await _both(test_user.id, conv.id, "revenue", 2)
-    dumped = json.dumps(trace.model_dump(mode="json"))
-    assert "revenue" not in dumped.lower()
+    _, _, trace = await _both(test_user.id, conv.id, "revenue services", 2)
+    payload = trace.model_dump(mode="json")
+    dumped = json.dumps(payload)
+    assert "revenue" not in dumped.lower() and "services" not in dumped.lower()
     for chunk in chunks:
         assert chunk.content not in dumped
     assert str(chunks[0].id) in dumped or str(chunks[1].id) in dumped
+    assert not any(isinstance(v, list) and len(v) == 1536 for v in payload.values())
+
+
+def test_trace_v2_fields():
+    # Reqs 75-76 (rerank fields of req 77 arrive in S5).
+    assert set(RetrievalTrace.model_fields) == {
+        "top_k", "dense_k", "fts_k", "rrf_k", "rerank_candidates", "fusion", "fts_mode", "vector", "fts",
+        "fts_term_count", "fts_terms_dropped", "merged", "fused_pre_truncation_count", "hnsw_ef_search",
+        "hnsw_iterative_scan", "rerank_mode", "final", "timings_ms",
+    }
+    assert set(retrieval.MergedCandidate.model_fields) == {
+        "chunk_id", "dense_rank", "fts_rank", "cosine", "fts_score", "fts_norm", "fusion_score", "fusion_rank",
+    }
+
+
+def _with_cosine(c: float, dim: int) -> list[float]:
+    """A unit vector whose cosine with QUERY_EMB (e_1535) is ``c``."""
+    v = [0.0] * 1536
+    v[dim], v[-1] = (1 - c * c) ** 0.5, c
+    return v
+
+
+async def test_cosine_set_for_fts_only_candidates(db, test_user):
+    # top_k=1: legs and pool of 3. Dense leg: cosines 0.9, 0.8, 0.3 (0.2 is cut). The
+    # "revenue" chunk (cosine 0.05) is FTS-only; its hybrid 0.3 beats 0.7*0.3, so it is
+    # in the pool, and req 76 still gives it its real cosine.
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    for i, c in enumerate((0.9, 0.8, 0.3, 0.2)):
+        await make_chunk(db, doc.id, test_user.id, conv.id, f"operating note {i}", _with_cosine(c, i), i)
+    lone = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue rose", _with_cosine(0.05, 10), 4)
+    _, _, trace = await _both(test_user.id, conv.id, "revenue", 1)
+    (fts_only,) = [c for c in trace.merged if c.dense_rank is None]
+    assert fts_only.chunk_id == lone.id and fts_only.fts_rank == 1 and fts_only.fusion_rank == 3
+    assert fts_only.cosine == pytest.approx(0.05, abs=1e-5)
 
 
 # ── Tests 31-33: metadata-only LangSmith spans ─────────────────────────────

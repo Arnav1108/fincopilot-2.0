@@ -212,7 +212,7 @@ def score_k50(
 
     ``merged`` is the actual pre-rerank pool (plan A12): the vector candidates when FTS
     found nothing or raised. ``ann_truncated`` flags a vector stage that returned fewer
-    than ``candidate_k`` rows although the conversation holds at least that many chunks
+    than ``dense_k`` rows although the conversation holds at least that many chunks
     (audit F4).
     """
     ids = [r.chunk_id for r in results]
@@ -226,7 +226,7 @@ def score_k50(
         "first_ranks": ranks,
         "pool_recall": metrics.evidence_coverage_at_k(ranks, DIAGNOSTIC_K),
         "stage_coverage": {name: _stage_coverage(set(stage), sets) for name, stage in stages.items()},
-        "ann_truncated": len(trace.vector) < trace.candidate_k and conversation_chunks >= trace.candidate_k,
+        "ann_truncated": len(trace.vector) < trace.dense_k and conversation_chunks >= trace.dense_k,
         "counts": {**{name: len(stage) for name, stage in stages.items()}, "final": len(results)},
     }
 

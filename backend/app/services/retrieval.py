@@ -31,38 +31,98 @@ class StageCandidate(BaseModel):
 
 
 class MergedCandidate(BaseModel):
-    """One candidate of the pre-rerank pool, with the scores that ranked it.
+    """One candidate of the fused pool, with the scores and ranks that placed it
+    (spec req 76).
 
-    With hybrid search applied, ``hybrid_score = alpha * vector_score + (1 - alpha) *
-    bm25_norm``, where a side the chunk was not found by counts as 0.0. When FTS
-    returned no rows or raised, the pool is the vector candidates: ``bm25_norm`` is
-    None and ``hybrid_score`` is the cosine actually used for ranking.
+    ``dense_rank``/``fts_rank`` are the 1-based leg ranks (None when that leg did not
+    find the chunk). ``cosine`` is set for every row, FTS-only rows included.
+    ``fts_score`` is the raw ``ts_rank_cd``; ``fts_norm`` its min-max value over the
+    FTS leg (``linear`` only). ``fusion_score`` is the linear hybrid score (the cosine
+    when the FTS leg is empty) or the RRF sum; ``fusion_rank`` is the 1-based position
+    in the fused pool.
     """
 
     chunk_id: uuid.UUID
-    vector_score: float
-    bm25_norm: float | None
-    hybrid_score: float
+    dense_rank: int | None
+    fts_rank: int | None
+    cosine: float
+    fts_score: float | None
+    fts_norm: float | None
+    fusion_score: float
+    fusion_rank: int
 
 
 class RetrievalTrace(BaseModel):
-    """Stage-by-stage record of one ``retrieve`` call (``return_trace=True`` only).
+    """Stage-by-stage record of one ``retrieve`` call (``return_trace=True`` only;
+    spec reqs 75-76; the rerank fields of req 77 arrive in S5).
 
-    Holds ids, scores, counts and timings only: never chunk content, the query text
-    or the query vector.
+    Holds ids, scores, ranks, counts and timings only: never chunk content, the query
+    text, FTS terms or the query vector.
     """
 
     top_k: int
-    candidate_k: int
-    vector: list[StageCandidate]  # rank order; score = cosine similarity
-    fts: list[StageCandidate]  # rank order; score = raw ts_rank_cd
-    fts_error: str | None
-    merged: list[MergedCandidate]  # the actual pre-rerank pool, post-sort and truncation
-    merged_pre_truncation_count: int
-    hybrid_search_applied: bool
+    dense_k: int  # dense leg limit
+    fts_k: int  # FTS leg limit
+    rrf_k: int
+    rerank_candidates: int  # fused pool size
+    fusion: Literal["linear", "rrf"]
+    fts_mode: Literal["and", "or"]
+    vector: list[StageCandidate]  # dense leg in dense_rank order; score = cosine
+    fts: list[StageCandidate]  # FTS leg in fts_rank order; score = raw ts_rank_cd
+    fts_term_count: int | None  # None under FTS_MODE=and
+    fts_terms_dropped: int | None  # None under FTS_MODE=and
+    merged: list[MergedCandidate]  # the fused pool, in fusion_rank order
+    fused_pre_truncation_count: int
+    hnsw_ef_search: int | None  # the ef_search the prelude applied
+    hnsw_iterative_scan: str | None  # "strict_order" when the prelude set it
     rerank_mode: RerankMode
-    final: list[StageCandidate]
-    timings_ms: dict[str, float]  # embed, vector, fts, merge, rerank, total (as reached)
+    final: list[StageCandidate]  # score = similarity_score
+    timings_ms: dict[str, float]
+
+
+def _build_trace(
+    *,
+    top_k: int,
+    leg_k: int,
+    pool_k: int,
+    vector: list[StageCandidate],
+    fts: list[StageCandidate],
+    merged: list[MergedCandidate],
+    fused_pre_truncation_count: int,
+    rerank_mode: RerankMode,
+    final: list[StageCandidate],
+    timings_ms: dict[str, float],
+) -> RetrievalTrace:
+    """The v1 code path's trace: linear fusion with FTS_MODE=and, legs and pool of
+    ``top_k * LINEAR_POOL_MULTIPLIER``, no prelude yet."""
+    return RetrievalTrace(
+        top_k=top_k,
+        dense_k=leg_k,
+        fts_k=leg_k,
+        rrf_k=RRF_K,
+        rerank_candidates=pool_k,
+        fusion="linear",
+        fts_mode="and",
+        vector=vector,
+        fts=fts,
+        fts_term_count=None,
+        fts_terms_dropped=None,
+        merged=merged,
+        fused_pre_truncation_count=fused_pre_truncation_count,
+        hnsw_ef_search=None,
+        hnsw_iterative_scan=None,
+        rerank_mode=rerank_mode,
+        final=final,
+        timings_ms=timings_ms,
+    )
+
+
+def _cosine(a: Any, b: Any) -> float:
+    """Cosine similarity of two vectors (v1 code only: FTS-only rows have no SQL cosine)."""
+    dot = sum(float(x) * float(y) for x, y in zip(a, b))
+    na = sum(float(x) * float(x) for x in a) ** 0.5
+    nb = sum(float(y) * float(y) for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
 
 
 def _elapsed_ms(start: float) -> float:
@@ -406,18 +466,9 @@ class RetrievalService:
             )
             if return_trace:
                 timings["total"] = _elapsed_ms(t_total)
-                return [], RetrievalTrace(
-                    top_k=top_k,
-                    candidate_k=candidate_k,
-                    vector=[],
-                    fts=[],
-                    fts_error=None,
-                    merged=[],
-                    merged_pre_truncation_count=0,
-                    hybrid_search_applied=False,
-                    rerank_mode="skipped_empty",
-                    final=[],
-                    timings_ms=timings,
+                return [], _build_trace(
+                    top_k=top_k, leg_k=candidate_k, pool_k=candidate_k, vector=[], fts=[], merged=[],
+                    fused_pre_truncation_count=0, rerank_mode="skipped_empty", final=[], timings_ms=timings,
                 )
             return []
 
@@ -538,35 +589,35 @@ class RetrievalService:
             return results
 
         timings["total"] = _elapsed_ms(t_total)
-        if merge_parts is None:
-            merged_trace = [
-                MergedCandidate(
-                    chunk_id=c.chunk_id,
-                    vector_score=c.similarity_score,
-                    bm25_norm=None,
-                    hybrid_score=c.similarity_score,
-                )
-                for c in candidates
-            ]
-        else:
-            merged_trace = [
-                MergedCandidate(
-                    chunk_id=c.chunk_id,
-                    vector_score=merge_parts[c.chunk_id][0],
-                    bm25_norm=merge_parts[c.chunk_id][1],
-                    hybrid_score=c.similarity_score,
-                )
-                for c in candidates
-            ]
-        trace = RetrievalTrace(
+        dense_rank = {cid: i for i, (cid, _) in enumerate(dense_pairs, start=1)}
+        fts_rank = {chunk.id: i for i, (chunk, _, _) in enumerate(fts_rows, start=1)}
+        fts_raw = {chunk.id: float(score) for chunk, _, score in fts_rows}
+        fts_vectors = {chunk.id: chunk.embedding for chunk, _, _ in fts_rows}
+        merged_trace = []
+        for rank, c in enumerate(candidates, start=1):
+            cid = c.chunk_id
+            if cid in vector_map:
+                cosine = vector_map[cid].similarity_score
+            else:
+                cosine = _cosine(query_vec, fts_vectors[cid])
+            merged_trace.append(MergedCandidate(
+                chunk_id=cid,
+                dense_rank=dense_rank.get(cid),
+                fts_rank=fts_rank.get(cid),
+                cosine=cosine,
+                fts_score=fts_raw.get(cid),
+                fts_norm=merge_parts[cid][1] if merge_parts is not None and cid in fts_raw else None,
+                fusion_score=c.similarity_score,
+                fusion_rank=rank,
+            ))
+        trace = _build_trace(
             top_k=top_k,
-            candidate_k=candidate_k,
-            vector=[StageCandidate(chunk_id=chunk.id, score=float(1.0 - distance)) for chunk, _, distance in rows],
+            leg_k=candidate_k,
+            pool_k=candidate_k,
+            vector=[StageCandidate(chunk_id=cid, score=score) for cid, score in dense_pairs],
             fts=[StageCandidate(chunk_id=chunk.id, score=float(score)) for chunk, _, score in fts_rows],
-            fts_error=fts_error,
             merged=merged_trace,
-            merged_pre_truncation_count=merged_pre_truncation_count,
-            hybrid_search_applied=hybrid_search_applied,
+            fused_pre_truncation_count=merged_pre_truncation_count,
             rerank_mode=rerank_mode,
             final=[StageCandidate(chunk_id=c.chunk_id, score=c.similarity_score) for c in results],
             timings_ms=timings,

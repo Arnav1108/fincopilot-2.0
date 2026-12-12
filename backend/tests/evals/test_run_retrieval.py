@@ -309,7 +309,7 @@ async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_pat
     assert diag["pool_recall"] == 1.0 and diag["vector_stage_coverage"] == 1.0
     assert diag["merged_stage_coverage"] == 1.0
     assert 0.0 <= diag["fts_stage_coverage"] <= 1.0
-    # 30 chunks < candidate_k 150, so a short vector stage is not ANN truncation.
+    # 30 chunks < dense_k 150, so a short dense leg is not ANN truncation.
     assert diag["ann_truncated_count"] == 0
     assert set(out["by_category"]["narrative"]["diagnostic_k50"]) == set(diag)
 
@@ -322,18 +322,18 @@ async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_pat
     assert "(diagnostic)" in capsys.readouterr().out
 
 
-def _trace(vector, fts, merged, candidate_k):
+def _trace(vector, fts, merged, dense_k):
     def cands(ids):
         return [MagicMock(chunk_id=i) for i in ids]
 
-    return MagicMock(vector=cands(vector), fts=cands(fts), merged=cands(merged), candidate_k=candidate_k)
+    return MagicMock(vector=cands(vector), fts=cands(fts), merged=cands(merged), dense_k=dense_k)
 
 
 def test_score_k50_stage_coverage_and_ann_truncation():
     a, b, c, d = (uuid.uuid4() for _ in range(4))
     sets = [{a}, {b}]
     results = [MagicMock(chunk_id=i) for i in (c, a)]
-    trace = _trace(vector=[c, a], fts=[b], merged=[c, a], candidate_k=150)
+    trace = _trace(vector=[c, a], fts=[b], merged=[c, a], dense_k=150)
     scored = run_retrieval.score_k50(results, trace, sets, conversation_chunks=200)
     assert scored["first_ranks"] == [2, None]
     assert scored["pool_recall"] == 0.5
@@ -341,7 +341,7 @@ def test_score_k50_stage_coverage_and_ann_truncation():
     assert scored["ann_truncated"] is True  # 2 vector rows < 150 with 200 chunks available
     assert scored["counts"] == {"vector": 2, "fts": 1, "merged": 2, "final": 2}
     assert run_retrieval.score_k50(results, trace, sets, conversation_chunks=149)["ann_truncated"] is False
-    full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, candidate_k=150)
+    full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, dense_k=150)
     assert run_retrieval.score_k50(results, full, sets, conversation_chunks=500)["ann_truncated"] is False
 
 

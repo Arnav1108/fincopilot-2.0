@@ -28,7 +28,7 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
     sets = [{a}, {b}]
     results = [MagicMock(chunk_id=cid, document_id=doc, similarity_score=0.8) for cid in (a, other, b)]
     trace = MagicMock(vector=[MagicMock(chunk_id=c) for c in (a, other, b)], fts=[MagicMock(chunk_id=a)],
-                      merged=[MagicMock(chunk_id=c) for c in (a, other, b)], candidate_k=150,
+                      merged=[MagicMock(chunk_id=c) for c in (a, other, b)], dense_k=150,
                       timings_ms={"embed": 1.0, "vector": 2.0, "total": 5.0})
     records = [{
         "id": "q001", "category": "cross_company", "error": None,
