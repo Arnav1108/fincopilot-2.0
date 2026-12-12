@@ -88,11 +88,13 @@ async def _embed_query(query: str) -> list[float]:
 class _RetrievalSpans:
     """Metadata-only LangSmith spans for one ``retrieve`` call.
 
-    A parent ``retrieval`` span with children ``retrieval.embed``,
-    ``retrieval.vector_search``, ``retrieval.fts``, ``retrieval.merge`` and
-    ``retrieval.rerank``. Inputs hold only ``top_k``, ``candidate_k``, ``query_length``
-    and ``doc_ids_count``; outputs hold only counts, chunk ids, scores, latencies and
-    flags. Never the query text, chunk content, the query vector or the session.
+    A parent ``retrieval`` span with children ``retrieval.embed``, ``retrieval.search``
+    and ``retrieval.rerank`` (spec req 111). ``retrieval.search`` covers the dense leg,
+    the FTS leg and the fusion; its outputs are the dense, FTS and fused counts, ids,
+    scores and ranks, ``hnsw_ef_search_applied`` and ``latency_ms``. Inputs hold only
+    ``top_k``, ``candidate_k``, ``query_length`` and ``doc_ids_count``; outputs hold
+    only counts, chunk ids, scores, ranks, latencies and flags. Never the query text,
+    chunk content, the query vector or the session.
 
     Does nothing (and makes no LangSmith call) unless tracing is enabled. Any error
     from the tracing library, or from building span payloads, is swallowed and logged
@@ -169,6 +171,11 @@ def _ids_and_scores(pairs: list[tuple[uuid.UUID, float]]) -> dict[str, Any]:
         "chunk_ids": [str(cid) for cid, _ in pairs],
         "scores": [float(score) for _, score in pairs],
     }
+
+
+def _ranked(pairs: list[tuple[uuid.UUID, float]]) -> dict[str, Any]:
+    """``_ids_and_scores`` plus 1-based ranks, for one stage of ``retrieval.search``."""
+    return {**_ids_and_scores(pairs), "ranks": list(range(1, len(pairs) + 1))}
 
 _CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
@@ -342,8 +349,9 @@ class RetrievalService:
         # Fetch extra candidates so the reranker has a pool to work with.
         candidate_k = top_k * LINEAR_POOL_MULTIPLIER
 
-        spans.open("retrieval.vector_search")
-        t_stage = time.perf_counter()
+        spans.open("retrieval.search")
+        t_search = time.perf_counter()
+        t_stage = t_search
         distance_expr = DocumentChunk.embedding.cosine_distance(query_vec).label("distance")
 
         conditions = [
@@ -364,16 +372,20 @@ class RetrievalService:
         result = await db.execute(stmt)
         rows = result.all()
         timings["vector"] = _elapsed_ms(t_stage)
-        spans.close(
-            "retrieval.vector_search",
-            lambda: {
-                **_ids_and_scores([(chunk.id, 1.0 - distance) for chunk, _, distance in rows]),
-                "candidate_k": candidate_k,
-                "latency_ms": timings["vector"],
-            },
-        )
+        dense_pairs = [(chunk.id, float(1.0 - distance)) for chunk, _, distance in rows]
 
         if not rows:
+            spans.close(
+                "retrieval.search",
+                lambda: {
+                    "dense": _ranked(dense_pairs),
+                    "fts": _ranked([]),
+                    "fused": _ranked([]),
+                    "fts_error": None,
+                    "hnsw_ef_search_applied": None,
+                    "latency_ms": _elapsed_ms(t_search),
+                },
+            )
             logger.debug(
                 "retrieval_complete",
                 user_id=str(user_id),
@@ -416,7 +428,6 @@ class RetrievalService:
         }
 
         # FTS query — exception caught here; empty result triggers pure-vector fallback
-        spans.open("retrieval.fts")
         t_stage = time.perf_counter()
         fts_rows: list = []
         fts_error: str | None = None
@@ -426,16 +437,7 @@ class RetrievalService:
             logger.warning("fts_query_failed", error=str(exc))
             fts_error = str(exc)
         timings["fts"] = _elapsed_ms(t_stage)
-        spans.close(
-            "retrieval.fts",
-            lambda: {
-                **_ids_and_scores([(chunk.id, score) for chunk, _, score in fts_rows]),
-                "fts_error": _span_error(fts_error),
-                "latency_ms": timings["fts"],
-            },
-        )
 
-        spans.open("retrieval.merge")
         t_stage = time.perf_counter()
         # chunk_id -> (vector_score, bm25_norm) as used in the hybrid score; trace only.
         merge_parts: dict[uuid.UUID, tuple[float, float]] | None = None
@@ -487,14 +489,15 @@ class RetrievalService:
             )
         timings["merge"] = _elapsed_ms(t_stage)
         spans.close(
-            "retrieval.merge",
+            "retrieval.search",
             lambda: {
-                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in candidates]),
-                "vector_count": len(rows),
-                "fts_count": len(fts_rows),
-                "merged_pre_truncation_count": merged_pre_truncation_count,
-                "hybrid_search_applied": hybrid_search_applied,
-                "latency_ms": timings["merge"],
+                "dense": _ranked(dense_pairs),
+                "fts": _ranked([(chunk.id, float(score)) for chunk, _, score in fts_rows]),
+                "fused": _ranked([(c.chunk_id, c.similarity_score) for c in candidates]),
+                "fused_pre_truncation_count": merged_pre_truncation_count,
+                "fts_error": _span_error(fts_error),
+                "hnsw_ef_search_applied": None,  # set from S3-6 (v2 prelude)
+                "latency_ms": _elapsed_ms(t_search),
             },
         )
 

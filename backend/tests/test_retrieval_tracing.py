@@ -373,14 +373,7 @@ async def test_trace_holds_no_content_or_query(db, test_user):
 
 # ── Tests 31-33: metadata-only LangSmith spans ─────────────────────────────
 
-SPAN_NAMES = {
-    "retrieval",
-    "retrieval.embed",
-    "retrieval.vector_search",
-    "retrieval.fts",
-    "retrieval.merge",
-    "retrieval.rerank",
-}
+SPAN_NAMES = {"retrieval", "retrieval.embed", "retrieval.search", "retrieval.rerank"}
 SPAN_QUERY = "revenue OR quokka"
 
 
@@ -409,7 +402,7 @@ async def _traced_retrieve(client, user_id, conv_id, query=SPAN_QUERY, top_k=2):
     return results
 
 
-async def test_spans_parent_and_five_children_metadata_only(db, test_user):
+async def test_spans_parent_and_three_children_metadata_only(db, test_user):
     conv, chunks = await _fts_corpus(db, test_user)
     client = _mock_ls_client()
     results = await _traced_retrieve(client, test_user.id, conv.id)
@@ -432,9 +425,16 @@ async def test_spans_parent_and_five_children_metadata_only(db, test_user):
     outputs = {r["name"]: r["outputs"] for r in updated}
     assert outputs["retrieval.embed"]["model"] == settings.EMBEDDING_MODEL_ID == "text-embedding-3-small"
     assert outputs["retrieval.embed"]["dims"] == 1536
-    assert outputs["retrieval.vector_search"]["count"] == 6
-    assert outputs["retrieval.fts"]["count"] == 3 and outputs["retrieval.fts"]["fts_error"] is None
-    assert outputs["retrieval.merge"]["hybrid_search_applied"] is True
+    search = outputs["retrieval.search"]
+    assert set(search) == {
+        "dense", "fts", "fused", "fused_pre_truncation_count", "fts_error", "hnsw_ef_search_applied", "latency_ms",
+    }
+    assert search["dense"]["count"] == 6 and search["fts"]["count"] == 3 and search["fts_error"] is None
+    for stage in ("dense", "fts", "fused"):
+        assert set(search[stage]) == {"count", "chunk_ids", "scores", "ranks"}
+        assert search[stage]["ranks"] == list(range(1, search[stage]["count"] + 1))
+    assert search["fused"]["count"] == 6 and search["fused_pre_truncation_count"] >= 6
+    assert search["hnsw_ef_search_applied"] is None  # v1 code: no prelude yet
     assert outputs["retrieval.rerank"]["rerank_mode"] == "disabled"
     assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
     assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]
@@ -454,11 +454,13 @@ async def test_spans_closed_on_early_return(db, test_user):
     conv = await make_conversation(db, test_user.id)
     client = _mock_ls_client()
     assert await _traced_retrieve(client, test_user.id, conv.id) == []
-    names = {"retrieval", "retrieval.embed", "retrieval.vector_search"}
+    names = {"retrieval", "retrieval.embed", "retrieval.search"}
     assert {r["name"] for r in _runs(client, "create_run")} == names
     updated = {r["name"]: r for r in _runs(client, "update_run")}
     assert set(updated) == names
     assert updated["retrieval"]["outputs"]["rerank_mode"] == "skipped_empty"
+    search = updated["retrieval.search"]["outputs"]
+    assert search["dense"]["count"] == 0 and search["fts"]["count"] == 0 and search["fused"]["count"] == 0
 
 
 async def test_spans_closed_when_retrieve_raises(db, test_user):
