@@ -19,9 +19,14 @@ It is derived directly from the source. Key files referenced throughout:
 | Tools | `app/tools/*.py` |
 | Document ingestion | `app/tasks/ingestion.py` |
 
-> **Model configuration** (`app/config.py`): router / planner / tool-selector /
-> summary / memory-extraction all default to `gpt-4o-mini`; the synthesizer
-> defaults to `gpt-4o` (overridable per-request via the `model` form field).
+> **Model configuration** (`app/config.py`, `app/services/llm_params.py`): each
+> chat step (router, planner, tool selector, synthesizer + chart extraction,
+> summary, memory extraction, title, eval judge) has `<STEP>_MODEL` (default
+> `gpt-6-luna`), `<STEP>_REASONING_EFFORT` (default `none`; judge `low`) and
+> `<STEP>_TEMPERATURE` (default unset = not sent), all settable by env var. Steps
+> with an output cap under 256 tokens (router, title) must use effort `none` or
+> startup fails. The server chooses the synthesizer model; a client `model` form
+> field is ignored (`docs/specs/model-migration.md`).
 > Embeddings use `text-embedding-3-small` (1536-dim). The cross-encoder reranker
 > is `cross-encoder/ms-marco-MiniLM-L-6-v2`. Hybrid-search blend weight
 > `HYBRID_SEARCH_ALPHA = 0.7`.
