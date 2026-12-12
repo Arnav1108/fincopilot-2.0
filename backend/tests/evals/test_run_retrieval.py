@@ -345,6 +345,20 @@ def test_score_k50_stage_coverage_and_ann_truncation():
     assert run_retrieval.score_k50(results, full, sets, conversation_chunks=500)["ann_truncated"] is False
 
 
+def test_score_k50_pool_comes_from_first_50_of_merged():
+    # Req 79: pool_recall and merged coverage read trace.merged[:50], not the final list.
+    a, b = uuid.uuid4(), uuid.uuid4()
+    filler = [uuid.uuid4() for _ in range(50)]
+    sets = [{a}, {b}]
+    results = [MagicMock(chunk_id=i) for i in filler]  # final list holds neither
+    trace = _trace(vector=filler, fts=[], merged=[a, *filler[:49], b], dense_k=150)
+    scored = run_retrieval.score_k50(results, trace, sets, conversation_chunks=60)
+    assert scored["first_ranks"] == [None, None]
+    assert scored["pool_recall"] == 0.5  # a is at pool rank 1; b is at 51, outside the first 50
+    assert scored["stage_coverage"]["merged"] == 0.5
+    assert scored["counts"]["merged"] == 50 and scored["ann_truncated"] is False
+
+
 # ── test 10a and req 49 (Markdown, --smoke) ───────────────────────────────
 
 def test_smoke_defaults_and_explicit_paths():

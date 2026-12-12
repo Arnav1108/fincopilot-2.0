@@ -208,23 +208,26 @@ def _stage_coverage(ids: set[uuid.UUID], sets: list[set[uuid.UUID]]) -> float:
 def score_k50(
     results: list[Any], trace: Any, sets: list[set[uuid.UUID]], conversation_chunks: int
 ) -> dict[str, Any]:
-    """Diagnostic metrics for one ``top_k=50, return_trace=True`` call (spec req 44).
+    """Diagnostic metrics for one ``top_k=50, return_trace=True`` call (spec reqs 44, 79).
 
-    ``merged`` is the actual pre-rerank pool (plan A12): the vector candidates when FTS
-    found nothing or raised. ``ann_truncated`` flags a vector stage that returned fewer
-    than ``dense_k`` rows although the conversation holds at least that many chunks
-    (audit F4).
+    ``merged`` is the fused pool (``trace.merged``, ``rerank_candidates`` long; with
+    ``FUSION=linear`` and ``top_k=50`` it holds up to 150). ``pool_recall`` and the
+    ``merged`` stage coverage use its first 50 ids, not the final list, which keeps
+    Phase 0's definition for the baseline rung. ``ann_truncated`` flags a dense leg that
+    returned fewer than ``dense_k`` rows although the conversation holds at least that
+    many chunks (audit F4).
     """
     ids = [r.chunk_id for r in results]
     ranks = metrics.first_ranks(ids[:DIAGNOSTIC_K], sets)
+    pool = [c.chunk_id for c in trace.merged][:DIAGNOSTIC_K]
     stages = {
         "vector": [c.chunk_id for c in trace.vector],
         "fts": [c.chunk_id for c in trace.fts],
-        "merged": [c.chunk_id for c in trace.merged],
+        "merged": pool,
     }
     return {
         "first_ranks": ranks,
-        "pool_recall": metrics.evidence_coverage_at_k(ranks, DIAGNOSTIC_K),
+        "pool_recall": metrics.evidence_coverage_at_k(metrics.first_ranks(pool, sets), DIAGNOSTIC_K),
         "stage_coverage": {name: _stage_coverage(set(stage), sets) for name, stage in stages.items()},
         "ann_truncated": len(trace.vector) < trace.dense_k and conversation_chunks >= trace.dense_k,
         "counts": {**{name: len(stage) for name, stage in stages.items()}, "final": len(results)},
@@ -350,7 +353,11 @@ def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
     ) + [""]
 
     diag_keys = list(summary["diagnostic_k50"])
-    lines += ["## Diagnostics (top_k=50, diagnostic)", ""] + _table(
+    lines += [
+        "## Diagnostics (top_k=50, diagnostic)", "",
+        "`pool_recall` and `merged_stage_coverage` use the first 50 ids of the fused pool "
+        "(`trace.merged`), whose size is the trace's `rerank_candidates`.", "",
+    ] + _table(
         ["scope", "n", *diag_keys],
         [["overall", summary["n_answerable"] - summary["n_errors"], *summary["diagnostic_k50"].values()]]
         + [[cat, sec["n"], *(sec["diagnostic_k50"][k] for k in diag_keys)]
