@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import Callable
@@ -12,7 +13,8 @@ import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
-from sqlalchemy import Select, func, select, true
+from sqlalchemy import Select, case, cast, func, literal, select, true
+from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -299,7 +301,7 @@ def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> Ch
     )
 
 
-# ── Statement builders (spec reqs 35, 39; D1) ──────────────────────────
+# ── Statement builders (spec reqs 35, 39-43; D1) ──────────────────────────
 #
 # Everything the caller supplies (ids, the query vector, the query text, filters) is a
 # bind parameter. The only Python-side choice is which fixed fragments to include.
@@ -320,6 +322,29 @@ class PreludeResult:
     ef_search: int
     iterative_scan: str | None  # "strict_order", or None when not set
     tickers: list[str]  # distinct lower-cased tickers of the conversation, sorted
+
+
+@dataclass(frozen=True)
+class SearchRow:
+    """One fused-pool row of the search statement, in ``fusion_rank`` order."""
+
+    chunk: DocumentChunk
+    document: Document
+    dense_rank: int | None
+    fts_rank: int | None
+    cosine: float  # 1 - cosine distance, for every row (req 42)
+    fts_score: float | None  # raw ts_rank_cd
+    fts_norm: float | None
+    fusion_score: float
+    fusion_rank: int
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    rows: list[SearchRow]
+    dense: list[tuple[uuid.UUID, float]]  # dense leg in dense_rank order; cosine
+    fts: list[tuple[uuid.UUID, float]]  # FTS leg in fts_rank order; raw ts_rank_cd
+    fused_pre_truncation_count: int
 
 
 def _scope_conditions(user_id: uuid.UUID, conversation_id: uuid.UUID, filters: RetrievalFilters | None) -> list:
@@ -380,6 +405,125 @@ def dense_leg_statement(
     )
 
 
+def _search_statement(
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    query: str,
+    query_vec: list[float],
+    *,
+    dense_k: int,
+    fts_k: int,
+    pool_k: int,
+    fusion: Literal["linear"] = "linear",
+    fts_mode: Literal["and"] = "and",
+    filters: RetrievalFilters | None = None,
+) -> Select:
+    """Reqs 38-43: dense leg, FTS leg and fusion in one statement.
+
+    Linear fusion (req 41a): ``alpha * cosine + (1 - alpha) * fts_norm`` with 0 for a
+    side that did not find the chunk, ``fts_norm`` min-max over the FTS leg (1.0 when
+    all values are equal), and the cosine alone when the FTS leg is empty. Ties break
+    on the chunk id (D3). The first row also carries both legs as JSON (trace only).
+    """
+    if fusion != "linear" or fts_mode != "and":
+        raise ValueError(f"unsupported fusion/fts_mode: {fusion}/{fts_mode}")
+    dense_raw = dense_leg_statement(user_id, conversation_id, query_vec, limit=dense_k, filters=filters).subquery(
+        "dense_raw"
+    )
+    dense = select(
+        dense_raw.c.id,
+        (1 - dense_raw.c.distance).label("cosine"),
+        func.row_number().over(order_by=(dense_raw.c.distance, dense_raw.c.id)).label("dense_rank"),
+    ).cte("dense")
+
+    tsq = func.websearch_to_tsquery("english", query)
+    fts_score = cast(func.ts_rank_cd(DocumentChunk.content_tsv, tsq), DOUBLE_PRECISION)
+    fts_raw = (
+        select(DocumentChunk.id.label("id"), fts_score.label("fts_score"))
+        .where(*_scope_conditions(user_id, conversation_id, filters), DocumentChunk.content_tsv.op("@@")(tsq))
+        .order_by(fts_score.desc(), DocumentChunk.id)
+        .limit(fts_k)
+        .subquery("fts_raw")
+    )
+    fts = select(
+        fts_raw.c.id,
+        fts_raw.c.fts_score,
+        func.row_number().over(order_by=(fts_raw.c.fts_score.desc(), fts_raw.c.id)).label("fts_rank"),
+        func.min(fts_raw.c.fts_score).over().label("lo"),
+        func.max(fts_raw.c.fts_score).over().label("hi"),
+    ).cte("fts")
+
+    alpha = float(settings.HYBRID_SEARCH_ALPHA)
+    fts_norm = case(
+        (fts.c.id.is_(None), None),
+        (fts.c.hi == fts.c.lo, literal(1.0, DOUBLE_PRECISION)),
+        else_=(fts.c.fts_score - fts.c.lo) / (fts.c.hi - fts.c.lo),
+    )
+    fts_empty = select(func.count()).select_from(fts).scalar_subquery() == 0
+    fusion_score = case(
+        (fts_empty, dense.c.cosine),
+        else_=literal(alpha, DOUBLE_PRECISION) * func.coalesce(dense.c.cosine, 0.0)
+        + literal(1.0 - alpha, DOUBLE_PRECISION) * func.coalesce(fts_norm, 0.0),
+    )
+    scored = (
+        select(
+            func.coalesce(dense.c.id, fts.c.id).label("id"),
+            dense.c.dense_rank,
+            fts.c.fts_rank,
+            fts.c.fts_score,
+            fts_norm.label("fts_norm"),
+            fusion_score.label("fusion_score"),
+        )
+        .select_from(dense.join(fts, dense.c.id == fts.c.id, full=True))
+        .cte("scored")
+    )
+    pool = (
+        select(
+            scored,
+            func.row_number().over(order_by=(scored.c.fusion_score.desc(), scored.c.id)).label("fusion_rank"),
+            func.count().over().label("pre_count"),
+        )
+        .order_by(scored.c.fusion_score.desc(), scored.c.id)
+        .limit(pool_k)
+        .cte("pool")
+    )
+
+    dense_json = select(
+        func.json_agg(aggregate_order_by(func.json_build_array(dense.c.id, dense.c.cosine), dense.c.dense_rank))
+    ).scalar_subquery()
+    fts_json = select(
+        func.json_agg(aggregate_order_by(func.json_build_array(fts.c.id, fts.c.fts_score), fts.c.fts_rank))
+    ).scalar_subquery()
+    first = pool.c.fusion_rank == 1
+    return (
+        select(
+            DocumentChunk,
+            Document,
+            pool.c.dense_rank,
+            pool.c.fts_rank,
+            (1 - DocumentChunk.embedding.cosine_distance(query_vec)).label("cosine"),
+            pool.c.fts_score,
+            pool.c.fts_norm,
+            pool.c.fusion_score,
+            pool.c.fusion_rank,
+            pool.c.pre_count,
+            case((first, dense_json), else_=None).label("dense_leg"),
+            case((first, fts_json), else_=None).label("fts_leg"),
+        )
+        .select_from(pool)
+        .join(DocumentChunk, DocumentChunk.id == pool.c.id)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .order_by(pool.c.fusion_rank)
+    )
+
+
+def _leg(value: Any) -> list[tuple[uuid.UUID, float]]:
+    if value is None:
+        return []
+    items = json.loads(value) if isinstance(value, str) else value
+    return [(uuid.UUID(cid), float(score)) for cid, score in items]
+
+
 async def _run_prelude(
     db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID, *, ef_search: int, iterative_scan: bool
 ) -> PreludeResult:
@@ -391,6 +535,31 @@ async def _run_prelude(
         ef_search=int(first.ef_search),
         iterative_scan=first.iterative_scan if iterative_scan else None,
         tickers=sorted(r.ticker for r in rows if r.ticker is not None),
+    )
+
+
+async def _run_search(db: AsyncSession, statement: Select) -> SearchResult:
+    rows = (await db.execute(statement)).all()
+    if not rows:
+        return SearchResult(rows=[], dense=[], fts=[], fused_pre_truncation_count=0)
+    return SearchResult(
+        rows=[
+            SearchRow(
+                chunk=r.DocumentChunk,
+                document=r.Document,
+                dense_rank=r.dense_rank,
+                fts_rank=r.fts_rank,
+                cosine=float(r.cosine),
+                fts_score=None if r.fts_score is None else float(r.fts_score),
+                fts_norm=None if r.fts_norm is None else float(r.fts_norm),
+                fusion_score=float(r.fusion_score),
+                fusion_rank=int(r.fusion_rank),
+            )
+            for r in rows
+        ],
+        dense=_leg(rows[0].dense_leg),
+        fts=_leg(rows[0].fts_leg),
+        fused_pre_truncation_count=int(rows[0].pre_count),
     )
 
 
