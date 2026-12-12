@@ -11,8 +11,9 @@ concurrently. The backfill and the index run in autocommit blocks (the 0007 patt
 so each document's UPDATE commits on its own and the index build does not hold a
 transaction open.
 
-Plan amendment A32: the backfill writes NULLIF(upper(btrim(ticker)), ''), so an empty
-or whitespace-only document ticker becomes NULL on its chunks, as ingestion does (req 70).
+Plan amendment A32: the backfill writes NULLIF(upper(btrim(ticker, E' \\t\\r\\n')), ''), so an
+empty or whitespace-only (space, tab, CR, LF) document ticker becomes NULL on its chunks,
+as ingestion's str.strip() does (req 70).
 """
 import logging
 
@@ -31,7 +32,7 @@ INDEX_NAME = "ix_document_chunks_conv_ticker_form"
 
 BACKFILL_ONE_DOCUMENT = sa.text("""
     UPDATE document_chunks
-    SET ticker = NULLIF(upper(btrim(d.ticker)), ''), form_type = d.doc_type
+    SET ticker = NULLIF(upper(btrim(d.ticker, E' \\t\\r\\n')), ''), form_type = d.doc_type
     FROM documents d
     WHERE d.id = document_chunks.document_id
       AND document_chunks.document_id = :doc_id

@@ -27,7 +27,7 @@
   - The final session's answers run becomes the new answers baseline.
   - Details are in A30.
 - **Amendment A31 (2026-12-12), from the G-S0 review.** Two steps are added: S0-3 (stale `test_document_status_stream.py` fixtures, tests only) and F1 (ingestion temp-file cleanup, an app fix, right after S1-1). Details are in A31.
-- **Amendment A32 (2026-12-13), from the STOP-MIG-1 review.** The `0012` backfill writes `NULLIF(upper(btrim(d.ticker)), '')`, so an empty or whitespace ticker becomes NULL, as ingestion does (req 70). The S2-1 round trip adds rows with an empty and a whitespace-only ticker that must end up NULL. Details are in A32.
+- **Amendment A32 (2026-12-13), from the STOP-MIG-1 review.** The `0012` backfill writes `NULLIF(upper(btrim(d.ticker, E' \t\r\n')), '')`, so an empty or whitespace ticker (space, tab, CR, LF) becomes NULL, as ingestion's `.strip()` does (req 70). The S2-1 round trip adds rows with empty, space-only, tab-only and newline-only tickers that must end up NULL. Details are in A32.
 
 ## Conventions
 - **Location.** Everything happens in worktree `C:\Users\KIIT0001\Desktop\fincopilot-rag-p1`, branch `rag/p1-retrieval`, as one sequential session with no terminal lanes. Python runs from `backend\` with `venv\Scripts\activate` (Python 3.11.9). Git runs from the worktree root, and paths in this plan are relative to it.
@@ -377,9 +377,9 @@ Review `0012` and `test_migrations.py` before running them. The test must refuse
 
 ### S2-1: migration 0012 and round-trip test
 - **Files:** C `backend/alembic/versions/0012_chunk_filter_columns.py`, C `backend/tests/test_migrations.py`.
-  - Upgrade: columns; per-document backfill in `autocommit_block` that logs counts (ticker through `NULLIF(upper(btrim(d.ticker)), '')`, A32); `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, following the `0007:64-70` pattern.
+  - Upgrade: columns; per-document backfill in `autocommit_block` that logs counts (ticker through `NULLIF(upper(btrim(d.ticker, E' \t\r\n')), '')`, A32); `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, following the `0007:64-70` pattern.
   - Downgrade: drop the index, then `form_type`, then `ticker`.
-  - Round trip: `upgrade 0011` → insert documents and chunks (tickers `" aapl "`, NULL, `""` and `"   "`; A32) → `upgrade head` (backfill checked) → `downgrade 0011` (columns and index gone) → `upgrade head` → drop the DB. Without `CREATEDB` the test is skipped with that reason (R8).
+  - Round trip: `upgrade 0011` → insert documents and chunks (tickers `" aapl "`, NULL, `""`, `"   "`, `"\t\t"` and `"\r\n"`; A32) → `upgrade head` (backfill checked) → `downgrade 0011` (columns and index gone) → `upgrade head` → drop the DB. Without `CREATEDB` the test is skipped with that reason (R8).
 - **Depends on:** S1 check, STOP-MIG-1. **Req:** 65, 66, 67, 68, D7.
 - **Verify:**
   - `python -m pytest tests/test_migrations.py -q -rs` passes, or is skipped with the CREATEDB reason. If skipped, run the manual round trip on a scratch DB with `docker exec` and put the commands and output in the commit body.
@@ -409,7 +409,7 @@ Confirm that the source is `fincopilot`, the seeded Phase 0 DB, and that it is r
 3. Set the DATABASE_URL line and its check (Conventions), then run `alembic current`, which shows `0011`, then `alembic upgrade head`.
 4. Manual verification 1:
    - `\d document_chunks` shows both columns and `ix_document_chunks_conv_ticker_form`.
-   - `SELECT count(*) FROM document_chunks WHERE ticker IS NULL` returns 0.
+   - `SELECT count(*) FROM document_chunks WHERE ticker IS NULL` returns the number of chunks whose document has no ticker (288 on `fincopilot`, A32.5), and the A32.5 consistency check returns 0.
    - Seed check under the guard: `$env:PYTHONPATH="$S\netblock"`, the copy's `DATABASE_URL` and its `EndsWith` check, then `python -m evals.seed_corpus seed`.
      - `seed_corpus` has no verify-only subcommand: its subcommands are only `resolve` and `seed [--reset] [--smoke]`, and `seed` is a no-op once seeded.
      - The guard makes any EDGAR download fail at once.
@@ -1087,7 +1087,8 @@ E0 (plan amendment A25), S1-6 to S1-8 and J-1/J-2 implement your review items, n
   2. **F1** fixes the app defect S0-1 recorded: `ingest_document` deleted the temp file only when `retries >= max_retries`, so a successful or non-retryable run leaked the file into `%TEMP%`. The file is now deleted on every exit except a scheduled retry, through one flag-guarded `finally` path. F1 is the only `backend/app` change outside the S-steps, and it does not touch retrieval code.
   3. **Gate wording.** The GATE procedure's `Select-String` is `-CaseSensitive`, and Step 1's `baseline.md` line references are corrected (`explain.uses_hnsw` line 59, `ann_truncated_count` line 92).
 - **A32. Empty and whitespace tickers in the `0012` backfill (amendment, 2026-12-13, from the STOP-MIG-1 review).**
-  1. **Change.** Req 66's backfill `SET ticker = upper(btrim(d.ticker))` becomes `SET ticker = NULLIF(upper(btrim(d.ticker)), '')`. Without it, a document whose ticker is `''` or spaces gives its chunks `''`, while ingestion (req 70) writes None for the same document, and a ticker filter would treat the two differently.
-  2. **Test.** `test_0012_round_trip` inserts four documents with tickers `" aapl "`, NULL, `""` and `"   "` (two chunks each). After `upgrade head` the chunks hold `AAPL`, NULL, NULL and NULL, and the log line reads `4 documents, 8 chunk rows updated`.
+  1. **Change.** Req 66's backfill `SET ticker = upper(btrim(d.ticker))` becomes `SET ticker = NULLIF(upper(btrim(d.ticker, E' \t\r\n')), '')`. Without it, a document whose ticker is `''` or spaces gives its chunks `''`, while ingestion (req 70) writes None for the same document, and a ticker filter would treat the two differently.
+  2. **Test.** `test_0012_round_trip` inserts six documents with tickers `" aapl "`, NULL, `""`, `"   "`, `"\t\t"` and `"\r\n"` (two chunks each). After `upgrade head` the chunks hold `AAPL` and then NULL for the other five, and the log line reads `6 documents, 12 chunk rows updated`.
   3. **Ingestion (S2-2).** Req 70's "non-empty" is read after stripping: `ticker = doc.ticker.strip().upper() or None`, so a whitespace-only ticker is None at ingestion too.
-  4. **Flagged, not changed.** Postgres `btrim(x)` strips spaces only, while Python's `str.strip()` also strips tabs and newlines. A ticker made only of tabs or newlines would become NULL at ingestion but stay a non-empty string in the backfill. The SQL is as approved; the test uses spaces.
+  4. **Resolved (2026-12-13).** Postgres `btrim(x)` strips spaces only, so the first approved form `NULLIF(upper(btrim(d.ticker)), '')` left tab- or newline-only tickers as strings while ingestion made them None. The backfill now trims `E' \t\r\n'` explicitly. `str.strip()` also strips `\f`, `\v` and Unicode whitespace; those are not covered, and no document in `fincopilot` has any whitespace-only ticker.
+  5. **S2-3 consistency check** uses the same expression: `SELECT count(*) FROM document_chunks c JOIN documents d ON d.id = c.document_id WHERE c.ticker IS DISTINCT FROM NULLIF(upper(btrim(d.ticker, E' \t\r\n')), '') OR c.form_type IS DISTINCT FROM d.doc_type` returns 0. On `fincopilot` data, `ticker IS NULL` counts 288 chunks (16 documents without a ticker), not 0 as step 4 first said.

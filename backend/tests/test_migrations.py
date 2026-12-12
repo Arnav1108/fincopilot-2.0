@@ -99,10 +99,11 @@ async def test_0012_round_trip():
             user_id = await conn.fetchval("INSERT INTO users (clerk_user_id) VALUES ('migtest') RETURNING id")
             conv_id = await conn.fetchval("INSERT INTO conversations (user_id) VALUES ($1) RETURNING id", user_id)
             docs = {}
-            # A32: an empty and a whitespace-only ticker must both end up NULL on the chunks.
+            # A32: empty, space-only, tab-only and newline-only tickers must all end up NULL.
             for key, doc_type, ticker in (
                 ("aapl", "10-K", " aapl "), ("none", "other", None),
                 ("empty", "10-Q", ""), ("blank", "transcript", "   "),
+                ("tab", "presentation", "\t\t"), ("newline", "research_note", "\r\n"),
             ):
                 docs[key] = await conn.fetchval(
                     "INSERT INTO documents (user_id, conversation_id, filename, doc_type, ticker, status) "
@@ -118,13 +119,14 @@ async def test_0012_round_trip():
             await conn.close()
 
         out = _alembic(scratch_url, "upgrade", "head")
-        assert "0012 backfill: 4 documents, 8 chunk rows updated" in out
+        assert "0012 backfill: 6 documents, 12 chunk rows updated" in out
         conn = await asyncpg.connect(_dsn(scratch_url))
         try:
             rows = await conn.fetch("SELECT document_id, ticker, form_type::text AS form_type FROM document_chunks")
             assert {(r["document_id"], r["ticker"], r["form_type"]) for r in rows} == {
                 (docs["aapl"], "AAPL", "10-K"), (docs["none"], None, "other"),
                 (docs["empty"], None, "10-Q"), (docs["blank"], None, "transcript"),
+                (docs["tab"], None, "presentation"), (docs["newline"], None, "research_note"),
             }
             columns, index = await _columns_and_index(conn)
             assert {"ticker", "form_type"} <= columns
