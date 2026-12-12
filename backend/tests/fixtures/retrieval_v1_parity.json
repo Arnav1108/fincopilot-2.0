@@ -1,0 +1,61 @@
+{
+  "queries": {
+    "fts_match": "iPhone net sales growth",
+    "fts_empty": "zebra net sales growth dividend"
+  },
+  "top_ks": [
+    1,
+    5,
+    10
+  ],
+  "ids": {
+    "fts_match": {
+      "1": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b"
+      ],
+      "5": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b",
+        "523ce4d6-e87e-5fb9-ba84-4ee232215fc6",
+        "bb570402-50e2-53a1-91be-d8d6b59fbb2a",
+        "88bc1a44-27fc-5255-ae33-efc66034c76b",
+        "7c6c5a7b-9da6-5d2f-a748-5e0e188577fe"
+      ],
+      "10": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b",
+        "523ce4d6-e87e-5fb9-ba84-4ee232215fc6",
+        "bb570402-50e2-53a1-91be-d8d6b59fbb2a",
+        "88bc1a44-27fc-5255-ae33-efc66034c76b",
+        "7c6c5a7b-9da6-5d2f-a748-5e0e188577fe",
+        "de63280a-73c5-547e-aba5-f1ca855081ca",
+        "eb8c10ed-116b-5d78-88f4-2f51cde6cf53",
+        "052952b1-36f2-5ed5-96c8-40b1ce92541a",
+        "6642a27f-4dca-518f-8119-35e6a7f18c06",
+        "87c660cd-b85f-5b49-ba1a-734a35cd503c"
+      ]
+    },
+    "fts_empty": {
+      "1": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b"
+      ],
+      "5": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b",
+        "523ce4d6-e87e-5fb9-ba84-4ee232215fc6",
+        "88bc1a44-27fc-5255-ae33-efc66034c76b",
+        "de63280a-73c5-547e-aba5-f1ca855081ca",
+        "bb570402-50e2-53a1-91be-d8d6b59fbb2a"
+      ],
+      "10": [
+        "3ef3cca1-59e1-5b33-90e9-145f308dfb1b",
+        "523ce4d6-e87e-5fb9-ba84-4ee232215fc6",
+        "88bc1a44-27fc-5255-ae33-efc66034c76b",
+        "de63280a-73c5-547e-aba5-f1ca855081ca",
+        "bb570402-50e2-53a1-91be-d8d6b59fbb2a",
+        "87c660cd-b85f-5b49-ba1a-734a35cd503c",
+        "7c6c5a7b-9da6-5d2f-a748-5e0e188577fe",
+        "7c75ccf7-6665-5fb1-8dbe-411e059ebafa",
+        "eb8c10ed-116b-5d78-88f4-2f51cde6cf53",
+        "052952b1-36f2-5ed5-96c8-40b1ce92541a"
+      ]
+    }
+  }
+}
