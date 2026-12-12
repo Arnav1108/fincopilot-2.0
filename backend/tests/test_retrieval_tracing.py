@@ -20,12 +20,12 @@ from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 from app.services import retrieval
-from app.services.retrieval import RetrievalService, RetrievalTrace, retrieval_service
+from app.services.retrieval import RetrievalTrace, retrieval_service
 from tests._db import TEST_DATABASE_URL
 
 _TEST_DB_URL = TEST_DATABASE_URL
 
-TIMING_KEYS = {"embed", "vector", "fts", "merge", "rerank", "total"}
+TIMING_KEYS = {"embed", "prelude", "search", "rerank", "total"}
 
 
 @asynccontextmanager
@@ -259,13 +259,13 @@ async def test_parity_fts_no_match(db, test_user):
 async def test_trace_empty_conversation(db, test_user):
     conv = await make_conversation(db, test_user.id)
     _, _, trace = await _both(test_user.id, conv.id, "revenue", 5)
-    # Empty stages and the skipped_empty mode, with the timings reached so far.
+    # Empty stages and the skipped_empty mode; the prelude still ran (test DB: pgvector 0.8.2).
     assert trace.rerank_mode == "skipped_empty"
     assert trace.vector == trace.fts == trace.merged == trace.final == []
     assert trace.fused_pre_truncation_count == 0
     assert trace.fts_term_count is None and trace.fts_terms_dropped is None
-    assert trace.hnsw_ef_search is None and trace.hnsw_iterative_scan is None
-    assert set(trace.timings_ms) == {"embed", "vector", "total"}
+    assert trace.hnsw_ef_search == 100 and trace.hnsw_iterative_scan == "strict_order"
+    assert set(trace.timings_ms) == TIMING_KEYS
 
 
 async def test_trace_fts_match(db, test_user):
@@ -320,18 +320,28 @@ async def test_trace_stages_respect_scope(db, test_user, test_user_2):
     assert stage_ids == {mine.id}
     assert theirs.id not in stage_ids
 
-async def test_fts_raises_keeps_results(db, test_user):
-    # v1 behaviour until S3-6 (then the statement error propagates, req 49).
+async def test_search_error_propagates(db, test_user):
+    # Req 49: no FTS-only or dense-only fallback; the statement error reaches the caller.
     conv, _ = await _fts_corpus(db, test_user)
-    normal = await _retrieve(test_user.id, conv.id, "zebra", 2)
     boom = AsyncMock(side_effect=RuntimeError("tsquery boom"))
-    with patch.object(RetrievalService, "_fts_query", boom):
-        default, traced, trace = await _both(test_user.id, conv.id, "revenue", 2)
-    assert trace.fts == []
-    assert _key(traced) == _key(default)
-    # With FTS failing, the results are the pure-vector ones (same as a no-match query).
-    assert _key(default) == _key(normal)
-    assert [c.chunk_id for c in trace.merged] == [c.chunk_id for c in trace.vector]
+    with patch.object(retrieval, "_run_search", boom):
+        with pytest.raises(RuntimeError, match="tsquery boom"):
+            await _retrieve(test_user.id, conv.id, "revenue", 2)
+        with pytest.raises(RuntimeError, match="tsquery boom"):
+            await _retrieve(test_user.id, conv.id, "revenue", 2, return_trace=True)
+
+
+async def test_result_count_rules(db, test_user):
+    # Req 30: min(top_k, RERANK_MAX, fused candidates).
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    for i in range(15):
+        await make_chunk(db, doc.id, test_user.id, conv.id, f"chunk {i}", _rand_emb(i), chunk_index=i)
+    assert settings.RERANK_MAX == 10
+    assert len(await _retrieve(test_user.id, conv.id, "zzqx", 20)) == 10
+    assert len(await _retrieve(test_user.id, conv.id, "zzqx", 1)) == 1
+    _, trace = await _retrieve(test_user.id, conv.id, "zzqx", 20, return_trace=True)
+    assert len(trace.final) == 10 and len(trace.merged) == 15
 
 
 async def test_vector_stage_sorted_and_timings_complete(db, test_user):
@@ -342,7 +352,7 @@ async def test_vector_stage_sorted_and_timings_complete(db, test_user):
     assert scores == sorted(scores, reverse=True)
     assert set(trace.timings_ms) == TIMING_KEYS
     assert all(v >= 0 for v in trace.timings_ms.values())
-    assert trace.timings_ms["total"] >= trace.timings_ms["vector"]
+    assert trace.timings_ms["total"] >= trace.timings_ms["search"]
 
 
 async def test_rerank_modes(db, test_user, monkeypatch):
@@ -470,14 +480,14 @@ async def test_spans_parent_and_three_children_metadata_only(db, test_user):
     assert outputs["retrieval.embed"]["dims"] == 1536
     search = outputs["retrieval.search"]
     assert set(search) == {
-        "dense", "fts", "fused", "fused_pre_truncation_count", "fts_error", "hnsw_ef_search_applied", "latency_ms",
+        "dense", "fts", "fused", "fused_pre_truncation_count", "hnsw_ef_search_applied", "latency_ms",
     }
-    assert search["dense"]["count"] == 6 and search["fts"]["count"] == 3 and search["fts_error"] is None
+    assert search["dense"]["count"] == 6 and search["fts"]["count"] == 3
     for stage in ("dense", "fts", "fused"):
         assert set(search[stage]) == {"count", "chunk_ids", "scores", "ranks"}
         assert search[stage]["ranks"] == list(range(1, search[stage]["count"] + 1))
     assert search["fused"]["count"] == 6 and search["fused_pre_truncation_count"] >= 6
-    assert search["hnsw_ef_search_applied"] is None  # v1 code: no prelude yet
+    assert search["hnsw_ef_search_applied"] == 100  # max(HNSW_EF_SEARCH, 2 * 3)
     assert outputs["retrieval.rerank"]["rerank_mode"] == "disabled"
     assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
     assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]
@@ -497,7 +507,7 @@ async def test_spans_closed_on_early_return(db, test_user):
     conv = await make_conversation(db, test_user.id)
     client = _mock_ls_client()
     assert await _traced_retrieve(client, test_user.id, conv.id) == []
-    names = {"retrieval", "retrieval.embed", "retrieval.search"}
+    names = SPAN_NAMES  # one statement path: the rerank span runs too (skipped_empty)
     assert {r["name"] for r in _runs(client, "create_run")} == names
     updated = {r["name"]: r for r in _runs(client, "update_run")}
     assert set(updated) == names

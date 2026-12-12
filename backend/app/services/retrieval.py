@@ -13,7 +13,7 @@ import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
-from sqlalchemy import Select, case, cast, func, literal, select, true
+from sqlalchemy import Select, case, cast, column, func, literal, select, table, true
 from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -95,25 +95,28 @@ def _build_trace(
     rerank_mode: RerankMode,
     final: list[StageCandidate],
     timings_ms: dict[str, float],
+    fusion: Literal["linear", "rrf"] = "linear",
+    fts_mode: Literal["and", "or"] = "and",
+    hnsw_ef_search: int | None = None,
+    hnsw_iterative_scan: str | None = None,
 ) -> RetrievalTrace:
-    """The v1 code path's trace: linear fusion with FTS_MODE=and, legs and pool of
-    ``top_k * LINEAR_POOL_MULTIPLIER``, no prelude yet."""
+    """Build the trace; ``leg_k`` limits both legs and ``pool_k`` the fused pool."""
     return RetrievalTrace(
         top_k=top_k,
         dense_k=leg_k,
         fts_k=leg_k,
         rrf_k=RRF_K,
         rerank_candidates=pool_k,
-        fusion="linear",
-        fts_mode="and",
+        fusion=fusion,
+        fts_mode=fts_mode,
         vector=vector,
         fts=fts,
         fts_term_count=None,
         fts_terms_dropped=None,
         merged=merged,
         fused_pre_truncation_count=fused_pre_truncation_count,
-        hnsw_ef_search=None,
-        hnsw_iterative_scan=None,
+        hnsw_ef_search=hnsw_ef_search,
+        hnsw_iterative_scan=hnsw_iterative_scan,
         rerank_mode=rerank_mode,
         final=final,
         timings_ms=timings_ms,
@@ -279,7 +282,7 @@ def _rerank_sync(chunks: list[ChunkResult], query: str, top_k: int) -> list[Chun
         raise RuntimeError("reranker unavailable")
     pairs = [(query, c.content) for c in chunks]
     scores = cross_encoder.predict(pairs)
-    ranked = sorted(zip(scores, chunks), key=lambda x: x[0], reverse=True)
+    ranked = sorted(zip(scores, chunks), key=lambda x: (-float(x[0]), x[1].chunk_id))
     return [c for _, c in ranked[:top_k]]
 
 
@@ -299,6 +302,28 @@ def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> Ch
         document_filename=doc.filename,
         document_type=doc.doc_type.value if doc.doc_type else None,
     )
+
+
+# ── pgvector version (spec req 37) ─────────────────────────────────────────
+
+ITERATIVE_SCAN_MIN_VERSION = (0, 8, 0)
+_PG_EXTENSION = table("pg_extension", column("extname"), column("extversion"))
+_pgvector_version: tuple[int, ...] | None = None
+
+
+def _parse_version(text_version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text_version.split(".") if part.isdigit())
+
+
+async def _iterative_scan_available(db: AsyncSession) -> bool:
+    """Whether ``hnsw.iterative_scan`` exists (pgvector >= 0.8.0). The version is read
+    once per process; the first ``retrieve`` that finds it unset reads it on ``db``."""
+    global _pgvector_version
+    if _pgvector_version is None:
+        version = func.coalesce(func.max(_PG_EXTENSION.c.extversion), "0")
+        found = (await db.execute(select(version).where(_PG_EXTENSION.c.extname == "vector"))).scalar_one()
+        _pgvector_version = _parse_version(found)
+    return _pgvector_version >= ITERATIVE_SCAN_MIN_VERSION
 
 
 # ── Statement builders (spec reqs 35, 39-43; D1) ──────────────────────────
@@ -601,13 +626,17 @@ class RetrievalService:
         *,
         return_trace: bool = False,
     ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
-        """Return the top-k chunks for *query* scoped to a single conversation.
+        """Return up to ``min(top_k, RERANK_MAX)`` chunks for *query* scoped to a single
+        conversation (spec reqs 29-30).
 
-        Combines pgvector cosine similarity with PostgreSQL FTS (hybrid search).
-        When FTS returns results, merges both candidate sets and computes
-        hybrid_score = alpha * cosine + (1 - alpha) * bm25_normalized.
-        Falls back to pure vector when FTS returns no results or raises.
-        Falls back to cosine-ranked order if the cross-encoder fails.
+        Two statements run on *db*: a prelude that sets ``hnsw.ef_search`` (and
+        ``hnsw.iterative_scan`` on pgvector >= 0.8.0) with ``set_config(..., true)``,
+        then one search statement for the dense leg, the FTS leg and the fusion
+        (``FUSION=linear``: ``alpha * cosine + (1 - alpha) * fts_norm``, the cosine
+        alone when FTS finds nothing). The settings are transaction-local: they stay in
+        effect on the caller's session until its transaction ends. Errors propagate.
+        ``similarity_score`` is the cosine (D4); order is the fused order, or the
+        cross-encoder's when it is enabled and succeeds.
 
         When doc_ids is provided, restricts retrieval to chunks from those documents only.
         The Document table is always joined to populate attribution metadata on each chunk.
@@ -629,12 +658,136 @@ class RetrievalService:
             },
         )
         try:
-            return await self._retrieve(
+            return await self._retrieve_v2(
                 db, user_id, conversation_id, query, top_k, doc_ids, return_trace=return_trace, spans=spans
             )
         except BaseException as exc:
             spans.abort(exc)
             raise
+
+    async def _retrieve_v2(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        query: str,
+        top_k: int,
+        doc_ids: list[uuid.UUID] | None,
+        *,
+        return_trace: bool,
+        spans: _RetrievalSpans,
+    ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
+        """The body of ``retrieve``; closes its spans on every normal return."""
+        t_total = time.perf_counter()
+        timings: dict[str, float] = {}
+        logger.debug(
+            "retrieval_called",
+            user_id=str(user_id),
+            conversation_id=str(conversation_id),
+            query_length=len(query),
+            top_k=top_k,
+            doc_ids_filter_count=len(doc_ids) if doc_ids else 0,
+        )
+
+        embedding_model = settings.EMBEDDING_MODEL_ID
+        spans.open("retrieval.embed", metadata={"model": embedding_model})
+        t_stage = time.perf_counter()
+        query_vec: list[float] = await _embed_query(query)
+        timings["embed"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.embed",
+            lambda: {"model": embedding_model, "dims": len(query_vec), "latency_ms": timings["embed"]},
+        )
+
+        fusion, fts_mode = settings.FUSION, settings.FTS_MODE
+        leg_k = pool_k = top_k * LINEAR_POOL_MULTIPLIER
+        ef_search = max(HNSW_EF_SEARCH, leg_k)
+        filters = RetrievalFilters(doc_ids=tuple(doc_ids) if doc_ids else None)
+
+        spans.open("retrieval.search")
+        t_search = time.perf_counter()
+        iterative = await _iterative_scan_available(db)
+        prelude = await _run_prelude(db, user_id, conversation_id, ef_search=ef_search, iterative_scan=iterative)
+        timings["prelude"] = _elapsed_ms(t_search)
+        t_stage = time.perf_counter()
+        search = await _run_search(db, _search_statement(
+            user_id, conversation_id, query, query_vec, dense_k=leg_k, fts_k=leg_k, pool_k=pool_k,
+            fusion=fusion, fts_mode=fts_mode, filters=filters,
+        ))
+        timings["search"] = _elapsed_ms(t_stage)
+        candidates = [_build_chunk_result(r.chunk, r.document, r.cosine) for r in search.rows]
+        spans.close(
+            "retrieval.search",
+            lambda: {
+                "dense": _ranked(search.dense),
+                "fts": _ranked(search.fts),
+                "fused": _ranked([(r.chunk.id, r.fusion_score) for r in search.rows]),
+                "fused_pre_truncation_count": search.fused_pre_truncation_count,
+                "hnsw_ef_search_applied": prelude.ef_search,
+                "latency_ms": _elapsed_ms(t_search),
+            },
+        )
+
+        spans.open("retrieval.rerank")
+        t_stage = time.perf_counter()
+        results, rerank_mode = await self._rerank(candidates, query, min(top_k, settings.RERANK_MAX))
+        timings["rerank"] = _elapsed_ms(t_stage)
+        spans.close(
+            "retrieval.rerank",
+            lambda: {
+                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in results]),
+                "input_count": len(candidates),
+                "rerank_mode": rerank_mode,
+                "latency_ms": timings["rerank"],
+            },
+        )
+
+        timings["total"] = _elapsed_ms(t_total)
+        logger.debug(
+            "retrieval_complete",
+            user_id=str(user_id),
+            conversation_id=str(conversation_id),
+            results_count=len(results),
+            dense_count=len(search.dense),
+            fts_count=len(search.fts),
+            fts_term_count=None,
+            fused_count=len(search.rows),
+            rerank_mode=rerank_mode,
+            latency_ms=timings["total"],
+        )
+        spans.close(
+            "retrieval",
+            lambda: {
+                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in results]),
+                "rerank_mode": rerank_mode,
+                "latency_ms": timings["total"],
+            },
+        )
+        if not return_trace:
+            return results
+        return results, _build_trace(
+            top_k=top_k,
+            leg_k=leg_k,
+            pool_k=pool_k,
+            vector=[StageCandidate(chunk_id=cid, score=score) for cid, score in search.dense],
+            fts=[StageCandidate(chunk_id=cid, score=score) for cid, score in search.fts],
+            merged=[
+                MergedCandidate(
+                    chunk_id=r.chunk.id, dense_rank=r.dense_rank, fts_rank=r.fts_rank, cosine=r.cosine,
+                    fts_score=r.fts_score, fts_norm=r.fts_norm, fusion_score=r.fusion_score,
+                    fusion_rank=r.fusion_rank,
+                )
+                for r in search.rows
+            ],
+            fused_pre_truncation_count=search.fused_pre_truncation_count,
+            rerank_mode=rerank_mode,
+            final=[StageCandidate(chunk_id=c.chunk_id, score=c.similarity_score) for c in results],
+            timings_ms=timings,
+            fusion=fusion,
+            fts_mode=fts_mode,
+            hnsw_ef_search=prelude.ef_search,
+            hnsw_iterative_scan=prelude.iterative_scan,
+        )
 
     async def _retrieve(
         self,

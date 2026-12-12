@@ -317,7 +317,7 @@ async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_pat
     assert set(q1) == {"first_ranks", "pool_recall", "stage_coverage", "ann_truncated", "counts"}
     assert q1["first_ranks"] == [1]
     assert set(q1["stage_coverage"]) == {"vector", "fts", "merged"}
-    assert q1["counts"]["vector"] == 30 and q1["counts"]["final"] == 30
+    assert q1["counts"]["vector"] == 30 and q1["counts"]["final"] == 10  # capped at RERANK_MAX (req 30)
     assert q1["counts"]["merged"] >= 30 and set(q1["counts"]) == {"vector", "fts", "merged", "final"}
     assert "(diagnostic)" in capsys.readouterr().out
 
