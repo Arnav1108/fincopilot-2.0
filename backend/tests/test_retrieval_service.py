@@ -4,13 +4,15 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
+from app.config import settings
+from app.services import retrieval
 from app.services.retrieval import retrieval_service
 from tests._db import TEST_DATABASE_URL
 
@@ -389,3 +391,65 @@ async def test_attribution_metadata_null_ticker(db: AsyncSession, test_user: Use
     meta = results[0].metadata
     assert "doc_ticker" in meta
     assert meta["doc_ticker"] is None
+
+
+# ── Retrieval v2: linear fusion and the single session (plan S3-7) ─────────────
+
+QUERY_EMB = [0.0] * 1535 + [1.0]
+
+
+def _with_cosine(c: float, dim: int) -> list[float]:
+    """A unit vector whose cosine with QUERY_EMB is ``c``."""
+    v = [0.0] * 1536
+    v[dim], v[-1] = (1 - c * c) ** 0.5, c
+    return v
+
+
+async def _retrieve(db, user_id, conv_id, query, top_k, **kwargs):
+    with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=_mock_openai(QUERY_EMB)):
+        return await retrieval_service.retrieve(db, user_id, conv_id, query, top_k=top_k, **kwargs)
+
+
+async def test_linear_fusion_scores(db: AsyncSession, test_user: User):
+    # Req 41a: alpha*cosine + (1-alpha)*fts_norm, 0 for a missing side; order by the
+    # fusion score while similarity_score stays the cosine (D4).
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    a = await make_chunk(db, doc.id, test_user.id, conv.id, "operating margin", _with_cosine(0.9, 0), 0)
+    b = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue revenue revenue", _with_cosine(0.5, 1), 1)
+    c = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue and other words", _with_cosine(0.8, 2), 2)
+    assert settings.HYBRID_SEARCH_ALPHA == 0.7
+    results, trace = await _retrieve(db, test_user.id, conv.id, "revenue", 3, return_trace=True)
+    # fts_norm: b = 1, c = 0 (min-max over the leg). a: 0.63, b: 0.35 + 0.3 = 0.65, c: 0.56.
+    assert [r.chunk_id for r in results] == [b.id, a.id, c.id]
+    assert [r.similarity_score for r in results] == pytest.approx([0.5, 0.9, 0.8], abs=1e-6)
+    assert [m.fusion_score for m in trace.merged] == pytest.approx([0.65, 0.63, 0.56], abs=1e-6)
+    assert [m.fts_norm for m in trace.merged] == pytest.approx([1.0, None, 0.0])
+    assert [(m.dense_rank, m.fts_rank) for m in trace.merged] == [(3, 1), (1, None), (2, 2)]
+    assert all(r.rrf_rank is None and r.rrf_score is None for r in results)
+
+
+@pytest.mark.parametrize("version_known, expected", [(True, 2), (False, 3)])
+async def test_single_session_used(db: AsyncSession, test_user: User, monkeypatch, version_known, expected):
+    # Reqs 38, 104 (D1): the prelude and the search statement on the injected session,
+    # plus the one-time pgvector version read when nothing detected it yet.
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    await make_chunk(db, doc.id, test_user.id, conv.id, "revenue grew", QUERY_EMB, 0)
+    monkeypatch.setattr(retrieval, "_pgvector_version", (0, 8, 2) if version_known else None)
+    statements: list[str] = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        with patch("app.database.AsyncSessionFactory", side_effect=AssertionError("second session opened")):
+            results = await _retrieve(db, test_user.id, conv.id, "revenue", 5)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert len(results) == 1
+    assert len(statements) == expected, statements
+    assert "set_config" in statements[-2] and "websearch_to_tsquery" in statements[-1]
+    assert retrieval._pgvector_version == (0, 8, 2)

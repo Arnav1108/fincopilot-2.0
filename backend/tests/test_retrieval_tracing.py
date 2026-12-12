@@ -533,13 +533,6 @@ async def test_spans_closed_when_retrieve_raises(db, test_user):
     assert SPAN_QUERY not in json.dumps(_runs(client, "create_run") + list(updated.values()), default=str)
 
 
-def test_span_error_keeps_first_line_only():
-    err = "(asyncpg.Error) bad tsquery\n[SQL: SELECT ...]\n[parameters: ('secret query',)]"
-    assert retrieval._span_error(err) == "(asyncpg.Error) bad tsquery"
-    assert retrieval._span_error(None) is None
-    assert len(retrieval._span_error("x" * 1000)) == 300
-
-
 # Tests 32-33: tracing disabled, and tracing failures.
 
 async def test_no_client_calls_with_tracing_disabled(db, test_user, monkeypatch):
