@@ -4,6 +4,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal, overload
 
 import langsmith
@@ -11,11 +12,11 @@ import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.document import Document, DocumentChunk
+from app.models.document import Document, DocumentChunk, DocumentType
 from app.schemas.document import ChunkResult
 
 logger = structlog.get_logger(__name__)
@@ -295,6 +296,101 @@ def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> Ch
         },
         document_filename=doc.filename,
         document_type=doc.doc_type.value if doc.doc_type else None,
+    )
+
+
+# ── Statement builders (spec reqs 35, 39; D1) ──────────────────────────
+#
+# Everything the caller supplies (ids, the query vector, the query text, filters) is a
+# bind parameter. The only Python-side choice is which fixed fragments to include.
+
+
+@dataclass(frozen=True)
+class RetrievalFilters:
+    """SQL filters applied to both legs (req 55). ``ticker`` is compared as given:
+    callers pass it upper-cased and stripped."""
+
+    doc_ids: tuple[uuid.UUID, ...] | None = None
+    ticker: str | None = None
+    form_type: DocumentType | None = None
+
+
+@dataclass(frozen=True)
+class PreludeResult:
+    ef_search: int
+    iterative_scan: str | None  # "strict_order", or None when not set
+    tickers: list[str]  # distinct lower-cased tickers of the conversation, sorted
+
+
+def _scope_conditions(user_id: uuid.UUID, conversation_id: uuid.UUID, filters: RetrievalFilters | None) -> list:
+    """The scope both legs share: user, conversation, an embedding, and the filters."""
+    conditions = [
+        DocumentChunk.user_id == user_id,
+        DocumentChunk.conversation_id == conversation_id,
+        DocumentChunk.embedding.is_not(None),
+    ]
+    if filters is not None:
+        if filters.doc_ids:
+            conditions.append(DocumentChunk.document_id.in_(list(filters.doc_ids)))
+        if filters.ticker is not None:
+            conditions.append(DocumentChunk.ticker == filters.ticker)
+        if filters.form_type is not None:
+            conditions.append(DocumentChunk.form_type == filters.form_type)
+    return conditions
+
+
+def _prelude_statement(
+    user_id: uuid.UUID, conversation_id: uuid.UUID, *, ef_search: int, iterative_scan: bool
+) -> Select:
+    """Req 35: transaction-local HNSW settings plus the conversation's tickers, in one
+    round trip. Always returns at least one row (``ticker`` NULL when there are none)."""
+    settings_cols = [func.set_config("hnsw.ef_search", str(ef_search), True).label("ef_search")]
+    if iterative_scan:
+        settings_cols.append(func.set_config("hnsw.iterative_scan", "strict_order", True).label("iterative_scan"))
+    cfg = select(*settings_cols).cte("cfg")
+    tickers = (
+        select(func.lower(Document.ticker).label("ticker"))
+        .where(
+            Document.user_id == user_id,
+            Document.conversation_id == conversation_id,
+            Document.ticker.is_not(None),
+        )
+        .distinct()
+        .subquery("tickers")
+    )
+    return select(cfg, tickers.c.ticker).select_from(cfg.outerjoin(tickers, true()))
+
+
+def dense_leg_statement(
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    query_vec: list[float],
+    *,
+    limit: int,
+    filters: RetrievalFilters | None = None,
+) -> Select:
+    """Req 39: the dense leg, ordered by the distance alone so the HNSW index can serve
+    it. Public: the harness EXPLAINs exactly this statement."""
+    distance = DocumentChunk.embedding.cosine_distance(query_vec)
+    return (
+        select(DocumentChunk.id.label("id"), distance.label("distance"))
+        .where(*_scope_conditions(user_id, conversation_id, filters))
+        .order_by(distance)
+        .limit(limit)
+    )
+
+
+async def _run_prelude(
+    db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID, *, ef_search: int, iterative_scan: bool
+) -> PreludeResult:
+    rows = (
+        await db.execute(_prelude_statement(user_id, conversation_id, ef_search=ef_search, iterative_scan=iterative_scan))
+    ).all()
+    first = rows[0]
+    return PreludeResult(
+        ef_search=int(first.ef_search),
+        iterative_scan=first.iterative_scan if iterative_scan else None,
+        tickers=sorted(r.ticker for r in rows if r.ticker is not None),
     )
 
 
