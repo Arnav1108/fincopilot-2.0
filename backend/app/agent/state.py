@@ -19,7 +19,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
+from app.services.llm_params import chat_params
 from app.models.conversation import Conversation, Message
 
 
@@ -149,7 +149,7 @@ class MemoryManager:
         user_message = "\n".join(parts)
 
         response = await openai_client.chat.completions.create(
-            model=settings.SUMMARY_MODEL,
+            **chat_params("summary"),
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message},

@@ -6,6 +6,7 @@ import structlog
 from openai import AsyncOpenAI
 
 from app.config import settings
+from app.services.llm_params import chat_params
 
 logger = structlog.get_logger(__name__)
 
@@ -25,13 +26,11 @@ async def generate_title(message: str) -> str:
     try:
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         response = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            **chat_params("title"),
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": message},
             ],
-            max_tokens=30,
-            temperature=0.3,
         )
         raw = (response.choices[0].message.content or "").strip()
         title = re.sub(r'^["\'\s]+|["\'\s.,!?;:]+$', "", raw).strip()

@@ -280,3 +280,23 @@ class TestPromptPII:
         prompt_lower = _SYSTEM_PROMPT.lower()
         assert "personally identifiable" in prompt_lower or "pii" in prompt_lower or "email" in prompt_lower
         assert "names" in prompt_lower or "name" in prompt_lower
+
+
+# ── Exact request kwargs (model-migration spec R4, R7.1) ─────────────────────
+
+class TestModelParams:
+    def test_sends_exact_kwargs(self):
+        facts = [{"fact_type": "ticker_interest", "content": "User researches TSLA frequently"}]
+        mock_db = _make_db(_make_messages())
+        openai_cls = _mock_openai_response(facts)
+
+        with patch("app.tasks.memory_extraction._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.memory_extraction.openai.OpenAI", openai_cls):
+            extract_memories.apply(args=[str(uuid.uuid4()), str(uuid.uuid4())])
+
+        kwargs = openai_cls.return_value.chat.completions.create.call_args.kwargs
+        assert set(kwargs) == {"model", "reasoning_effort", "max_completion_tokens", "messages"}
+        assert kwargs["model"] == "gpt-6-luna"
+        assert kwargs["reasoning_effort"] == "none"
+        assert kwargs["max_completion_tokens"] == 300
+        assert not {"temperature", "max_tokens", "n", "seed", "stop"} & set(kwargs)
