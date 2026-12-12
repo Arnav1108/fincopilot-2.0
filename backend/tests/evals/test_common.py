@@ -415,6 +415,10 @@ async def test_config_snapshot_explain(db, test_user, tmp_path, secret_settings)
 
 
 def test_vector_statement_mirrors_retrieval_limit():
+    from app.services import retrieval
+
+    # Req 47: Phase 0's _RERANK_CANDIDATE_MULTIPLIER is now LINEAR_POOL_MULTIPLIER.
+    assert retrieval.LINEAR_POOL_MULTIPLIER == 3 and not hasattr(retrieval, "_RERANK_CANDIDATE_MULTIPLIER")
     stmt = common.vector_statement(uuid.uuid4(), uuid.uuid4(), 5)
     assert stmt._limit_clause.value == 15
     assert common.vector_statement(uuid.uuid4(), uuid.uuid4(), 50)._limit_clause.value == 150

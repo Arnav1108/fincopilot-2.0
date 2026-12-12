@@ -321,7 +321,7 @@ def vector_statement(user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int)
     from sqlalchemy import select
 
     from app.models.document import Document, DocumentChunk
-    from app.services.retrieval import _RERANK_CANDIDATE_MULTIPLIER
+    from app.services.retrieval import LINEAR_POOL_MULTIPLIER
 
     distance_expr = DocumentChunk.embedding.cosine_distance(_EXPLAIN_QUERY_VECTOR).label("distance")
     conditions = [
@@ -334,7 +334,7 @@ def vector_statement(user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int)
         .join(Document, DocumentChunk.document_id == Document.id)
         .where(*conditions)
         .order_by(distance_expr)
-        .limit(top_k * _RERANK_CANDIDATE_MULTIPLIER)
+        .limit(top_k * LINEAR_POOL_MULTIPLIER)
     )
 
 

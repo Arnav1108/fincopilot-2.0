@@ -171,7 +171,15 @@ def _ids_and_scores(pairs: list[tuple[uuid.UUID, float]]) -> dict[str, Any]:
     }
 
 _CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-_RERANK_CANDIDATE_MULTIPLIER = 3
+
+# Retrieval v2 constants (req 28). With FUSION=rrf the legs are limited to DENSE_K /
+# FTS_K; with FUSION=linear each leg and the fused pool are top_k * LINEAR_POOL_MULTIPLIER
+# (Phase 0's pool, on purpose). hnsw.ef_search = max(HNSW_EF_SEARCH, dense leg limit).
+DENSE_K = 100
+FTS_K = 100
+RRF_K = 60
+HNSW_EF_SEARCH = 100
+LINEAR_POOL_MULTIPLIER = 3
 
 _cross_encoder = None
 _cross_encoder_load_failed = False
@@ -283,7 +291,7 @@ class RetrievalService:
             "retrieval",
             inputs={
                 "top_k": top_k,
-                "candidate_k": top_k * _RERANK_CANDIDATE_MULTIPLIER,
+                "candidate_k": top_k * LINEAR_POOL_MULTIPLIER,
                 "query_length": len(query),
                 "doc_ids_count": len(doc_ids) if doc_ids else 0,
             },
@@ -332,7 +340,7 @@ class RetrievalService:
         )
 
         # Fetch extra candidates so the reranker has a pool to work with.
-        candidate_k = top_k * _RERANK_CANDIDATE_MULTIPLIER
+        candidate_k = top_k * LINEAR_POOL_MULTIPLIER
 
         spans.open("retrieval.vector_search")
         t_stage = time.perf_counter()

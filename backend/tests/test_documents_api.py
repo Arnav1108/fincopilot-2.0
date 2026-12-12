@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.conversation import Conversation
-from app.models.document import Document, DocumentStatus, DocumentType
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 
 BASE = "/api/v1/documents"
@@ -211,6 +211,38 @@ class TestRetrieveDebug:
             )
         assert r.status_code == 200
         assert r.json()["results"] == []
+
+    async def test_retrieve_returns_v2_score_fields(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        # Retrieval v2 req 61/63: the response carries rrf_rank, rrf_score and
+        # rerank_score; all null with the default FUSION=linear and no reranker.
+        conv = await _make_conversation(db, test_user.id)
+        doc = Document(
+            user_id=test_user.id, conversation_id=conv.id, filename="a.htm",
+            doc_type=DocumentType.filing_10k, status=DocumentStatus.ready,
+        )
+        db.add(doc)
+        await db.flush()
+        db.add(DocumentChunk(
+            document_id=doc.id, user_id=test_user.id, conversation_id=conv.id,
+            chunk_index=0, content="total revenue grew", embedding=[0.0] * 1535 + [1.0],
+        ))
+        await db.commit()
+        mock_response = MagicMock()
+        mock_response.data = [MagicMock(embedding=[0.0] * 1535 + [1.0])]
+        mock_instance = MagicMock()
+        mock_instance.embeddings.create = AsyncMock(return_value=mock_response)
+
+        with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=mock_instance):
+            r = await client.post(
+                f"{BASE}/retrieve-debug",
+                json={"conversation_id": str(conv.id), "query": "total revenue", "top_k": 5},
+            )
+        assert r.status_code == 200
+        (result,) = r.json()["results"]
+        assert {"rrf_rank", "rrf_score", "rerank_score"} <= set(result)
+        assert result["rrf_rank"] is None and result["rrf_score"] is None and result["rerank_score"] is None
 
     async def test_retrieve_no_auth(self, anon_client: AsyncClient):
         r = await anon_client.post(

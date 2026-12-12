@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     # 1GB container that OOM-kills uvicorn, so it's off by default; retrieval falls
     # back to hybrid (vector + BM25) ranking. Re-enable once the container has RAM.
     RERANK_ENABLED: bool = False
+    # Retrieval v2 (docs/specs/retrieval-v2.md reqs 26, 28a). The defaults reproduce
+    # Phase 0 ranking (req 5). FTS_MODE="or" is rejected until plan step S4 lands.
+    FUSION: Literal["linear", "rrf"] = "linear"
+    FTS_MODE: Literal["and", "or"] = "and"
+    RERANK_CANDIDATES: int = 50  # fused pool size with FUSION=rrf
+    RERANK_MAX: int = 10  # results returned at most (req 30)
+    RERANK_MIN: int = 3  # results kept at least when a floor applies (req 32)
     # Embedding endpoint (used by query retrieval and ingestion only; the chat models
     # always use OPENAI_API_KEY and the SDK default endpoint). Defaults reproduce the
     # behaviour before these settings existed.
@@ -87,6 +94,13 @@ class Settings(BaseSettings):
     def parse_origins(cls, v):
         if isinstance(v, str):
             return [origin.strip() for origin in v.split(",") if origin.strip()]
+        return v
+
+    @field_validator("FTS_MODE")
+    @classmethod
+    def fts_mode_or_not_yet(cls, v):
+        if v == "or":
+            raise ValueError("FTS_MODE='or' is not available yet (retrieval v2 plan step S4); use 'and'")
         return v
 
     @model_validator(mode="after")
