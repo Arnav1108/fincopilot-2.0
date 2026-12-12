@@ -13,9 +13,17 @@ import pytest
 from evals import check_results, run_answers, run_retrieval
 
 
-def _config(*, smoke=False, answers=False):
-    config = {key: f"value-{key}" for key in check_results.CONFIG_KEYS}
-    config.update(smoke=smoke, explain={"top_k_5": "plan", "top_k_50": "plan", "uses_hnsw": True})
+def _config(*, smoke=False, answers=False, v2=True):
+    """A config snapshot: retrieval v2's (schema 3 / S3 keys) or the Phase 0 shape."""
+    if v2:
+        config = {key: f"value-{key}" for key in check_results.V2_CONFIG_KEYS}
+        config.update(retrieval_version="v2", offline=False, explain={"dense_leg": "plan", "uses_hnsw": True})
+        if not answers:
+            config["embed_cache"] = None
+    else:
+        config = {key: f"value-{key}" for key in check_results.CONFIG_KEYS}
+        config["explain"] = {"top_k_5": "plan", "top_k_50": "plan", "uses_hnsw": True}
+    config["smoke"] = smoke
     if answers:
         config.update(model="gpt-4o", judge_model="gpt-4o", live_tools=False, stubbed_tools=["document_finder"])
     return config
@@ -47,12 +55,12 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
             del section["headline_k10"]
     return {
         "kind": "retrieval", "schema_version": schema_version, "run_id": str(uuid.uuid4()), "mode": "golden",
-        "config": _config(smoke=smoke), "duration_s": 1.0, "summary": summary,
+        "config": _config(smoke=smoke, v2=schema_version >= 3), "duration_s": 1.0, "summary": summary,
         "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
     }
 
 
-def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0):
+def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True):
     example = {
         "id": "q001", "category": "figure_text", "answerable": True, "question": "What were sales?",
         "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
@@ -74,7 +82,8 @@ def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0)
                        "citations_out_of_range": 0},
         })
     return run_answers.build_output(
-        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True), examples=examples, duration_s=1.0,
+        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True, v2=v2), examples=examples,
+        duration_s=1.0,
         langsmith={"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-x", "url": url},
         partial=False,
     )
@@ -148,11 +157,28 @@ def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete,
     assert f"FAIL {which}: " in out and fragment in out
 
 
-def test_schema_1_and_schema_2_files_pass_against_their_own_version(tmp_path):
-    # Spec req 89: Phase 0 files (schema 1, no k10) still pass; the runner now writes 2.
-    assert run_retrieval.SCHEMA_VERSION == 2
-    assert _run(tmp_path, _retrieval_output(schema_version=1), _answers_output()) == 0
-    assert _run(tmp_path, _retrieval_output(schema_version=2), _answers_output()) == 0
+def test_schema_1_2_and_3_files_pass_against_their_own_version(tmp_path):
+    # Spec req 89: Phase 0 files (schema 1, no k10) and S1 files (2) still pass; the
+    # runner now writes 3. Answers files stay schema 1 in both config shapes.
+    assert run_retrieval.SCHEMA_VERSION == 3
+    for version in (1, 2, 3):
+        for v2_answers in (False, True):
+            assert _run(tmp_path, _retrieval_output(schema_version=version), _answers_output(v2=v2_answers)) == 0
+
+
+@pytest.mark.parametrize("key", [*check_results.S1_CONFIG_KEYS, *check_results.S3_CONFIG_KEYS, "embed_cache"])
+def test_schema_3_requires_retrieval_v2_config_keys(tmp_path, capsys, key):
+    assert _run(tmp_path, _break(_retrieval_output(), ("config", key), delete=True), _answers_output()) == 1
+    assert f"missing key config.{key}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("which", ["retrieval", "answers"])
+def test_v2_config_requires_the_dense_leg_explain(tmp_path, capsys, which):
+    retrieval, answers = _retrieval_output(), _answers_output()
+    target = retrieval if which == "retrieval" else answers
+    target["config"]["explain"] = {"top_k_5": "plan", "top_k_50": "plan", "uses_hnsw": True}
+    assert _run(tmp_path, retrieval, answers) == 1
+    assert f"{which}: missing key config.explain.dense_leg" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("path, fragment", [
@@ -177,7 +203,7 @@ def test_unknown_schema_version_fails(tmp_path, capsys):
     retrieval = _retrieval_output()
     retrieval["schema_version"] = 99
     assert _run(tmp_path, retrieval, _answers_output()) == 1
-    assert "schema_version is 99, expected one of [1, 2]" in capsys.readouterr().out
+    assert "schema_version is 99, expected one of [1, 2, 3]" in capsys.readouterr().out
 
 
 # ── --retrieval-only (plan A8, test X10) ───────────────────────────────────

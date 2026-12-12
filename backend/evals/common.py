@@ -190,6 +190,8 @@ REDACTED = "<redacted>"
 RECORDED_SETTINGS = (
     "HYBRID_SEARCH_ALPHA",
     "RERANK_ENABLED",
+    "FUSION",  # spec req 81 (S3)
+    "FTS_MODE",
     "ROUTER_MODEL",
     "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL",
@@ -224,9 +226,10 @@ SECRET_SETTINGS = (
 
 HNSW_INDEX_NAMES = ("ix_document_chunks_embedding_hnsw", "ix_document_chunks_embedding")
 
-# Constant unit query vector for the EXPLAIN statements (spec req 77).
+# Constant unit query vector for the EXPLAIN statement (spec reqs 77, 80).
 _EXPLAIN_QUERY_VECTOR = [1.0] + [0.0] * 1535
-_EXPLAIN_LIMITS = {"top_k_5": 5, "top_k_50": 50}
+# Plan A9: the dense leg of run_retrieval's top_k=10 call is the one explained.
+_EXPLAIN_TOP_K = 10
 # The 1536-float literal is replaced in the stored plan text; it carries no information.
 _VECTOR_LITERAL_RE = re.compile(r"'\[[-0-9.,e ]{100,}\]'")
 
@@ -312,38 +315,50 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def vector_statement(user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int):
-    """The vector-stage statement of ``retrieval.py:110-126``, rebuilt for EXPLAIN.
+def dense_leg_limit(top_k: int = _EXPLAIN_TOP_K) -> int:
+    """The dense leg's LIMIT for a ``top_k`` call under the current ``FUSION``."""
+    from app.config import settings
+    from app.services.retrieval import DENSE_K, LINEAR_POOL_MULTIPLIER
 
-    Same select list, join, filters (no ``doc_ids``), order and ``LIMIT top_k * 3``,
-    with the constant unit query vector. Keep in sync with ``RetrievalService.retrieve``.
-    """
-    from sqlalchemy import select
+    return top_k * LINEAR_POOL_MULTIPLIER if settings.FUSION == "linear" else DENSE_K
 
-    from app.models.document import Document, DocumentChunk
-    from app.services.retrieval import LINEAR_POOL_MULTIPLIER
 
-    distance_expr = DocumentChunk.embedding.cosine_distance(_EXPLAIN_QUERY_VECTOR).label("distance")
-    conditions = [
-        DocumentChunk.user_id == user_id,
-        DocumentChunk.conversation_id == conversation_id,
-        DocumentChunk.embedding.is_not(None),
-    ]
-    return (
-        select(DocumentChunk, Document, distance_expr)
-        .join(Document, DocumentChunk.document_id == Document.id)
-        .where(*conditions)
-        .order_by(distance_expr)
-        .limit(top_k * LINEAR_POOL_MULTIPLIER)
+def dense_leg_statement(user_id: uuid.UUID, conversation_id: uuid.UUID):
+    """``retrieval.dense_leg_statement`` itself (spec req 80: one source), with the
+    constant unit query vector and the limit of the top_k=10 call (plan A9)."""
+    from app.services import retrieval
+
+    return retrieval.dense_leg_statement(
+        user_id, conversation_id, _EXPLAIN_QUERY_VECTOR, limit=dense_leg_limit()
     )
 
 
-async def _explain(db: "AsyncSession", user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int) -> str:
-    stmt = vector_statement(user_id, conversation_id, top_k)
+def ef_search_applied() -> int:
+    """The ``hnsw.ef_search`` the prelude applies for the explained call (spec req 28)."""
+    from app.services.retrieval import HNSW_EF_SEARCH
+
+    return max(HNSW_EF_SEARCH, dense_leg_limit())
+
+
+async def _explain(db: "AsyncSession", user_id: uuid.UUID, conversation_id: uuid.UUID) -> str:
+    """EXPLAIN (never ANALYZE) the dense leg after the prelude's ``set_config`` calls,
+    in a savepoint that is rolled back, so the session keeps its own settings."""
+    from app.services import retrieval
+
+    iterative = await retrieval._iterative_scan_available(db)
     conn = await db.connection()
-    sql = str(stmt.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
-    result = await conn.exec_driver_sql("EXPLAIN " + sql)
-    plan = "\n".join(str(row[0]) for row in result.all())
+    sql = str(dense_leg_statement(user_id, conversation_id).compile(
+        dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+    ))
+    savepoint = await db.begin_nested()
+    try:
+        await db.execute(retrieval._prelude_statement(
+            user_id, conversation_id, ef_search=ef_search_applied(), iterative_scan=iterative
+        ))
+        result = await conn.exec_driver_sql("EXPLAIN " + sql)
+        plan = "\n".join(str(row[0]) for row in result.all())
+    finally:
+        await savepoint.rollback()
     return _VECTOR_LITERAL_RE.sub("'<unit query vector>'", plan)
 
 
@@ -409,15 +424,27 @@ async def config_snapshot(
         snapshot["not_registered"] = sorted(args.get("not_registered") or [])
 
     # EXPLAIN first: it loads the vector library in this session, so the SHOW below
-    # sees pgvector's hnsw.ef_search setting.
+    # sees pgvector's hnsw.ef_search setting (the session default: the prelude's
+    # set_config ran in a rolled-back savepoint).
+    from app.services import retrieval
+
+    dense_leg = await _explain(db, user_id, conversation_id)
     snapshot["explain"] = {
-        key: await _explain(db, user_id, conversation_id, top_k)
-        for key, top_k in _EXPLAIN_LIMITS.items()
+        "dense_leg": dense_leg,
+        "uses_hnsw": any(name in dense_leg for name in HNSW_INDEX_NAMES),
     }
-    snapshot["explain"]["uses_hnsw"] = any(
-        name in snapshot["explain"][key] for key in _EXPLAIN_LIMITS for name in HNSW_INDEX_NAMES
-    )
     snapshot["hnsw_ef_search"] = await _scalar_or_error(db, "SHOW hnsw.ef_search")
+    # Spec req 81 (S3).
+    snapshot["retrieval_version"] = "v2"
+    snapshot["linear_pool_multiplier"] = retrieval.LINEAR_POOL_MULTIPLIER
+    snapshot["dense_k"] = retrieval.DENSE_K
+    snapshot["fts_k"] = retrieval.FTS_K
+    snapshot["rrf_k"] = retrieval.RRF_K
+    snapshot["hnsw_ef_search_applied"] = ef_search_applied()
+    snapshot["hnsw_iterative_scan"] = (
+        "strict_order" if await retrieval._iterative_scan_available(db) else "unavailable"
+    )
+    snapshot["fts_stoplist_sha256"] = None  # plan A4: filled in by S4
     snapshot["pgvector_version"] = await _scalar_or_error(
         db, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
     )

@@ -34,7 +34,15 @@ CONFIG_KEYS = (
     "manifest_sha256", "corpus_sha256",
 )
 ANSWERS_CONFIG_KEYS = ("model", "judge_model", "live_tools", "stubbed_tools")
-EXPLAIN_KEYS = ("top_k_5", "top_k_50", "uses_hnsw")
+EXPLAIN_KEYS_V1 = ("top_k_5", "top_k_50", "uses_hnsw")
+# Retrieval v2 snapshots (spec reqs 80-81, 91d; plan S1-4/S1-6/S1-7, A4, A9).
+EXPLAIN_KEYS_V2 = ("dense_leg", "uses_hnsw")
+S1_CONFIG_KEYS = ("offline", "embedding_base_url_host", "EMBEDDING_BATCH_SIZE")
+S3_CONFIG_KEYS = (
+    "retrieval_version", "FUSION", "FTS_MODE", "linear_pool_multiplier", "dense_k", "fts_k", "rrf_k",
+    "hnsw_ef_search_applied", "hnsw_iterative_scan", "fts_stoplist_sha256",
+)
+V2_CONFIG_KEYS = CONFIG_KEYS + S1_CONFIG_KEYS + S3_CONFIG_KEYS
 
 # Retrieval (spec req 48).
 RETRIEVAL_TOP_KEYS = ("kind", "schema_version", "run_id", "mode", "config", "summary", "by_category", "questions")
@@ -50,10 +58,19 @@ K10_KEYS = ("first_ranks", "hit", "mrr", "ndcg", "evidence_coverage", "returned"
 # Required retrieval keys per schema version (spec req 89): a file is checked against
 # its own version, so Phase 0 (1) and earlier Phase 1 files still pass.
 RETRIEVAL_SCHEMAS: dict[int, dict[str, tuple[str, ...]]] = {
-    1: {"sections": ("headline_k5", "diagnostic_k50"), "question": ("id", "category", "error", "k5", "k50")},
+    1: {
+        "sections": ("headline_k5", "diagnostic_k50"), "question": ("id", "category", "error", "k5", "k50"),
+        "config": CONFIG_KEYS, "explain": EXPLAIN_KEYS_V1,
+    },
     2: {  # S1: the top_k=10 pass (spec reqs 72-73)
         "sections": ("headline_k5", "headline_k10", "diagnostic_k50"),
         "question": ("id", "category", "error", "k5", "k10", "k50"),
+        "config": CONFIG_KEYS, "explain": EXPLAIN_KEYS_V1,
+    },
+    3: {  # S3: retrieval v2 snapshot keys (spec reqs 80-81)
+        "sections": ("headline_k5", "headline_k10", "diagnostic_k50"),
+        "question": ("id", "category", "error", "k5", "k10", "k50"),
+        "config": V2_CONFIG_KEYS + ("embed_cache",), "explain": EXPLAIN_KEYS_V2,
     },
 }
 STAGES = ("vector", "fts", "merged")
@@ -114,7 +131,10 @@ class Checker:
                 self.add(f"{where}.{key} = {obj.get(key)!r} is outside [0, 1]")
 
 
-def _common(c: Checker, data: dict[str, Any], kind: str, smoke: bool, config_keys: tuple[str, ...]) -> None:
+def _common(
+    c: Checker, data: dict[str, Any], kind: str, smoke: bool, config_keys: tuple[str, ...],
+    explain_keys: tuple[str, ...],
+) -> None:
     if data.get("kind") != kind:
         c.add(f"kind is {data.get('kind')!r}, expected {kind!r}")
     summary = data.get("summary")
@@ -124,7 +144,7 @@ def _common(c: Checker, data: dict[str, Any], kind: str, smoke: bool, config_key
         c.add("partial is true: a --limit run is never a smoke or baseline run (plan A9)")
     config = data.get("config")
     if c.keys(config, config_keys, "config"):
-        c.keys(config.get("explain"), EXPLAIN_KEYS, "config.explain")
+        c.keys(config.get("explain"), explain_keys, "config.explain")
         if config.get("smoke") is not smoke:
             c.add(f"config.smoke is {config.get('smoke')!r} but --smoke is {smoke}")
         if config.get("offline") is True:
@@ -140,7 +160,7 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
     if schema is None:
         c.add(f"schema_version is {data['schema_version']!r}, expected one of {sorted(RETRIEVAL_SCHEMAS)}")
         return c.problems
-    _common(c, data, "retrieval", smoke, CONFIG_KEYS)
+    _common(c, data, "retrieval", smoke, schema["config"], schema["explain"])
 
     sections = [("summary", data["summary"])]
     if isinstance(data["by_category"], dict):
@@ -190,7 +210,12 @@ def check_answers(data: Any, *, smoke: bool, no_langsmith: bool) -> list[str]:
     c = Checker("answers")
     if not c.keys(data, ANSWERS_TOP_KEYS, "file"):
         return c.problems
-    _common(c, data, "answers", smoke, CONFIG_KEYS + ANSWERS_CONFIG_KEYS)
+    # Answers files stay schema 1; a retrieval v2 snapshot is told by its own key.
+    config = data["config"] if isinstance(data["config"], dict) else {}
+    if config.get("retrieval_version") == "v2":
+        _common(c, data, "answers", smoke, V2_CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V2)
+    else:
+        _common(c, data, "answers", smoke, CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V1)
 
     if c.keys(data["langsmith"], LANGSMITH_KEYS, "langsmith") and not no_langsmith:
         if not data["langsmith"].get("url"):

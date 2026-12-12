@@ -43,7 +43,7 @@ SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 HEADLINE_K = 5
 GATE_K = 10  # spec reqs 72-73: nDCG@10 is the Phase 1 gate metric
 DIAGNOSTIC_K = 50
-SCHEMA_VERSION = 2  # 2: k10 per question and headline_k10 (spec reqs 73, 89)
+SCHEMA_VERSION = 3  # 2: k10 per question and headline_k10 (spec reqs 73, 89); 3: retrieval v2 config (req 81)
 # A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
 RETRIES = 3
 RETRY_DELAY_S = 2.0

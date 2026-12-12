@@ -345,6 +345,9 @@ SNAPSHOT_KEYS = {
     "golden_sha256", "golden_question_count", "manifest_sha256", "corpus_sha256",
     # plan A4
     "runner", "cli_args",
+    # spec req 81 (S3)
+    "retrieval_version", "FUSION", "FTS_MODE", "linear_pool_multiplier", "dense_k", "fts_k", "rrf_k",
+    "hnsw_ef_search_applied", "hnsw_iterative_scan", "fts_stoplist_sha256",
 }
 
 
@@ -391,7 +394,11 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert isinstance(snap["git_dirty"], (bool, type(None)))
     assert snap["langsmith_version"] == "0.16.8"
     assert snap["pgvector_version"] and not str(snap["pgvector_version"]).startswith("error")
-    assert snap["hnsw_ef_search"] is not None
+    assert snap["hnsw_ef_search"] == "40"  # the session default: the prelude ran in a rolled-back savepoint
+    assert (snap["retrieval_version"], snap["FUSION"], snap["FTS_MODE"]) == ("v2", "linear", "and")
+    assert (snap["linear_pool_multiplier"], snap["dense_k"], snap["fts_k"], snap["rrf_k"]) == (3, 100, 100, 60)
+    assert snap["hnsw_ef_search_applied"] == 100 and snap["hnsw_iterative_scan"] == "strict_order"
+    assert snap["fts_stoplist_sha256"] is None  # plan A4
     assert snap["cli_args"]["golden"] == golden_path.as_posix()
     # The whole snapshot is JSON-serialisable.
     json.dumps(snap)
@@ -403,25 +410,34 @@ async def test_config_snapshot_explain(db, test_user, tmp_path, secret_settings)
         db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
     )
     explain = snap["explain"]
-    assert set(explain) == {"top_k_5", "top_k_50", "uses_hnsw"}
-    # Plain EXPLAIN text of a LIMIT query (the LIMIT values are covered by
-    # test_vector_statement_mirrors_retrieval_limit).
-    assert explain["top_k_5"].startswith("Limit") and explain["top_k_50"].startswith("Limit")
-    assert "ANALYZE" not in explain["top_k_5"] and "actual time" not in explain["top_k_5"]
+    assert set(explain) == {"dense_leg", "uses_hnsw"}  # plan A9
+    # Plain EXPLAIN text of a LIMIT query (the LIMIT is covered by
+    # test_dense_leg_statement_is_retrievals).
+    assert explain["dense_leg"].startswith("Limit")
+    assert "ANALYZE" not in explain["dense_leg"] and "actual time" not in explain["dense_leg"]
     # The test schema comes from create_all, so the HNSW index does not exist (F22).
     assert explain["uses_hnsw"] is False
     # The 1536-float literal is not stored.
-    assert "0.0,0.0,0.0" not in explain["top_k_5"]
+    assert "0.0,0.0,0.0" not in explain["dense_leg"]
 
 
-def test_vector_statement_mirrors_retrieval_limit():
+def test_dense_leg_statement_is_retrievals(monkeypatch):
+    from sqlalchemy.dialects import postgresql
+
     from app.services import retrieval
 
     # Req 47: Phase 0's _RERANK_CANDIDATE_MULTIPLIER is now LINEAR_POOL_MULTIPLIER.
     assert retrieval.LINEAR_POOL_MULTIPLIER == 3 and not hasattr(retrieval, "_RERANK_CANDIDATE_MULTIPLIER")
-    stmt = common.vector_statement(uuid.uuid4(), uuid.uuid4(), 5)
-    assert stmt._limit_clause.value == 15
-    assert common.vector_statement(uuid.uuid4(), uuid.uuid4(), 50)._limit_clause.value == 150
+    assert not hasattr(common, "vector_statement")
+    user_id, conversation_id = uuid.uuid4(), uuid.uuid4()
+    # Req 80: the same builder as retrieval.py; plan A9: the top_k=10 call's leg.
+    ours = common.dense_leg_statement(user_id, conversation_id)
+    theirs = retrieval.dense_leg_statement(user_id, conversation_id, common._EXPLAIN_QUERY_VECTOR, limit=30)
+    dialect = postgresql.dialect()
+    assert str(ours.compile(dialect=dialect)) == str(theirs.compile(dialect=dialect))
+    assert ours._limit_clause.value == 30 and common.ef_search_applied() == 100
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    assert common.dense_leg_statement(user_id, conversation_id)._limit_clause.value == retrieval.DENSE_K == 100
 
 
 async def test_config_snapshot_answers_tool_fields(db, test_user, tmp_path, secret_settings):
