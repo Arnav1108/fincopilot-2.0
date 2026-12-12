@@ -434,6 +434,8 @@ async def test_config_snapshot_answers_tool_fields(db, test_user, tmp_path, secr
         db, runner="answers", cli_args=cli_args, golden_path=golden_path, manifest_path=manifest_path
     )
     assert snap["model"] == "gpt-4o" and snap["judge_model"] == "gpt-4o"
+    for key in ("JUDGE_MODEL", "TITLE_MODEL", "ROUTER_REASONING_EFFORT", "JUDGE_REASONING_EFFORT", "SYNTHESIZER_TEMPERATURE"):
+        assert key in snap
     assert snap["live_tools"] is True
     assert snap["stubbed_tools"] == ["document_finder"]
     assert snap["not_registered"] == ["news_fetch"]
@@ -492,3 +494,13 @@ def test_redact_secrets_walks_nested_values(secret_settings):
     key = secret_settings["OPENAI_API_KEY"]
     out = common.redact_secrets({"a": [f"x{key}y", ("t", key)], "b": 3, key: None})
     assert out == {"a": [f"x{common.REDACTED}y", ["t", common.REDACTED]], "b": 3, common.REDACTED: None}
+
+
+def test_recorded_settings_cover_every_step():
+    from app.config import STEPS, settings
+
+    for step in STEPS:
+        for name in ("MODEL", "REASONING_EFFORT", "TEMPERATURE"):
+            key = f"{step.upper()}_{name}"
+            assert key in common.RECORDED_SETTINGS and hasattr(settings, key)
+    assert "EVALUATOR_MODEL" not in common.RECORDED_SETTINGS

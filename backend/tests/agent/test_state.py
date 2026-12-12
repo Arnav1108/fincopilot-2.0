@@ -210,10 +210,25 @@ async def test_regenerate_summary_empty_messages():
     assert result == "existing summary"
 
 
-async def test_regenerate_summary_uses_mini_model():
+async def test_regenerate_summary_sends_exact_kwargs():
+    """Spec R4, R7.1: summary model params come from the SUMMARY_* settings."""
     client = _make_openai_client("ok")
     msgs: list[RecentMessage] = [{"role": "user", "content": "q"}]
     await MemoryManager().regenerate_summary("", msgs, client)
 
-    call_kwargs = client.chat.completions.create.call_args
-    assert call_kwargs[1]["model"] == "gpt-4o-mini"
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "messages"}
+    assert kwargs["model"] == "gpt-6-luna"
+    assert kwargs["reasoning_effort"] == "none"
+
+
+async def test_regenerate_summary_uses_settings_swap(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "SUMMARY_MODEL", "gpt-5.4-mini")
+    monkeypatch.setattr(settings, "SUMMARY_TEMPERATURE", 0.3)
+    client = _make_openai_client("ok")
+    await MemoryManager().regenerate_summary("", [{"role": "user", "content": "q"}], client)
+
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert (kwargs["model"], kwargs["temperature"]) == ("gpt-5.4-mini", 0.3)

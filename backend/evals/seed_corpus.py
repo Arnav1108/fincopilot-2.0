@@ -232,6 +232,8 @@ def resolve_corpus(client: EdgarClient, tickers: dict[str, int] = TICKER_CIKS) -
 
 CACHE_DIR = Path("evals/golden/cache")
 FORBIDDEN_DB_NAMES = frozenset({"fincopilot_test"})
+# Per-worktree test databases (model-migration spec D5; same pattern as tests/_db.py).
+TEST_DB_NAME_RE = re.compile(r"^fincopilot_test(_[a-z0-9]+)?$")
 SCHEMA_COLUMN = ("document_chunks", "content_tsv")
 SCHEMA_INDEX = "ix_document_chunks_embedding_hnsw"
 
@@ -252,7 +254,7 @@ def check_environment() -> None:
     if settings.APP_ENV == "production":
         fail("refusing to seed: APP_ENV is production; eval rows never go to production")
     name = database_name(settings.DATABASE_URL)
-    if name in FORBIDDEN_DB_NAMES:
+    if name in FORBIDDEN_DB_NAMES or (name is not None and TEST_DB_NAME_RE.fullmatch(name)):
         fail(f"refusing to seed database {name!r}: the test suite drops its schema")
     _require_contact_email()
 

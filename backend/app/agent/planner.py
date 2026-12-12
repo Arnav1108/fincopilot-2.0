@@ -7,7 +7,7 @@ import structlog
 
 from app.agent.state import AgentState, PlanStep
 from app.agent.stream_context import emit_event
-from app.config import settings
+from app.services.llm_params import chat_params
 from app.services.openai_client import openai_client
 from app.tools import TOOL_REGISTRY
 
@@ -100,13 +100,12 @@ async def planner_node(state: AgentState) -> dict:
                 user_content = f"[has_documents: true]\n{state['query']}"
 
         response = await openai_client.chat.completions.create(
-            model=settings.PLANNER_MODEL,
+            **chat_params("planner"),
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
             response_format={"type": "json_object"},
-            temperature=0,
         )
 
         raw_content = response.choices[0].message.content or "{}"

@@ -291,7 +291,8 @@ async def test_judge_request_parameters_and_context():
     await evaluators.faithfulness("What were sales?", "Sales were $391B [1].", _rag_chunks(), True, model="gpt-x", client=client)
     abst_call, faith_call = client.chat.completions.create.await_args_list
     for call in (abst_call, faith_call):
-        assert call.kwargs["model"] == "gpt-x" and call.kwargs["temperature"] == 0
+        assert set(call.kwargs) == {"model", "reasoning_effort", "response_format", "messages"}
+        assert call.kwargs["model"] == "gpt-x" and call.kwargs["reasoning_effort"] == "low"
         assert call.kwargs["response_format"] == {"type": "json_object"}
     assert abst_call.kwargs["messages"][0]["content"] == evaluators.ABSTENTION_PROMPT
     abst_user = abst_call.kwargs["messages"][1]["content"]
@@ -444,3 +445,24 @@ def test_outcome_rates_exclude_routed_away_from_given_routed():
     assert rates["retrieval_miss_rate_given_routed"] == pytest.approx(1 / 3)
     assert evaluators.outcome_rates(["routed_away"])["retrieval_miss_rate_given_routed"] is None
     assert evaluators.outcome_rates([])["routed_away_rate"] is None
+
+
+# ── Judge model settings (model-migration spec D4, R7.1) ─────────────────────
+
+async def test_judge_defaults_come_from_settings():
+    client = _judge_client({"abstained": False})
+    await evaluators.abstention("q?", "Sales were $391B.", answerable=True, client=client)
+    kwargs = client.chat.completions.create.await_args.kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "response_format", "messages"}
+    assert (kwargs["model"], kwargs["reasoning_effort"]) == ("gpt-6-luna", "low")
+
+
+async def test_judge_temperature_sent_only_when_set(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "JUDGE_TEMPERATURE", 0.0)
+    monkeypatch.setattr(settings, "JUDGE_MODEL", "gpt-5.4-mini")
+    client = _judge_client({"abstained": False})
+    await evaluators.abstention("q?", "Sales were $391B.", answerable=True, client=client)
+    kwargs = client.chat.completions.create.await_args.kwargs
+    assert kwargs["temperature"] == 0.0 and kwargs["model"] == "gpt-5.4-mini"

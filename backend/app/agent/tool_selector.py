@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from app.agent.state import AgentState
 from app.agent.stream_context import emit_event
-from app.config import settings
+from app.services.llm_params import chat_params
 from app.services.openai_client import openai_client
 from app.schemas.tools.company_comparator import CompanyComparatorInput
 from app.schemas.tools.document_finder import DocumentFinderInput
@@ -85,14 +85,12 @@ async def tool_selector_node(state: AgentState) -> dict:
                 user_message = f"[has_documents: true]\n{state['query']}"
 
         response = await openai_client.chat.completions.create(
-            model=settings.TOOL_SELECTOR_MODEL,
+            **chat_params("tool_selector"),
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_message},
             ],
             response_format={"type": "json_object"},
-            temperature=0,
-            max_tokens=300,
         )
 
         raw_content = response.choices[0].message.content or "{}"

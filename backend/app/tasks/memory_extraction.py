@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.celery_app import celery_app
 from app.config import settings
+from app.services.llm_params import chat_params
 from app.models.conversation import Message
 from app.models.memory import UserMemory
 
@@ -72,15 +73,14 @@ def extract_memories(self, user_id: str, conversation_id: str) -> None:
             f"{m.role.value}: {m.content}" for m in messages
         )
 
-        # 3. Call GPT-4o-mini for extraction
+        # 3. Call the memory-extraction model (MEMORY_EXTRACTION_* settings)
         client = openai.OpenAI(api_key=settings.OPENAI_API_KEY)
         response = client.chat.completions.create(
-            model=settings.MEMORY_EXTRACTION_MODEL,
+            **chat_params("memory_extraction"),
             messages=[
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": formatted},
             ],
-            max_tokens=300,
         )
         raw = response.choices[0].message.content.strip()
 

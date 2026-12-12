@@ -505,11 +505,22 @@ async def _set_auto_title(conversation_id: uuid.UUID, message: str) -> None:
 
 # ── Endpoint ──────────────────────────────────────────────────────────────────
 
+def _server_model(client_model: str | None) -> str:
+    """The server chooses the synthesizer model (docs/specs/model-migration.md D1).
+
+    A client-sent ``model`` form field is accepted for compatibility with deployed
+    frontends but never used; it is logged at DEBUG.
+    """
+    if client_model is not None:
+        logger.debug("client_model_ignored", client_model=client_model, model=settings.SYNTHESIZER_MODEL)
+    return settings.SYNTHESIZER_MODEL
+
+
 @router.post("/{conversation_id}/stream")
 async def stream_chat(
     conversation_id: uuid.UUID,
     message: str = Form(..., max_length=10_000),
-    model: str = Form("gpt-4o"),
+    model: str | None = Form(None),
     files: list[UploadFile] | None = File(None),
     user: User = Depends(clerk_auth),
 ):
@@ -518,7 +529,7 @@ async def stream_chat(
 
     Request format: multipart/form-data
       - message   (str, required)
-      - model     (str, optional, default "gpt-4o")
+      - model     (str, optional, ignored: the server uses SYNTHESIZER_MODEL; logged at DEBUG)
       - files     (UploadFile[], optional — pdf, docx, csv, txt, html; max 100 MB each)
 
     SSE event sequence (with files):
@@ -533,6 +544,7 @@ async def stream_chat(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="message must not be blank",
         )
+    model = _server_model(model)
 
     # HIL: confirmation reply — write to Redis and return immediately, no DB write.
     confirm_match = _CONFIRM_PATTERN.match(message.strip())

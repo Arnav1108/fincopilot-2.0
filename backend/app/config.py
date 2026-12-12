@@ -1,5 +1,19 @@
-from pydantic import field_validator
+from typing import Literal
+
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
+
+# Values the openai SDK accepts for reasoning_effort, plus "" = do not send it.
+ReasoningEffort = Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+# The 8 chat-model steps; each has <STEP>_MODEL, <STEP>_REASONING_EFFORT and
+# <STEP>_TEMPERATURE settings. Chart extraction uses the synthesizer's.
+STEPS = ("router", "planner", "tool_selector", "synthesizer", "judge", "summary", "memory_extraction", "title")
+
+# max_completion_tokens per capped step. It includes reasoning tokens, so a step
+# capped below MIN_CAP_FOR_REASONING must run with effort "none" (spec D3).
+STEP_OUTPUT_TOKEN_CAPS = {"router": 10, "tool_selector": 300, "title": 30, "memory_extraction": 300}
+MIN_CAP_FOR_REASONING = 256
 
 
 class Settings(BaseSettings):
@@ -20,13 +34,33 @@ class Settings(BaseSettings):
     LANGSMITH_API_KEY: str = ""
     LANGSMITH_PROJECT: str = "fincopilot-dev"
     LANGCHAIN_TRACING_V2: bool = True
-    ROUTER_MODEL: str = "gpt-4o-mini"
-    PLANNER_MODEL: str = "gpt-4o-mini"
-    TOOL_SELECTOR_MODEL: str = "gpt-4o-mini"
-    EVALUATOR_MODEL: str = "gpt-4o-mini"
-    SYNTHESIZER_MODEL: str = "gpt-4o"
-    SUMMARY_MODEL: str = "gpt-4o-mini"
-    MEMORY_EXTRACTION_MODEL: str = "gpt-4o-mini"
+    # Per-step chat models (docs/specs/model-migration.md R1, D2-D4, D8). Every step
+    # is swappable through env vars alone. Effort "" means reasoning_effort is not
+    # sent (for non-reasoning models); temperature None means it is not sent.
+    ROUTER_MODEL: str = "gpt-6-luna"
+    ROUTER_REASONING_EFFORT: ReasoningEffort = "none"
+    ROUTER_TEMPERATURE: float | None = None
+    PLANNER_MODEL: str = "gpt-6-luna"
+    PLANNER_REASONING_EFFORT: ReasoningEffort = "none"
+    PLANNER_TEMPERATURE: float | None = None
+    TOOL_SELECTOR_MODEL: str = "gpt-6-luna"
+    TOOL_SELECTOR_REASONING_EFFORT: ReasoningEffort = "none"
+    TOOL_SELECTOR_TEMPERATURE: float | None = None
+    SYNTHESIZER_MODEL: str = "gpt-6-luna"
+    SYNTHESIZER_REASONING_EFFORT: ReasoningEffort = "none"
+    SYNTHESIZER_TEMPERATURE: float | None = None
+    JUDGE_MODEL: str = "gpt-6-luna"
+    JUDGE_REASONING_EFFORT: ReasoningEffort = "low"
+    JUDGE_TEMPERATURE: float | None = None
+    SUMMARY_MODEL: str = "gpt-6-luna"
+    SUMMARY_REASONING_EFFORT: ReasoningEffort = "none"
+    SUMMARY_TEMPERATURE: float | None = None
+    MEMORY_EXTRACTION_MODEL: str = "gpt-6-luna"
+    MEMORY_EXTRACTION_REASONING_EFFORT: ReasoningEffort = "none"
+    MEMORY_EXTRACTION_TEMPERATURE: float | None = None
+    TITLE_MODEL: str = "gpt-6-luna"
+    TITLE_REASONING_EFFORT: ReasoningEffort = "none"
+    TITLE_TEMPERATURE: float | None = None
     USER_MEMORY_MAX_COUNT: int = 20
     HYBRID_SEARCH_ALPHA: float = 0.7
     # Cross-encoder reranking pulls torch + the model into the API process. On a
@@ -40,6 +74,23 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return [origin.strip() for origin in v.split(",") if origin.strip()]
         return v
+
+    @model_validator(mode="after")
+    def check_capped_steps_effort(self):
+        """Spec D3: a step whose output cap is < 256 tokens must use effort "none"."""
+        problems = []
+        for step, cap in STEP_OUTPUT_TOKEN_CAPS.items():
+            name = f"{step.upper()}_REASONING_EFFORT"
+            effort = getattr(self, name)
+            if cap < MIN_CAP_FOR_REASONING and effort != "none":
+                problems.append(
+                    f"{name}={effort!r} is not allowed: the {step} step's max_completion_tokens is "
+                    f"{cap} (< {MIN_CAP_FOR_REASONING}) and reasoning tokens count against it. "
+                    f"Set {name}=none."
+                )
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

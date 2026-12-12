@@ -183,6 +183,17 @@ RECORDED_SETTINGS = (
     "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL",
     "SYNTHESIZER_MODEL",
+    # model-migration spec R5 / A13: recorded, not required by check_results.
+    "JUDGE_MODEL",
+    "SUMMARY_MODEL",
+    "MEMORY_EXTRACTION_MODEL",
+    "TITLE_MODEL",
+    *(
+        f"{step}_{name}"
+        for name in ("REASONING_EFFORT", "TEMPERATURE")
+        # Same order as app.config.STEPS (not imported here: bootstrap runs first).
+        for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE")
+    ),
 )
 
 # Settings whose values must never appear in any eval output (spec reqs 7, 79).
