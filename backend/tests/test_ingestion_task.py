@@ -5,10 +5,11 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import openai
+import pytest
 import tiktoken
 from celery.exceptions import Retry
 
-from app.models.document import DocumentStatus
+from app.models.document import DocumentStatus, DocumentType
 from app.tasks.ingestion import _build_chunks, ingest_document
 
 # ingest_document(document_id, file_path, file_type, conversation_id)
@@ -221,3 +222,24 @@ class TestIngestDocument:
         sizes = [len(call.kwargs["input"]) for call in client.embeddings.create.call_args_list]
         assert sizes == [80, 80, 80, 80, 80, 50]
         assert mock_doc.status == DocumentStatus.ready and mock_doc.chunk_count == 450
+
+    @pytest.mark.parametrize("doc_ticker, chunk_ticker", [
+        (" aapl ", "AAPL"), ("MSFT", "MSFT"), ("", None), ("   ", None), (None, None),
+    ])
+    def test_ingestion_writes_filter_columns(self, doc_ticker, chunk_ticker):
+        # Req 70 / plan A32: every chunk copies the stripped, upper-cased ticker (empty or
+        # whitespace-only -> None) and the document's doc_type as form_type.
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = self._mock_db(doc_id)
+        mock_doc.ticker = doc_ticker
+        mock_doc.doc_type = DocumentType.filing_10q
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+             patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
+
+        chunks = mock_db.add_all.call_args.args[0]
+        assert chunks and mock_doc.status == DocumentStatus.ready
+        assert {(c.ticker, c.form_type) for c in chunks} == {(chunk_ticker, DocumentType.filing_10q)}

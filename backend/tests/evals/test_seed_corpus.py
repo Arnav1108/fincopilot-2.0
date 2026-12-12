@@ -394,6 +394,47 @@ async def test_schema_problems_reports_missing_column(db):
         await db.commit()
 
 
+_FILTER_INDEX_DDL = (
+    f"CREATE INDEX IF NOT EXISTS {seed_corpus.FILTER_INDEX} "
+    "ON document_chunks (conversation_id, ticker, form_type)"
+)
+
+
+async def test_schema_problems_reports_missing_filter_index(db):
+    # Plan S2-2: an at-head check requires the 0012 index (the test schema has it via create_all).
+    from sqlalchemy import text
+
+    await db.execute(text(f"DROP INDEX {seed_corpus.FILTER_INDEX}"))
+    await db.commit()
+    try:
+        assert await seed_corpus.schema_problems(db) == [
+            f"index {seed_corpus.SCHEMA_INDEX} is missing", f"index {seed_corpus.FILTER_INDEX} is missing",
+        ]
+    finally:
+        await db.execute(text(_FILTER_INDEX_DDL))
+        await db.commit()
+
+
+@pytest.mark.parametrize("column, ddl", [
+    ("ticker", "ALTER TABLE document_chunks ADD COLUMN ticker text"),
+    ("form_type", "ALTER TABLE document_chunks ADD COLUMN form_type document_type"),
+])
+async def test_schema_problems_reports_missing_filter_column(db, column, ddl):
+    # Dropping a filter column also drops the 0012 index that covers it.
+    from sqlalchemy import text
+
+    await db.execute(text(f"ALTER TABLE document_chunks DROP COLUMN {column}"))
+    await db.commit()
+    try:
+        problems = await seed_corpus.schema_problems(db)
+        assert f"column document_chunks.{column} is missing" in problems
+        assert f"index {seed_corpus.FILTER_INDEX} is missing" in problems
+    finally:
+        await db.execute(text(ddl))
+        await db.execute(text(_FILTER_INDEX_DDL))
+        await db.commit()
+
+
 # ── download and verify (test 14, spec reqs 11, 13) ─────────────────────────
 
 BODY = b"<html>apple 10-K</html>"

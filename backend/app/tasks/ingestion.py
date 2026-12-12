@@ -302,6 +302,8 @@ def ingest_document(
 
         # 6. Build DocumentChunk objects
         conv_uuid = uuid.UUID(conversation_id)
+        # Req 70 / plan A32: stripped and upper-cased; empty or whitespace-only -> None.
+        chunk_ticker = (doc.ticker or "").strip().upper() or None
         chunks = [
             DocumentChunk(
                 document_id=doc.id,
@@ -310,6 +312,8 @@ def ingest_document(
                 chunk_index=c["chunk_index"],
                 content=c["content"],
                 embedding=all_embeddings[i],
+                ticker=chunk_ticker,
+                form_type=doc.doc_type,
                 chunk_metadata={
                     "page_numbers": c["page_numbers"],
                     "chunk_index": c["chunk_index"],
