@@ -11,8 +11,10 @@ from app.services.rerankers.base import (
     RerankResult,
     RerankTimeout,
 )
+from app.services.rerankers.registry import get_reranker, validate_rerank_config
 
 __all__ = [
     "RERANK_INSTRUCTION", "RerankConfigError", "RerankConnectionError", "RerankDoc", "Reranker",
     "RerankError", "RerankHTTPError", "RerankInvalidResponse", "RerankResult", "RerankTimeout",
+    "get_reranker", "validate_rerank_config",
 ]
