@@ -18,6 +18,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
@@ -143,9 +144,11 @@ def bootstrap_env(monkeypatch):
     asyncio.set_event_loop_policy(policy)
 
 
+@pytest.mark.parametrize("fusion", ["linear", "rrf"])  # plan S3-8: the rrf rung runs end to end too
 async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
-    session_factory, synthetic_corpus, bootstrap_env, capsys
+    session_factory, synthetic_corpus, bootstrap_env, capsys, monkeypatch, fusion
 ):
+    monkeypatch.setattr(settings, "FUSION", fusion)
     args = run_retrieval.parse_args([
         "--smoke", "--offline", "--golden", str(synthetic_corpus["golden_path"]),
         "--manifest", str(synthetic_corpus["manifest_path"]), "--out", str(synthetic_corpus["out"]),
@@ -160,6 +163,7 @@ async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
     assert len(files) == 1
     out = json.loads(files[0].read_text(encoding="utf-8"))
     assert out["config"]["offline"] is True and out["config"]["smoke"] is True
+    assert out["config"]["FUSION"] == fusion and out["schema_version"] == 3
     summary = out["summary"]
     assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
     assert out["skipped_unanswerable"] == {"count": 1, "ids": ["e004"]}

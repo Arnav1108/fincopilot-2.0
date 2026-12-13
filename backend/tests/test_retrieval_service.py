@@ -453,3 +453,75 @@ async def test_single_session_used(db: AsyncSession, test_user: User, monkeypatc
     assert len(statements) == expected, statements
     assert "set_config" in statements[-2] and "websearch_to_tsquery" in statements[-1]
     assert retrieval._pgvector_version == (0, 8, 2)
+
+
+# ── FUSION=rrf (plan S3-8; spec reqs 41, 43, 46) ───────────────────────────────
+
+def _rrf(*ranks: int | None) -> float:
+    return sum(1.0 / (60 + r) for r in ranks if r is not None)
+
+
+async def test_rrf_scores_and_ranks(db: AsyncSession, test_user: User, monkeypatch):
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    a = await make_chunk(db, doc.id, test_user.id, conv.id, "operating margin", _with_cosine(0.9, 0), 0)
+    b = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue revenue revenue", _with_cosine(0.5, 1), 1)
+    c = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue and other words", _with_cosine(0.8, 2), 2)
+    results, trace = await _retrieve(db, test_user.id, conv.id, "revenue", 3, return_trace=True)
+    # Dense ranks a=1, c=2, b=3; FTS ranks b=1, c=2.
+    assert [r.chunk_id for r in results] == [b.id, c.id, a.id]
+    assert [r.rrf_rank for r in results] == [1, 2, 3]
+    assert [r.rrf_score for r in results] == pytest.approx([_rrf(3, 1), _rrf(2, 2), _rrf(1)], rel=1e-12)
+    assert [r.similarity_score for r in results] == pytest.approx([0.5, 0.8, 0.9], abs=1e-6)  # D4
+    assert (trace.fusion, trace.dense_k, trace.fts_k, trace.rerank_candidates) == ("rrf", 100, 100, 50)
+    assert trace.hnsw_ef_search == 100
+    assert all(m.fts_norm is None for m in trace.merged)
+    assert [m.fusion_rank for m in trace.merged] == [1, 2, 3]
+
+
+async def test_rrf_ties_broken_by_chunk_id(db: AsyncSession, test_user: User, monkeypatch):
+    # x: dense 1, FTS 2; y: dense 2, FTS 1 -> equal RRF scores; the chunk id decides (D3).
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    x = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue and more words", _with_cosine(0.9, 0), 0)
+    y = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue revenue revenue", _with_cosine(0.8, 1), 1)
+    results = await _retrieve(db, test_user.id, conv.id, "revenue", 2)
+    assert results[0].rrf_score == results[1].rrf_score == _rrf(1, 2)
+    assert [r.chunk_id for r in results] == sorted([x.id, y.id])
+
+
+async def test_prefix_property(db: AsyncSession, test_user: User, monkeypatch):
+    # Req 46: under rrf, top_k only cuts; results for a < b are a prefix.
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    rng = random.Random(7)
+    for i in range(14):
+        text = "revenue growth" if i % 3 == 0 else f"note {i}"
+        await make_chunk(db, doc.id, test_user.id, conv.id, text, _with_cosine(rng.uniform(0.1, 0.9), i), i)
+    full = [r.chunk_id for r in await _retrieve(db, test_user.id, conv.id, "revenue", 10)]
+    assert len(full) == 10
+    for top_k in range(1, 10):
+        assert [r.chunk_id for r in await _retrieve(db, test_user.id, conv.id, "revenue", top_k)] == full[:top_k]
+
+
+async def test_cosine_for_fts_only_candidate(db: AsyncSession, test_user: User, monkeypatch):
+    # Req 42: an FTS-only candidate still gets its real cosine (dense leg cut to 2 here).
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    monkeypatch.setattr(retrieval, "DENSE_K", 2)
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    for i, cos in enumerate((0.9, 0.8, 0.7)):
+        await make_chunk(db, doc.id, test_user.id, conv.id, f"note {i}", _with_cosine(cos, i), i)
+    lone = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue rose", _with_cosine(0.05, 10), 3)
+    results, trace = await _retrieve(db, test_user.id, conv.id, "revenue", 5, return_trace=True)
+    assert trace.dense_k == 2 and len(trace.vector) == 2
+    (merged,) = [m for m in trace.merged if m.dense_rank is None]
+    assert merged.chunk_id == lone.id and merged.fts_rank == 1
+    assert merged.cosine == pytest.approx(0.05, abs=1e-6)
+    by_id = {r.chunk_id: r for r in results}
+    assert by_id[lone.id].similarity_score == pytest.approx(0.05, abs=1e-6)
+    assert by_id[lone.id].rrf_score == pytest.approx(_rrf(None, 1))
+

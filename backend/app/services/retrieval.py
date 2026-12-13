@@ -86,7 +86,8 @@ class RetrievalTrace(BaseModel):
 def _build_trace(
     *,
     top_k: int,
-    leg_k: int,
+    dense_k: int,
+    fts_k: int,
     pool_k: int,
     vector: list[StageCandidate],
     fts: list[StageCandidate],
@@ -100,11 +101,11 @@ def _build_trace(
     hnsw_ef_search: int,
     hnsw_iterative_scan: str | None,
 ) -> RetrievalTrace:
-    """Build the trace; ``leg_k`` limits both legs and ``pool_k`` the fused pool."""
+    """Build the trace from the values the call used."""
     return RetrievalTrace(
         top_k=top_k,
-        dense_k=leg_k,
-        fts_k=leg_k,
+        dense_k=dense_k,
+        fts_k=fts_k,
         rrf_k=RRF_K,
         rerank_candidates=pool_k,
         fusion=fusion,
@@ -423,7 +424,7 @@ def _search_statement(
     dense_k: int,
     fts_k: int,
     pool_k: int,
-    fusion: Literal["linear"] = "linear",
+    fusion: Literal["linear", "rrf"] = "linear",
     fts_mode: Literal["and"] = "and",
     filters: RetrievalFilters | None = None,
 ) -> Select:
@@ -431,10 +432,12 @@ def _search_statement(
 
     Linear fusion (req 41a): ``alpha * cosine + (1 - alpha) * fts_norm`` with 0 for a
     side that did not find the chunk, ``fts_norm`` min-max over the FTS leg (1.0 when
-    all values are equal), and the cosine alone when the FTS leg is empty. Ties break
-    on the chunk id (D3). The first row also carries both legs as JSON (trace only).
+    all values are equal), and the cosine alone when the FTS leg is empty. RRF (req
+    41): ``1/(RRF_K + dense_rank) + 1/(RRF_K + fts_rank)``, 0 for a missing side;
+    ``fts_norm`` is NULL. Ties break on the chunk id (D3). The first row also carries
+    both legs as JSON (trace only).
     """
-    if fusion != "linear" or fts_mode != "and":
+    if fusion not in ("linear", "rrf") or fts_mode != "and":
         raise ValueError(f"unsupported fusion/fts_mode: {fusion}/{fts_mode}")
     dense_raw = dense_leg_statement(user_id, conversation_id, query_vec, limit=dense_k, filters=filters).subquery(
         "dense_raw"
@@ -462,18 +465,25 @@ def _search_statement(
         func.max(fts_raw.c.fts_score).over().label("hi"),
     ).cte("fts")
 
-    alpha = float(settings.HYBRID_SEARCH_ALPHA)
-    fts_norm = case(
-        (fts.c.id.is_(None), None),
-        (fts.c.hi == fts.c.lo, literal(1.0, DOUBLE_PRECISION)),
-        else_=(fts.c.fts_score - fts.c.lo) / (fts.c.hi - fts.c.lo),
-    )
-    fts_empty = select(func.count()).select_from(fts).scalar_subquery() == 0
-    fusion_score = case(
-        (fts_empty, dense.c.cosine),
-        else_=literal(alpha, DOUBLE_PRECISION) * func.coalesce(dense.c.cosine, 0.0)
-        + literal(1.0 - alpha, DOUBLE_PRECISION) * func.coalesce(fts_norm, 0.0),
-    )
+    if fusion == "rrf":
+        one = literal(1.0, DOUBLE_PRECISION)
+        fts_norm = literal(None, DOUBLE_PRECISION)
+        fusion_score = func.coalesce(one / (RRF_K + dense.c.dense_rank), 0.0) + func.coalesce(
+            one / (RRF_K + fts.c.fts_rank), 0.0
+        )
+    else:
+        alpha = float(settings.HYBRID_SEARCH_ALPHA)
+        fts_norm = case(
+            (fts.c.id.is_(None), None),
+            (fts.c.hi == fts.c.lo, literal(1.0, DOUBLE_PRECISION)),
+            else_=(fts.c.fts_score - fts.c.lo) / (fts.c.hi - fts.c.lo),
+        )
+        fts_empty = select(func.count()).select_from(fts).scalar_subquery() == 0
+        fusion_score = case(
+            (fts_empty, dense.c.cosine),
+            else_=literal(alpha, DOUBLE_PRECISION) * func.coalesce(dense.c.cosine, 0.0)
+            + literal(1.0 - alpha, DOUBLE_PRECISION) * func.coalesce(fts_norm, 0.0),
+        )
     scored = (
         select(
             func.coalesce(dense.c.id, fts.c.id).label("id"),
@@ -684,8 +694,11 @@ class RetrievalService:
         )
 
         fusion, fts_mode = settings.FUSION, settings.FTS_MODE
-        leg_k = pool_k = top_k * LINEAR_POOL_MULTIPLIER
-        ef_search = max(HNSW_EF_SEARCH, leg_k)
+        if fusion == "rrf":  # req 46: top_k affects only the final cut
+            dense_k, fts_k, pool_k = DENSE_K, FTS_K, settings.RERANK_CANDIDATES
+        else:  # req 28: Phase 0's pool, which depends on top_k
+            dense_k = fts_k = pool_k = top_k * LINEAR_POOL_MULTIPLIER
+        ef_search = max(HNSW_EF_SEARCH, dense_k)
         filters = RetrievalFilters(doc_ids=tuple(doc_ids) if doc_ids else None)
 
         spans.open("retrieval.search")
@@ -695,11 +708,16 @@ class RetrievalService:
         timings["prelude"] = _elapsed_ms(t_search)
         t_stage = time.perf_counter()
         search = await _run_search(db, _search_statement(
-            user_id, conversation_id, query, query_vec, dense_k=leg_k, fts_k=leg_k, pool_k=pool_k,
+            user_id, conversation_id, query, query_vec, dense_k=dense_k, fts_k=fts_k, pool_k=pool_k,
             fusion=fusion, fts_mode=fts_mode, filters=filters,
         ))
         timings["search"] = _elapsed_ms(t_stage)
         candidates = [_build_chunk_result(r.chunk, r.document, r.cosine) for r in search.rows]
+        if fusion == "rrf":
+            candidates = [
+                c.model_copy(update={"rrf_rank": r.fusion_rank, "rrf_score": r.fusion_score})
+                for c, r in zip(candidates, search.rows)
+            ]
         spans.close(
             "retrieval.search",
             lambda: {
@@ -751,7 +769,8 @@ class RetrievalService:
             return results
         return results, _build_trace(
             top_k=top_k,
-            leg_k=leg_k,
+            dense_k=dense_k,
+            fts_k=fts_k,
             pool_k=pool_k,
             vector=[StageCandidate(chunk_id=cid, score=score) for cid, score in search.dense],
             fts=[StageCandidate(chunk_id=cid, score=score) for cid, score in search.fts],
