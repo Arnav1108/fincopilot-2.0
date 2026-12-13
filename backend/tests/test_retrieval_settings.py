@@ -15,6 +15,10 @@ def test_defaults_are_the_phase0_rung():
     s = _settings()
     assert (s.FUSION, s.FTS_MODE) == ("linear", "and")
     assert (s.RERANK_CANDIDATES, s.RERANK_MAX, s.RERANK_MIN) == (50, 10, 3)
+    # X1 extended (S5-1): the control reranker, no model, no floor, 1.5 s, no keys.
+    assert (s.RERANK_PROVIDER, s.RERANK_MODEL, s.RERANK_FLOOR, s.RERANK_TIMEOUT_S) == ("passthrough", "", None, 1.5)
+    # Key defaults are empty (the test env sets dummy keys, req 91e, so read the field defaults).
+    assert all(Settings.model_fields[k].default == "" for k in ("VOYAGE_API_KEY", "COHERE_API_KEY"))
     assert s.HYBRID_SEARCH_ALPHA == 0.7
 
 

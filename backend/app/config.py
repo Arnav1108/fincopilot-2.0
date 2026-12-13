@@ -74,6 +74,13 @@ class Settings(BaseSettings):
     RERANK_CANDIDATES: int = 50  # fused pool size with FUSION=rrf
     RERANK_MAX: int = 10  # results returned at most (req 30)
     RERANK_MIN: int = 3  # results kept at least when a floor applies (req 32)
+    # Reranker (reqs 24, 26; S5). RERANK_ENABLED stays until S5-4 removes it.
+    RERANK_PROVIDER: Literal["passthrough", "voyage", "cohere", "local"] = "passthrough"
+    RERANK_MODEL: str = ""  # required for voyage/cohere; local: empty = MiniLM default
+    RERANK_FLOOR: float | None = None
+    RERANK_TIMEOUT_S: float = 1.5
+    VOYAGE_API_KEY: str = ""
+    COHERE_API_KEY: str = ""
     # Embedding endpoint (used by query retrieval and ingestion only; the chat models
     # always use OPENAI_API_KEY and the SDK default endpoint). Defaults reproduce the
     # behaviour before these settings existed.
