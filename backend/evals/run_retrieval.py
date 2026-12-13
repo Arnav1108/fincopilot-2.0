@@ -136,6 +136,8 @@ async def call_retrieve(
     *,
     top_k: int,
     doc_ids: list[uuid.UUID] | None = None,
+    ticker: str | None = None,
+    form_type: Any = None,
     return_trace: bool = False,
 ) -> Any:
     """``retrieval_service.retrieve`` in a fresh session, retried up to 3 times 2 s apart."""
@@ -144,6 +146,10 @@ async def call_retrieve(
     kwargs: dict[str, Any] = {"top_k": top_k}
     if doc_ids is not None:
         kwargs["doc_ids"] = doc_ids
+    if ticker is not None:
+        kwargs["ticker"] = ticker
+    if form_type is not None:
+        kwargs["form_type"] = form_type
     if return_trace:
         kwargs["return_trace"] = True
     last: BaseException | None = None
@@ -637,13 +643,16 @@ async def run_replay(
     """Re-run the agent's captured queries at ``top_k=5`` and score them (spec req 47).
 
     Captured ``doc_ids`` that are not manifest documents are dropped (as the executor
-    does) and recorded; an empty remainder means no filter. The ticker, doc_type and
-    fiscal_year filters are not re-applied (audit F6).
+    does) and recorded; an empty remainder means no filter. The captured ticker and
+    doc_type are normalised as the tool does and passed to ``retrieve``; fiscal_year is
+    ignored (spec req 84). Each pair records ``filters_applied``.
 
     A question with no captured queries (the agent never called ``document_retrieval``)
     has ``hit`` and ``any_hit`` of ``None``, is left out of their denominators, and is
     counted in ``no_queries`` instead (plan A19).
     """
+    from app.schemas.tools.document_retrieval import normalise_doc_type, normalise_ticker
+
     manifest_ids = {str(i) for i in doc_ids.values()}
     questions = [q for q in golden if q["id"] in replay and q["answerable"]]
     skipped = [q["id"] for q in golden if q["id"] in replay and not q["answerable"]]
@@ -660,12 +669,17 @@ async def run_replay(
         for index, captured in enumerate(replay[q["id"]]):
             raw = [str(d) for d in captured.get("doc_ids") or []]
             kept = [uuid.UUID(d) for d in raw if d in manifest_ids]
+            captured_filters = captured.get("filters") or {}
+            ticker = normalise_ticker(captured_filters.get("ticker"))
+            form_type = normalise_doc_type(captured_filters.get("doc_type"))
             pair = {"query_index": index, "query": captured.get("query"), "doc_ids": [str(d) for d in kept] or None,
-                    "dropped_doc_ids": [d for d in raw if d not in manifest_ids], "error": None, "k5": None}
+                    "dropped_doc_ids": [d for d in raw if d not in manifest_ids],
+                    "filters_applied": {"ticker": ticker, "form_type": form_type.value if form_type else None},
+                    "error": None, "k5": None}
             try:
                 results = await call_retrieve(
                     session_factory, user_id, conversation_id, captured.get("query") or "",
-                    top_k=HEADLINE_K, doc_ids=kept or None,
+                    top_k=HEADLINE_K, doc_ids=kept or None, ticker=ticker, form_type=form_type,
                 )
                 pair["k5"] = score_k5(results, sets, evidence_doc_ids)
             except RetrieveFailed as exc:

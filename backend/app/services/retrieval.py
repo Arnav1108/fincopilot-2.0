@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.document import Document, DocumentChunk, DocumentType
 from app.schemas.document import ChunkResult
+from app.schemas.tools.document_retrieval import normalise_ticker
 
 logger = structlog.get_logger(__name__)
 
@@ -609,6 +610,8 @@ class RetrievalService:
         top_k: int = 5,
         doc_ids: list[uuid.UUID] | None = None,
         *,
+        ticker: str | None = None,
+        form_type: DocumentType | None = None,
         return_trace: Literal[False] = False,
     ) -> list[ChunkResult]: ...
 
@@ -622,6 +625,8 @@ class RetrievalService:
         top_k: int = 5,
         doc_ids: list[uuid.UUID] | None = None,
         *,
+        ticker: str | None = None,
+        form_type: DocumentType | None = None,
         return_trace: Literal[True],
     ) -> tuple[list[ChunkResult], RetrievalTrace]: ...
 
@@ -634,6 +639,8 @@ class RetrievalService:
         top_k: int = 5,
         doc_ids: list[uuid.UUID] | None = None,
         *,
+        ticker: str | None = None,
+        form_type: DocumentType | None = None,
         return_trace: bool = False,
     ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
         """Return up to ``min(top_k, RERANK_MAX)`` chunks for *query* scoped to a single
@@ -648,7 +655,8 @@ class RetrievalService:
         ``similarity_score`` is the cosine (D4); order is the fused order, or the
         cross-encoder's when it is enabled and succeeds.
 
-        When doc_ids is provided, restricts retrieval to chunks from those documents only.
+        ``doc_ids``, ``ticker`` (stripped, upper-cased) and ``form_type`` restrict both
+        legs in SQL (req 55).
         The Document table is always joined to populate attribution metadata on each chunk.
 
         With return_trace=True, returns (results, RetrievalTrace). The results are the
@@ -668,8 +676,11 @@ class RetrievalService:
             },
         )
         try:
+            filters = RetrievalFilters(
+                doc_ids=tuple(doc_ids) if doc_ids else None, ticker=normalise_ticker(ticker), form_type=form_type
+            )
             return await self._retrieve_v2(
-                db, user_id, conversation_id, query, top_k, doc_ids, return_trace=return_trace, spans=spans
+                db, user_id, conversation_id, query, top_k, filters, return_trace=return_trace, spans=spans
             )
         except BaseException as exc:
             spans.abort(exc)
@@ -682,7 +693,7 @@ class RetrievalService:
         conversation_id: uuid.UUID,
         query: str,
         top_k: int,
-        doc_ids: list[uuid.UUID] | None,
+        filters: RetrievalFilters,
         *,
         return_trace: bool,
         spans: _RetrievalSpans,
@@ -696,7 +707,9 @@ class RetrievalService:
             conversation_id=str(conversation_id),
             query_length=len(query),
             top_k=top_k,
-            doc_ids_filter_count=len(doc_ids) if doc_ids else 0,
+            doc_ids_filter_count=len(filters.doc_ids) if filters.doc_ids else 0,
+            ticker_filter=filters.ticker is not None,
+            form_type_filter=filters.form_type is not None,
         )
 
         embedding_model = settings.EMBEDDING_MODEL_ID
@@ -715,7 +728,6 @@ class RetrievalService:
         else:  # req 28: Phase 0's pool, which depends on top_k
             dense_k = fts_k = pool_k = top_k * LINEAR_POOL_MULTIPLIER
         ef_search = max(HNSW_EF_SEARCH, dense_k)
-        filters = RetrievalFilters(doc_ids=tuple(doc_ids) if doc_ids else None)
 
         spans.open("retrieval.search")
         t_search = time.perf_counter()

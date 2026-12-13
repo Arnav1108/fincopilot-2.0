@@ -525,3 +525,32 @@ async def test_cosine_for_fts_only_candidate(db: AsyncSession, test_user: User, 
     assert by_id[lone.id].similarity_score == pytest.approx(0.05, abs=1e-6)
     assert by_id[lone.id].rrf_score == pytest.approx(_rrf(None, 1))
 
+
+# ── SQL filters (plan S3-10; spec reqs 29, 55) ─────────────────────────────────
+
+async def test_filters_ticker_and_form_type(db: AsyncSession, test_user: User):
+    conv = await make_conversation(db, test_user.id)
+    chunks = {}
+    for i, (ticker, form) in enumerate([
+        ("AAPL", DocumentType.filing_10k), ("AAPL", DocumentType.filing_10q), ("MSFT", DocumentType.filing_10k),
+    ]):
+        doc = await make_document(db, test_user.id, conv.id)
+        doc.ticker, doc.doc_type = ticker, form
+        chunk = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue grew", _with_cosine(0.9 - i / 10, i), 0)
+        chunk.ticker, chunk.form_type = ticker, form  # as ingestion writes them (req 70)
+        await db.commit()
+        chunks[(ticker, form)] = chunk.id
+
+    async def ids(**filters):
+        results, trace = await _retrieve(db, test_user.id, conv.id, "revenue", 10, return_trace=True, **filters)
+        legs = {c.chunk_id for c in trace.vector} | {c.chunk_id for c in trace.fts}
+        assert legs == {r.chunk_id for r in results}  # both legs are filtered, not the result
+        return {r.chunk_id for r in results}
+
+    k, q = DocumentType.filing_10k, DocumentType.filing_10q
+    assert await ids() == set(chunks.values())
+    assert await ids(ticker=" aapl ") == {chunks[("AAPL", k)], chunks[("AAPL", q)]}
+    assert await ids(form_type=k) == {chunks[("AAPL", k)], chunks[("MSFT", k)]}
+    assert await ids(ticker="AAPL", form_type=k) == {chunks[("AAPL", k)]}
+    assert await ids(ticker="NVDA") == set()
+    assert await ids(ticker="  ") == set(chunks.values())  # empty after stripping: no filter

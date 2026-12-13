@@ -124,6 +124,7 @@ async def corpus(session_factory, tmp_path):
                 db.add(DocumentChunk(
                     document_id=doc.id, user_id=user.id, conversation_id=conv.id,
                     chunk_index=c, content=content, embedding=_one_hot(_slot(d, c)),
+                    ticker=name.split("_")[0], form_type=DocumentType.filing_10k,  # as ingestion writes them
                 ))
             await db.commit()
         user_id, conv_id = user.id, conv.id
@@ -779,3 +780,29 @@ def test_embed_cache_flag_parses():
     assert run_retrieval.parse_args(["--embed-cache", "evals/results/embed-cache.json"]).embed_cache == Path(
         "evals/results/embed-cache.json")
     assert run_retrieval.parse_args([]).embed_cache is None
+
+
+async def test_replay_passes_captured_ticker_and_doc_type_not_fiscal_year(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
+):
+    # Spec req 84: filters normalised as the tool does (reqs 56-57); fiscal_year ignored.
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [
+            _rq(APPLE_Q, ticker=" aapl ", doc_type="annual", fiscal_year=2024),
+            _rq(APPLE_Q, ticker="MSFT", doc_type="8-K"),
+            _rq(APPLE_Q),
+        ]},
+    ])
+    code = await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
+    assert code == 0
+    kwargs = [kw for _, kw in spy]
+    assert kwargs[0]["ticker"] == "AAPL" and kwargs[0]["form_type"] == DocumentType.filing_10k
+    assert kwargs[1]["ticker"] == "MSFT" and "form_type" not in kwargs[1]
+    assert "ticker" not in kwargs[2] and "form_type" not in kwargs[2]
+    assert not any("fiscal_year" in kw for kw in kwargs)
+    pairs = {q["id"]: q for q in _only_json(tmp_path)["questions"]}["q001"]["queries"]
+    assert [p["filters_applied"] for p in pairs] == [
+        {"ticker": "AAPL", "form_type": "10-K"}, {"ticker": "MSFT", "form_type": None},
+        {"ticker": None, "form_type": None},
+    ]
+    assert pairs[0]["k5"]["hit"] == 1 and pairs[1]["k5"]["hit"] == 0  # the MSFT filter excludes the AAPL quote
