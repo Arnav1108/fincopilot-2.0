@@ -313,6 +313,7 @@ class RunContext:
     judge_model: str
     graph: Any
     judge_client: Any = None
+    judge: str = "internal"  # "external": no judge call; step J fills the judge fields (plan J-1)
 
 
 async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -406,6 +407,15 @@ async def score_example(
         record.update(judge_raw={"faithfulness": None, "abstention": None}, judge_errors={}, abstained=None)
         return record
     output = record["final_output"]
+    if ctx.judge == "external":  # judged outside the harness: judge fields stay null until ingest
+        record["scores"] = {
+            "figure_match": evaluators.figure_match(output, key_figures, record["rag_used"]),
+            "figure_recall": evaluators.figure_recall(output, key_figures),
+            "faithfulness": None, "abstention_correct": None,
+            "citations_out_of_range": record["citations_out_of_range"],
+        }
+        record.update(judge_raw={"faithfulness": None, "abstention": None}, judge_errors={}, abstained=None)
+        return record
     faith = await evaluators.faithfulness(
         question["question"], output, final.get("reranked_chunks") or [], record["rag_used"],
         answerable=question["answerable"], model=ctx.judge_model, client=ctx.judge_client,
@@ -764,7 +774,7 @@ async def _run(
         graph = compiled_graph
     ctx = RunContext(
         user_id=str(user_id), conversation_id=str(conversation_id), available_documents=available,
-        model=args.model, judge_model=args.judge_model, graph=graph, judge_client=judge_client,
+        model=args.model, judge_model=args.judge_model, graph=graph, judge_client=judge_client, judge=args.judge,
     )
     run_id = str(uuid.uuid4())
     with stub_tools(args.live_tools) as info:
@@ -774,6 +784,9 @@ async def _run(
                 golden_path=args.golden, manifest_path=args.manifest,
             )
         config["judge_prompt_sha256"] = evaluators.judge_prompt_sha256()
+        config["judge"] = "internal" if args.judge == "internal" else "external:pending"
+        if args.judge == "external":
+            config["judge_model"] = None
         started = time.perf_counter()
         log.info("eval_run_started", run_id=run_id, kind="answers", n=len(questions), duration_s=0.0)
         if args.no_langsmith:
@@ -804,6 +817,10 @@ async def _run(
     print_summary(output["summary"])
     print(f"wrote {json_path}")
     print(f"wrote {md_path}")
+    if args.judge == "external":
+        from evals import judge_external
+
+        print(f"wrote {await judge_external.export(json_path, session_factory=session_factory)}")
     if ls_info["url"]:
         print(f"experiment: {ls_info['url']}")
     return EXIT_FAILURE if any(e["error"] for e in examples) else EXIT_OK
@@ -827,6 +844,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, default=None, help="output directory (default evals/results)")
     parser.add_argument("--model", default=None, help="synthesizer model (default: the SYNTHESIZER_MODEL setting)")
     parser.add_argument("--judge-model", default=None, help="judge model (default: the JUDGE_MODEL setting)")
+    parser.add_argument("--judge", choices=("internal", "external"), default="internal",
+                        help="internal: the judge model scores each answer; external: no judge call, the judge "
+                             "fields stay null and judge_external export writes the judge input (plan J-1)")
     parser.add_argument("--concurrency", type=_positive_int, default=DEFAULT_CONCURRENCY, help="parallel examples")
     parser.add_argument("--smoke", action="store_true", help="run the 5-question smoke set (spec req 79d)")
     parser.add_argument("--live-tools", action="store_true", help="un-stub the live-data tools (not document_finder)")
