@@ -27,7 +27,7 @@ from app.services import retrieval
 from app.services.rerankers import client as rerank_client
 from app.services.rerankers.client import reset_breakers
 from app.services.rerankers.registry import clear_reranker_cache
-from evals import check_results, fakes, run_retrieval
+from evals import calibrate_floor, check_results, fakes, run_retrieval
 from evals.fakes import _overlap, fake_embed
 from tests._db import TEST_DATABASE_URL
 
@@ -174,7 +174,7 @@ QUESTIONS = [q["question"] for q in GOLDEN if q["answerable"]]
 
 
 async def _smoke(corpus, session_factory, monkeypatch, *, fusion="rrf", fts_mode="or",
-                 provider="passthrough", behaviour="overlap"):
+                 provider="passthrough", behaviour="overlap", extra=()):
     """One ``run_retrieval --smoke --offline`` run. Returns the exit code, the result file,
     its JSON, the ``top_k=10`` (results, trace) pairs in question order and the hosts of
     every fake rerank request. The OpenAI constructor raises if it is ever called."""
@@ -206,7 +206,7 @@ async def _smoke(corpus, session_factory, monkeypatch, *, fusion="rrf", fts_mode
     monkeypatch.setattr(run_retrieval, "call_retrieve", recording)
     args = run_retrieval.parse_args([
         "--smoke", "--offline", "--golden", str(corpus["golden_path"]),
-        "--manifest", str(corpus["manifest_path"]), "--out", str(corpus["out"]),
+        "--manifest", str(corpus["manifest_path"]), "--out", str(corpus["out"]), *extra,
     ])
     with patch("app.services.retrieval.openai.AsyncOpenAI",
                side_effect=AssertionError("no openai client in offline mode")) as ctor:
@@ -326,3 +326,14 @@ async def test_breaker_opens_after_five_failures_and_skips_the_transport(
     assert (opened.rerank_attempts, opened.rerank_error) == (0, None)
     final = [c.chunk_id for c in opened.final]
     assert final == [m.chunk_id for m in opened.merged][:len(final)]
+
+
+async def test_unanswerable_diagnostic_feeds_calibrate_floor(session_factory, synthetic_corpus, monkeypatch, capsys):
+    # Req 108a (unanswerable and floor), plan S7-2 / A5.
+    code, path, out, _, _ = await _smoke(synthetic_corpus, session_factory, monkeypatch, provider="voyage",
+                                         extra=["--include-unanswerable"])
+    assert code == 0 and out["include_unanswerable"] is True
+    assert [(e["id"], e["rerank_mode"]) for e in out["unanswerable_diagnostic"]] == [("e004", "applied")]
+    assert calibrate_floor.main(["--retrieval", str(path)]) == 0
+    report = path.with_name(f"{path.stem}-floor.md")
+    assert "Proposed RERANK_FLOOR = " in report.read_text(encoding="utf-8")
