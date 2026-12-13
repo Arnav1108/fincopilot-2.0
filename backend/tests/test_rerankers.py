@@ -512,3 +512,41 @@ def test_registry_builds_hosted_providers_with_the_injected_transport():
     assert isinstance(reranker, CohereReranker) and reranker.model == "rerank-v5.0-fast"
     out = asyncio.run(reranker.rerank("q", "", CANDS, 1))
     assert len(seen) == 1 and [r.chunk_id for r in out] == [IDS[0]]
+
+
+# ── local cross-encoder (plan S5-3b; req 17) ───────────────────────────────────
+
+from app.services.rerankers import local  # noqa: E402
+
+
+@pytest.mark.parametrize("logit", [-50.0, -3.0, 0.0, 2.5, 50.0, 800.0, -800.0])
+def test_sigmoid_maps_logits_into_the_unit_interval(logit):
+    assert 0.0 <= local.sigmoid(logit) <= 1.0
+    if abs(logit) < 30:
+        assert 0.0 < local.sigmoid(logit) < 1.0
+    assert local.sigmoid(0.0) == 0.5
+
+
+def test_local_reranker_sorts_sigmoid_scores_without_loading_a_model():
+    pytest.importorskip("sentence_transformers")
+    reranker = local.LocalReranker("")
+    assert (reranker.name, reranker.model, reranker.supports_instruction) == (
+        "local", "cross-encoder/ms-marco-MiniLM-L-6-v2", False)
+    seen = []
+
+    class StubEncoder:
+        def predict(self, pairs):
+            seen.extend(pairs)
+            return [-1.0, 3.0, 3.0]
+
+    reranker._encoder = StubEncoder()  # no download: the test never loads a real model
+    out = asyncio.run(reranker.rerank("q", RERANK_INSTRUCTION, CANDS, 2))
+    assert seen == [("q", "passage 0"), ("q", "passage 1"), ("q", "passage 2")]  # instruction not sent
+    assert [r.chunk_id.int for r in out] == [3, 9] and out[0].score == pytest.approx(local.sigmoid(3.0))
+    assert asyncio.run(reranker.rerank("q", "", [], 2)) == []
+
+
+def test_registry_resolves_local(monkeypatch):
+    pytest.importorskip("sentence_transformers")
+    reranker = get_reranker(Settings(_env_file=None, RERANK_PROVIDER="local"))
+    assert isinstance(reranker, local.LocalReranker) and reranker._encoder is None  # lazy

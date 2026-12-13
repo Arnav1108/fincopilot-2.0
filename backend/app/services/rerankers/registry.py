@@ -8,9 +8,9 @@ from typing import Any
 import httpx
 
 from app.services.rerankers.base import RerankConfigError, Reranker
+from app.services.rerankers.local import LOCAL_DEFAULT_MODEL  # sentence_transformers loads lazily
 
 PROVIDERS = ("passthrough", "voyage", "cohere", "local")
-LOCAL_DEFAULT_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 LOCAL_EXTRA_MESSAGE = 'RERANK_PROVIDER=local needs the optional extra: pip install ".[rerank-local]"'
 
 # provider -> (module, class). Imported lazily so the local extra loads only when chosen.
