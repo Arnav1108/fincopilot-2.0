@@ -363,6 +363,37 @@ async def test_result_count_rules(db, test_user):
     assert len(await _retrieve(test_user.id, conv.id, "zzqx", 1)) == 1
     _, trace = await _retrieve(test_user.id, conv.id, "zzqx", 20, return_trace=True)
     assert len(trace.final) == 10 and len(trace.merged) == 15
+    assert (trace.floor, trace.floor_dropped) == (None, 0)
+
+
+async def _floor_run(test_user, conv, monkeypatch, floor, top_k, behaviour="overlap"):
+    _use_vendor(monkeypatch, behaviour, model="rerank-3")  # no instruction: the fake scores the bare query
+    monkeypatch.setattr(settings, "RERANK_FLOOR", floor)
+    return await _retrieve(test_user.id, conv.id, "chunk 3", top_k, return_trace=True)
+
+
+async def test_result_count_rules_with_floor(db, test_user, monkeypatch):
+    # Reqs 30, 32, 33. Overlap scores: "chunk 3" 1.0, every other "chunk i" 1/3.
+    conv = await _ten_random_chunks(db, test_user)
+    results, trace = await _floor_run(test_user, conv, monkeypatch, 0.5, 10)
+    assert trace.rerank_mode == "applied" and trace.floor == 0.5
+    # Below the floor are dropped, but the first RERANK_MIN (3) reranked chunks stay.
+    assert len(results) == 3 and trace.floor_dropped == 7
+    assert [r.chunk_id for r in results] == [s.chunk_id for s in trace.rerank_scores[:3]]
+    assert len(trace.rerank_scores) == 10  # every score, before the floor
+    results, trace = await _floor_run(test_user, conv, monkeypatch, 0.3, 10)
+    assert len(results) == 10 and trace.floor_dropped == 0  # 1/3 >= 0.3
+    results, trace = await _floor_run(test_user, conv, monkeypatch, 0.99, 2)
+    assert len(results) == 2 and trace.floor_dropped == 0  # min(top_k, RERANK_MIN)
+    results, trace = await _floor_run(test_user, conv, monkeypatch, 0.0, 10)
+    assert len(results) == 10 and trace.floor_dropped == 0
+
+
+async def test_floor_ignored_on_fallback(db, test_user, monkeypatch):
+    conv = await _ten_random_chunks(db, test_user)
+    results, trace = await _floor_run(test_user, conv, monkeypatch, 0.99, 10, behaviour="http_503")
+    assert trace.rerank_mode == "fallback" and (trace.floor, trace.floor_dropped) == (None, 0)
+    assert [r.chunk_id for r in results] == [c.chunk_id for c in trace.merged[:10]]
 
 
 async def test_vector_stage_sorted_and_timings_complete(db, test_user):
@@ -447,12 +478,13 @@ async def test_trace_holds_no_content_or_query(db, test_user, monkeypatch):
 
 
 def test_trace_v2_fields():
-    # Reqs 75-77 (floor fields join in S5-4c).
+    # Reqs 75-77.
     assert set(RetrievalTrace.model_fields) == {
         "top_k", "dense_k", "fts_k", "rrf_k", "rerank_candidates", "fusion", "fts_mode", "vector", "fts",
         "fts_term_count", "fts_terms_dropped", "merged", "fused_pre_truncation_count", "hnsw_ef_search",
         "hnsw_iterative_scan", "rerank_mode", "rerank_provider", "rerank_model", "rerank_instruction_sent",
-        "rerank_attempts", "rerank_error", "rerank_docs_sent", "rerank_scores", "final", "timings_ms",
+        "rerank_attempts", "rerank_error", "rerank_docs_sent", "rerank_scores", "floor", "floor_dropped",
+        "final", "timings_ms",
     }
     assert set(retrieval.MergedCandidate.model_fields) == {
         "chunk_id", "dense_rank", "fts_rank", "cosine", "fts_score", "fts_norm", "fusion_score", "fusion_rank",
@@ -549,7 +581,7 @@ async def test_spans_parent_and_three_children_metadata_only(db, test_user):
     assert rerank_out["rerank_mode"] == "passthrough" and rerank_out["provider"] == "passthrough"
     assert set(rerank_out) == {
         "count", "chunk_ids", "scores", "input_count", "docs_sent", "provider", "model", "rerank_mode", "error",
-        "attempts", "latency_ms",
+        "attempts", "floor_dropped", "latency_ms",
     }
     assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
     assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]

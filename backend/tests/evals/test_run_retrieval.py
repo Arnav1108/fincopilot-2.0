@@ -806,3 +806,18 @@ async def test_replay_passes_captured_ticker_and_doc_type_not_fiscal_year(
         {"ticker": None, "form_type": None},
     ]
     assert pairs[0]["k5"]["hit"] == 1 and pairs[1]["k5"]["hit"] == 0  # the MSFT filter excludes the AAPL quote
+
+
+def test_written_output_redacts_key_shaped_error_text(tmp_path, monkeypatch):
+    # Spec req 82: a vendor key inside any stored error text never reaches the file.
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "pa-SENTINEL-voyage-key-123")
+    monkeypatch.setattr(settings, "COHERE_API_KEY", "co-SENTINEL-cohere-key-456")
+    path = tmp_path / "out.json"
+    run_retrieval.write_json(path, {"questions": [
+        {"id": "q1", "error": "RerankHTTPError: 401 for key pa-SENTINEL-voyage-key-123"},
+        {"id": "q2", "rerank": {"error": "co-SENTINEL-cohere-key-456 rejected"}},
+    ]})
+    text = path.read_text(encoding="utf-8")
+    assert "SENTINEL" not in text and text.count("<redacted>") == 2

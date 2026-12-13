@@ -296,7 +296,9 @@ def print_headline(summary: dict[str, Any]) -> None:
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    """Write an eval output with every secret value redacted, any stored rerank or
+    retrieve error text included (spec reqs 7, 82)."""
+    path.write_text(json.dumps(redact_secrets(data), indent=2) + "\n", encoding="utf-8")
 
 
 def _fmt(value: Any) -> str:

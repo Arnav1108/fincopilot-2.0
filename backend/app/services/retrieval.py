@@ -93,7 +93,9 @@ class RetrievalTrace(BaseModel):
     rerank_attempts: int
     rerank_error: RerankErrorName | None
     rerank_docs_sent: int
-    rerank_scores: list[StageCandidate]  # every score the provider returned, in its order
+    rerank_scores: list[StageCandidate]  # every score the provider returned, before the floor
+    floor: float | None  # RERANK_FLOOR when it applied (applied mode only), else None
+    floor_dropped: int
     final: list[StageCandidate]  # score = similarity_score
     timings_ms: dict[str, float]
 
@@ -111,6 +113,8 @@ class RerankStep:
     error: RerankErrorName | None = None
     docs_sent: int = 0
     scores: tuple[StageCandidate, ...] = ()
+    floor: float | None = None
+    floor_dropped: int = 0
 
 
 def _build_trace(
@@ -158,6 +162,8 @@ def _build_trace(
         rerank_error=rerank.error,
         rerank_docs_sent=rerank.docs_sent,
         rerank_scores=list(rerank.scores),
+        floor=rerank.floor,
+        floor_dropped=rerank.floor_dropped,
         final=final,
         timings_ms=timings_ms,
     )
@@ -794,6 +800,7 @@ class RetrievalService:
                 "rerank_mode": rerank_mode,
                 "error": rerank.error,
                 "attempts": rerank.attempts,
+                "floor_dropped": rerank.floor_dropped,
                 "latency_ms": timings["rerank"],
             },
         )
@@ -857,6 +864,8 @@ async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> Rerank
     ``passthrough`` never calls a provider. Others get the candidates in fused order with
     ``top_n = min(RERANK_MAX, n)`` through the resilience wrapper; on any failure or an
     open circuit the fused order stands. ``rerank_score`` is set only when applied.
+    ``RERANK_FLOOR`` trims applied results only, never below the first ``RERANK_MIN``
+    (reqs 30, 32, 33).
     """
     provider, model = settings.RERANK_PROVIDER, effective_model(settings)
     if not candidates:
@@ -885,7 +894,12 @@ async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> Rerank
     by_id = {c.chunk_id: c for c in candidates}
     ranked = [by_id[r.chunk_id].model_copy(update={"rerank_score": r.score}) for r in outcome.results]
     scores = tuple(StageCandidate(chunk_id=r.chunk_id, score=r.score) for r in outcome.results)
-    return RerankStep(ranked[:cut], "applied", scores=scores, **step)
+    results, floor = ranked[:cut], settings.RERANK_FLOOR
+    if floor is None:
+        return RerankStep(results, "applied", scores=scores, **step)
+    keep = min(settings.RERANK_MIN, len(results))
+    kept = results[:keep] + [c for c in results[keep:] if c.rerank_score >= floor]
+    return RerankStep(kept, "applied", scores=scores, floor=floor, floor_dropped=len(results) - len(kept), **step)
 
 
 retrieval_service = RetrievalService()
