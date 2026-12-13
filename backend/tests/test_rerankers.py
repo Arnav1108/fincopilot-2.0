@@ -399,3 +399,116 @@ def test_breakers_are_per_provider_and_model():
     assert client.get_breaker("voyage", "rerank-3-lite") is not a
     assert client.get_breaker("cohere", "rerank-3") is not a
     client.reset_breakers()
+
+
+# ── Voyage and Cohere providers (plan S5-3a; reqs 14-16, 98, 102) ───────────────
+
+import json  # noqa: E402
+
+import httpx  # noqa: E402
+
+from app.services.rerankers._hosted import parse_ranked  # noqa: E402
+from app.services.rerankers.cohere import COHERE_RERANK_URL, CohereReranker  # noqa: E402
+from app.services.rerankers.voyage import VOYAGE_RERANK_URL, VoyageReranker  # noqa: E402
+
+KEY = "vk-secret-key-123"
+IDS = [uuid.UUID(int=i) for i in (5, 3, 9)]
+CANDS = [RerankDoc(cid, f"passage {n}") for n, cid in enumerate(IDS)]
+
+
+def _recording(status=200, payload=None, raises=None):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if raises:
+            raise raises
+        return httpx.Response(status, json=payload)
+
+    return httpx.MockTransport(handler), seen
+
+
+def _call(provider_cls, model, transport, docs=CANDS, top_n=3, instruction=RERANK_INSTRUCTION):
+    return asyncio.run(provider_cls(model=model, api_key=KEY, transport=transport).rerank("revenue?", instruction, docs, top_n))
+
+
+@pytest.mark.parametrize("cls, model, key", [(VoyageReranker, "rerank-3", "data"), (CohereReranker, "rerank-v5.0-fast", "results")])
+def test_recorded_shape_success_is_sorted_with_chunk_id_ties(cls, model, key):
+    items = [{"index": 2, "relevance_score": 0.4}, {"index": 0, "relevance_score": 0.7}, {"index": 1, "relevance_score": 0.7}]
+    transport, seen = _recording(payload={key: items})
+    out = _call(cls, model, transport)
+    # 0.7 tie: chunk ids 3 (index 1) before 5 (index 0); then 9.
+    assert [(r.chunk_id.int, r.score) for r in out] == [(3, 0.7), (5, 0.7), (9, 0.4)]
+    request = seen[0]
+    assert str(request.url) == (VOYAGE_RERANK_URL if cls is VoyageReranker else COHERE_RERANK_URL)
+    assert request.url.scheme == "https" and request.headers["authorization"] == f"Bearer {KEY}"
+    body = json.loads(request.content)
+    assert body["documents"] == ["passage 0", "passage 1", "passage 2"] and body["model"] == model
+    assert body["top_k" if cls is VoyageReranker else "top_n"] == 3
+
+
+@pytest.mark.parametrize("items", [
+    [{"index": 3, "relevance_score": 0.5}],
+    [{"index": -1, "relevance_score": 0.5}],
+    [{"index": 0, "relevance_score": 0.5}, {"index": 0, "relevance_score": 0.4}],
+    [{"index": "0", "relevance_score": 0.5}],
+    [{"index": True, "relevance_score": 0.5}],
+    [{"index": 0, "relevance_score": "high"}],
+    [{"index": 0, "relevance_score": float("nan")}],
+    [{"index": 0, "relevance_score": 0.5}, {"index": 1, "relevance_score": 0.4}, {"index": 2, "relevance_score": 0.3}],
+    None,
+])
+def test_invalid_responses_raise(items):
+    with pytest.raises(RerankInvalidResponse) as exc:
+        parse_ranked(items, CANDS, top_n=2)
+    assert "relevance_score" not in str(exc.value)
+
+
+def test_instruction_prepended_only_when_the_model_supports_it():
+    transport, seen = _recording(payload={"data": []})
+    _call(VoyageReranker, "rerank-2.5", transport, top_n=1)
+    _call(VoyageReranker, "rerank-3", transport, top_n=1)
+    transport_c, seen_c = _recording(payload={"results": []})
+    _call(CohereReranker, "rerank-v5.0-fast", transport_c, top_n=1)
+    queries = [json.loads(r.content)["query"] for r in seen + seen_c]
+    assert queries[0] == f"{RERANK_INSTRUCTION}\n\nrevenue?"
+    assert queries[1:] == ["revenue?", "revenue?"]
+    assert VoyageReranker("rerank-2.5-lite", KEY).supports_instruction
+    assert not VoyageReranker("rerank-3-lite", KEY).supports_instruction
+    assert not CohereReranker("rerank-v5.0-pro", KEY).supports_instruction
+
+
+@pytest.mark.parametrize("status, payload, raises, expected", [
+    (401, {"message": f"invalid api key {KEY}"}, None, RerankHTTPError),
+    (503, {"message": "busy"}, None, RerankHTTPError),
+    (200, None, httpx.ConnectError("refused"), RerankConnectionError),
+    (200, None, httpx.ReadTimeout("slow"), RerankTimeout),
+])
+def test_transport_failures_map_to_rerank_errors_without_key_or_body(status, payload, raises, expected):
+    transport, _ = _recording(status, payload, raises)
+    with pytest.raises(expected) as exc:
+        _call(VoyageReranker, "rerank-3", transport)
+    assert KEY not in str(exc.value) and "busy" not in str(exc.value) and "invalid api key" not in str(exc.value)
+    if expected is RerankHTTPError:
+        assert exc.value.status == status
+
+
+def test_non_json_body_is_invalid():
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=b"<html>oops</html>"))
+    with pytest.raises(RerankInvalidResponse):
+        _call(CohereReranker, "rerank-v5.0-fast", transport)
+
+
+def test_docs_sent_and_repr_hide_the_key():
+    reranker = VoyageReranker("rerank-3", KEY)
+    assert reranker.docs_sent(50) == 50 and reranker.docs_sent(5000) == 1000
+    assert KEY not in repr(reranker)
+
+
+def test_registry_builds_hosted_providers_with_the_injected_transport():
+    transport, seen = _recording(payload={"results": [{"index": 0, "relevance_score": 0.9}]})
+    s = Settings(_env_file=None, RERANK_PROVIDER="cohere", RERANK_MODEL="rerank-v5.0-fast", COHERE_API_KEY=KEY)
+    reranker = get_reranker(s, transport=transport)
+    assert isinstance(reranker, CohereReranker) and reranker.model == "rerank-v5.0-fast"
+    out = asyncio.run(reranker.rerank("q", "", CANDS, 1))
+    assert len(seen) == 1 and [r.chunk_id for r in out] == [IDS[0]]
