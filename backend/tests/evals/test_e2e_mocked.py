@@ -13,6 +13,7 @@ import os
 import uuid
 from unittest.mock import patch
 
+import httpx
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -22,8 +23,11 @@ from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
-from evals import check_results, run_retrieval
-from evals.fakes import fake_embed
+from app.services import retrieval
+from app.services.rerankers.client import reset_breakers
+from app.services.rerankers.registry import clear_reranker_cache
+from evals import check_results, fakes, run_retrieval
+from evals.fakes import _overlap, fake_embed
 from tests._db import TEST_DATABASE_URL
 
 TEST_URL = TEST_DATABASE_URL
@@ -55,6 +59,11 @@ DISTRACTORS = [
     "Gross margin percentage was affected by product mix, foreign exchange and component costs.",
     "Segment operating income reflects the allocation of shared costs across reportable segments.",
 ]
+# Plan S6-1: a chunk only FTS can find. It shares no token with e002, so its fake cosine
+# is 0, but "iPhones" stems to e002's "iphon" term; it lacks e002's other terms, so
+# FTS_MODE=and never matches it (the A22 case).
+FTS_ONLY = (1, 9)
+FTS_ONLY_TEXT = "Shipments of iPhones rose over successive quarters."
 
 GOLDEN = [
     {"id": "e001", "question": "What were Apple total net sales in fiscal 2024?", "category": "figure_text",
@@ -78,6 +87,8 @@ GOLDEN = [
 
 
 def _chunk_text(d: int, c: int) -> str:
+    if (d, c) == FTS_ONLY:
+        return FTS_ONLY_TEXT
     if (d, c) in EVIDENCE:
         return EVIDENCE[(d, c)]
     return f"{DOCUMENTS[d][2]} section {c}: {DISTRACTORS[(d + c) % len(DISTRACTORS)]}"
@@ -100,7 +111,7 @@ async def synthetic_corpus(session_factory, tmp_path):
         conv = Conversation(user_id=user.id, title="e2e mocked")
         db.add(conv)
         await db.commit()
-        documents, counts = {}, {}
+        documents, counts, chunk_ids = {}, {}, {}
         for d, (name, doc_type, ticker, n_chunks) in enumerate(DOCUMENTS):
             doc = Document(user_id=user.id, conversation_id=conv.id, filename=name, doc_type=doc_type,
                            ticker=ticker, status=DocumentStatus.ready, chunk_count=n_chunks)
@@ -109,8 +120,10 @@ async def synthetic_corpus(session_factory, tmp_path):
             documents[name], counts[name] = str(doc.id), n_chunks
             for c in range(n_chunks):
                 text = _chunk_text(d, c)
-                db.add(DocumentChunk(document_id=doc.id, user_id=user.id, conversation_id=conv.id,
-                                     chunk_index=c, content=text, embedding=await fake_embed(text)))
+                chunk = DocumentChunk(document_id=doc.id, user_id=user.id, conversation_id=conv.id,
+                                      chunk_index=c, content=text, embedding=await fake_embed(text))
+                db.add(chunk)
+                chunk_ids[(d, c)] = chunk
             await db.commit()
         user_id, conv_id = user.id, conv.id
 
@@ -123,7 +136,8 @@ async def synthetic_corpus(session_factory, tmp_path):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     golden_path = tmp_path / "golden.jsonl"
     golden_path.write_text("".join(json.dumps(q) + "\n" for q in GOLDEN), encoding="utf-8")
-    yield {"manifest_path": manifest_path, "golden_path": golden_path, "out": tmp_path / "results"}
+    yield {"manifest_path": manifest_path, "golden_path": golden_path, "out": tmp_path / "results",
+           "fts_only_id": chunk_ids[FTS_ONLY].id}
 
     async with session_factory() as db:
         await db.execute(delete(User).where(User.id == user_id))
@@ -144,38 +158,126 @@ def bootstrap_env(monkeypatch):
     asyncio.set_event_loop_policy(policy)
 
 
-# Plan S3-8 / S4-2: every FUSION x FTS_MODE rung runs end to end.
-@pytest.mark.parametrize("fusion", ["linear", "rrf"])
-@pytest.mark.parametrize("fts_mode", ["and", "or"])
-async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
-    session_factory, synthetic_corpus, bootstrap_env, capsys, monkeypatch, fusion, fts_mode
-):
-    monkeypatch.setattr(settings, "FUSION", fusion)
-    monkeypatch.setattr(settings, "FTS_MODE", fts_mode)
+@pytest.fixture(autouse=True)
+def _fresh_rerank_state():
+    reset_breakers()
+    clear_reranker_cache()
+    yield
+    reset_breakers()
+    clear_reranker_cache()
+
+
+VENDOR_MODELS = {"voyage": "rerank-3", "cohere": "rerank-v5.0-fast"}  # S5-0 ids, no instruction
+VENDOR_HOSTS = {"voyage": "api.voyageai.com", "cohere": "api.cohere.com"}
+QUESTIONS = [q["question"] for q in GOLDEN if q["answerable"]]
+
+
+async def _smoke(corpus, session_factory, monkeypatch, *, fusion="rrf", fts_mode="or",
+                 provider="passthrough", behaviour="overlap"):
+    """One ``run_retrieval --smoke --offline`` run. Returns the exit code, the result file,
+    its JSON, the ``top_k=10`` (results, trace) pairs in question order and the hosts of
+    every fake rerank request. The OpenAI constructor raises if it is ever called."""
+    for name, value in (("FUSION", fusion), ("FTS_MODE", fts_mode), ("RERANK_PROVIDER", provider),
+                        ("RERANK_MODEL", VENDOR_MODELS.get(provider, "")),
+                        ("VOYAGE_API_KEY", "dummy-voyage"), ("COHERE_API_KEY", "dummy-cohere")):
+        monkeypatch.setattr(settings, name, value)
+    requests: list[str] = []
+    fake_transport = fakes.fake_rerank_transport
+
+    def transport(_offline_default: str) -> httpx.MockTransport:
+        inner = fake_transport(behaviour)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.host)
+            return await inner.handle_async_request(request)
+
+        return httpx.MockTransport(handler)
+
+    monkeypatch.setattr(fakes, "fake_rerank_transport", transport)  # offline_mode imports it per run
+    traced, call_retrieve = [], run_retrieval.call_retrieve
+
+    async def recording(*args, **kwargs):
+        out = await call_retrieve(*args, **kwargs)
+        if kwargs.get("return_trace") and kwargs["top_k"] == 10:
+            traced.append(out)
+        return out
+
+    monkeypatch.setattr(run_retrieval, "call_retrieve", recording)
     args = run_retrieval.parse_args([
-        "--smoke", "--offline", "--golden", str(synthetic_corpus["golden_path"]),
-        "--manifest", str(synthetic_corpus["manifest_path"]), "--out", str(synthetic_corpus["out"]),
+        "--smoke", "--offline", "--golden", str(corpus["golden_path"]),
+        "--manifest", str(corpus["manifest_path"]), "--out", str(corpus["out"]),
     ])
     with patch("app.services.retrieval.openai.AsyncOpenAI",
                side_effect=AssertionError("no openai client in offline mode")) as ctor:
         code = await run_retrieval.run(args, session_factory=session_factory)
-    assert code == 0
     ctor.assert_not_called()
+    (path,) = sorted(corpus["out"].glob("retrieval-smoke-*.json"))
+    return code, path, json.loads(path.read_text(encoding="utf-8")), traced, requests
 
-    files = sorted(synthetic_corpus["out"].glob("retrieval-smoke-*.json"))
-    assert len(files) == 1
-    out = json.loads(files[0].read_text(encoding="utf-8"))
-    assert out["config"]["offline"] is True and out["config"]["smoke"] is True
-    assert out["config"]["FUSION"] == fusion and out["config"]["FTS_MODE"] == fts_mode
+
+# Spec reqs 106, 108a (ladder): every configuration runs end to end (plan S6-1).
+LADDER = [
+    ("linear", "and", "passthrough"), ("linear", "or", "passthrough"),
+    ("rrf", "and", "passthrough"), ("rrf", "or", "passthrough"),
+    ("rrf", "or", "voyage"), ("rrf", "or", "cohere"),
+]
+
+
+@pytest.mark.parametrize("fusion, fts_mode, provider", LADDER)
+async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
+    session_factory, synthetic_corpus, bootstrap_env, capsys, monkeypatch, fusion, fts_mode, provider
+):
+    code, path, out, traced, requests = await _smoke(
+        synthetic_corpus, session_factory, monkeypatch, fusion=fusion, fts_mode=fts_mode, provider=provider)
+    assert code == 0
+    config = out["config"]
+    assert config["offline"] is True and config["smoke"] is True
+    assert (config["FUSION"], config["FTS_MODE"], config["RERANK_PROVIDER"]) == (fusion, fts_mode, provider)
+    assert config["RERANK_MODEL"] == VENDOR_MODELS.get(provider, "")
     assert out["schema_version"] == 4
     summary = out["summary"]
     assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
     assert out["skipped_unanswerable"] == {"count": 1, "ids": ["e004"]}
     # fake_embed ranks by token overlap, so every evidence chunk is found within 10 (req 91a).
     assert summary["headline_k10"]["hit"] == 1.0
+    mode = "passthrough" if provider == "passthrough" else "applied"
+    assert [(t.fusion, t.fts_mode, t.rerank_mode, t.rerank_provider) for _, t in traced] == \
+        [(fusion, fts_mode, mode, provider)] * 3
+    # Three retrieve calls per question (k5, k10, k50); passthrough never calls a provider.
+    assert requests == ([] if provider == "passthrough" else [VENDOR_HOSTS[provider]] * 9)
 
     capsys.readouterr()
-    assert check_results.main(["--retrieval-only", "--smoke", "--retrieval", str(files[0])]) == 1
+    assert check_results.main(["--retrieval-only", "--smoke", "--retrieval", str(path)]) == 1
     fails = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL ")]
     assert fails == ["FAIL retrieval: config.offline is true: an offline run is never a smoke or baseline run "
                      "(spec req 91d)"]
+
+
+@pytest.mark.parametrize("fts_mode", ["and", "or"])
+async def test_fts_only_chunk_is_fused_under_or_only(session_factory, synthetic_corpus, monkeypatch, fts_mode):
+    # Req 108a (dense + FTS + RRF). The corpus has 40 chunks, fewer than DENSE_K=100, so
+    # the dense leg would return every chunk; it is cut to 3 here (as in S3-8's test).
+    monkeypatch.setattr(retrieval, "DENSE_K", 3)
+    code, _, _, traced, _ = await _smoke(synthetic_corpus, session_factory, monkeypatch, fts_mode=fts_mode)
+    assert code == 0
+    _, trace = traced[1]  # e002
+    assert len(trace.vector) == 3 and synthetic_corpus["fts_only_id"] not in {c.chunk_id for c in trace.vector}
+    lone = [m for m in trace.merged if m.chunk_id == synthetic_corpus["fts_only_id"]]
+    if fts_mode == "and":
+        assert lone == []
+        return
+    (merged,) = lone
+    assert merged.dense_rank is None and merged.fts_rank is not None
+    assert merged.fusion_score == pytest.approx(1 / (60 + merged.fts_rank))
+
+
+async def test_overlap_rerank_orders_final_by_overlap_then_chunk_id(session_factory, synthetic_corpus, monkeypatch):
+    # Req 108a (rerank): with "overlap", final follows Jaccard overlap, ties by chunk_id.
+    code, _, _, traced, _ = await _smoke(synthetic_corpus, session_factory, monkeypatch, provider="voyage")
+    assert code == 0 and len(traced) == 3
+    for question, (results, trace) in zip(QUESTIONS, traced):
+        assert trace.rerank_mode == "applied" and len(results) == 10
+        assert [r.rerank_score for r in results] == pytest.approx([_overlap(question, r.content) for r in results])
+        assert [r.chunk_id for r in results] == [
+            r.chunk_id for r in sorted(results, key=lambda r: (-r.rerank_score, r.chunk_id))]
+        assert [c.chunk_id for c in trace.final] == [r.chunk_id for r in results]
