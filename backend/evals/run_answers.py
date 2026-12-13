@@ -29,6 +29,7 @@ from evals.common import (
     EXIT_OK,
     SMOKE_MANIFEST_PATH,
     bootstrap,
+    check_rerank_config,
     config_snapshot,
     fail,
     load_manifest,
@@ -865,6 +866,7 @@ async def _main(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     bootstrap(ls_project=args.ls_project, no_trace=args.no_trace)
+    check_rerank_config()  # spec req 25: exit 2 on an invalid reranker config
     return asyncio.run(_main(args))
 
 

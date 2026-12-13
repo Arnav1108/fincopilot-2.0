@@ -58,6 +58,18 @@ def fail(message: str, code: int = EXIT_CONFIG) -> NoReturn:
     sys.exit(code)
 
 
+def check_rerank_config() -> None:
+    """Spec req 25: after ``bootstrap()``, exit 2 with the message on an invalid
+    reranker config."""
+    from app.config import settings
+    from app.services.rerankers import RerankConfigError, validate_rerank_config
+
+    try:
+        validate_rerank_config(settings)
+    except RerankConfigError as exc:
+        fail(str(exc))
+
+
 def bootstrap(*, ls_project: str | None = None, no_trace: bool = False) -> None:
     """Prepare the process for an eval run (spec reqs 1, 3, 4, 5).
 

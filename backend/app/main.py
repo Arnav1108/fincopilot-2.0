@@ -10,6 +10,7 @@ from app.api.v1.router import router as v1_router
 from app.config import settings
 from app.logging import setup_logging
 from app.middleware.logging import RequestLoggingMiddleware
+from app.services.rerankers import RerankConfigError, validate_rerank_config
 
 logger = structlog.get_logger(__name__)
 
@@ -33,6 +34,13 @@ async def lifespan(app: FastAPI):
     os.environ["LANGCHAIN_API_KEY"] = settings.LANGSMITH_API_KEY
     os.environ["LANGCHAIN_TRACING_V2"] = "true" if settings.LANGCHAIN_TRACING_V2 else "false"
     os.environ["LANGCHAIN_PROJECT"] = settings.LANGSMITH_PROJECT
+
+    # Spec req 25 / D10: an invalid reranker config stops startup, before any DB query.
+    try:
+        validate_rerank_config(settings)
+    except RerankConfigError as exc:
+        logger.critical("rerank_config_invalid", message=str(exc))
+        raise
 
     REQUIRED = [
         ("OPENAI_API_KEY", "OpenAI API key"),
