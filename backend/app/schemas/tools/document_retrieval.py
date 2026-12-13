@@ -4,7 +4,7 @@ import uuid
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from app.models.document import DocumentType
 from app.schemas.document import ChunkResult
@@ -41,11 +41,32 @@ class DocumentRetrievalInput(BaseModel):
     query: str = Field(..., min_length=1, max_length=8000)
     user_id: uuid.UUID
     conversation_id: uuid.UUID
-    top_k: int = Field(5, ge=1, le=20)
+    top_k: int = Field(5, ge=1)  # no upper bound: the tool clamps to TOOL_MAX_TOP_K (req 60a)
     ticker: str | None = None
-    doc_type: str | None = None
-    fiscal_year: int | None = None
+    doc_type: DocumentType | None = None
+    fiscal_year: int | None = None  # kept, not passed to retrieve (req 58)
     doc_ids: list[uuid.UUID] | None = Field(default=None, max_length=10)
+
+    # True when a doc_type was given but not recognised (req 56); the tool logs it.
+    _doc_type_ignored: bool = PrivateAttr(default=False)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def _normalise_ticker(cls, value: Any) -> str | None:
+        return normalise_ticker(value)
+
+    @field_validator("doc_type", mode="before")
+    @classmethod
+    def _normalise_doc_type(cls, value: Any) -> DocumentType | None:
+        return normalise_doc_type(value)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _track_ignored_doc_type(cls, data: Any, handler: Any) -> "DocumentRetrievalInput":
+        model = handler(data)
+        raw = data.get("doc_type") if isinstance(data, dict) else None
+        model._doc_type_ignored = raw is not None and model.doc_type is None
+        return model
 
 
 class DocumentRetrievalOutput(BaseModel):
