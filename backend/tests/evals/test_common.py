@@ -335,7 +335,7 @@ SNAPSHOT_KEYS = {
     # req 74
     "timestamp_utc", "git_sha", "git_dirty", "python_version", "langsmith_version",
     # req 75
-    "HYBRID_SEARCH_ALPHA", "RERANK_ENABLED", "ROUTER_MODEL", "PLANNER_MODEL",
+    "HYBRID_SEARCH_ALPHA", "ROUTER_MODEL", "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL", "SYNTHESIZER_MODEL", "embedding_model", "smoke",
     # req 76
     "hnsw_ef_search", "pgvector_version", "document_count", "chunk_count",
@@ -348,6 +348,9 @@ SNAPSHOT_KEYS = {
     # spec req 81 (S3)
     "retrieval_version", "FUSION", "FTS_MODE", "linear_pool_multiplier", "dense_k", "fts_k", "rrf_k",
     "hnsw_ef_search_applied", "hnsw_iterative_scan", "fts_stoplist_sha256",
+    # spec req 81 (S5)
+    "RERANK_PROVIDER", "RERANK_MODEL", "RERANK_CANDIDATES", "RERANK_MAX", "RERANK_MIN", "RERANK_FLOOR",
+    "RERANK_TIMEOUT_S", "rerank_instruction_sha256", "rerank_supports_instruction",
 }
 
 
@@ -384,7 +387,13 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert snap["smoke"] is True
     assert snap["embedding_model"] == "text-embedding-3-small"
     assert snap["HYBRID_SEARCH_ALPHA"] == settings.HYBRID_SEARCH_ALPHA
-    assert snap["RERANK_ENABLED"] == settings.RERANK_ENABLED
+    assert "RERANK_ENABLED" not in snap  # spec req 90
+    assert (snap["RERANK_PROVIDER"], snap["RERANK_MODEL"], snap["RERANK_FLOOR"]) == ("passthrough", "", None)
+    assert (snap["RERANK_CANDIDATES"], snap["RERANK_MAX"], snap["RERANK_MIN"], snap["RERANK_TIMEOUT_S"]) == (50, 10, 3, 1.5)
+    from app.services.rerankers import RERANK_INSTRUCTION_SHA256
+
+    assert snap["rerank_instruction_sha256"] == RERANK_INSTRUCTION_SHA256
+    assert snap["rerank_supports_instruction"] is False
     assert snap["document_count"] == 2
     assert snap["chunk_count"] == 6
     assert snap["golden_question_count"] == 3

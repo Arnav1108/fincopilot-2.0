@@ -13,10 +13,11 @@ import pytest
 from evals import check_results, run_answers, run_retrieval
 
 
-def _config(*, smoke=False, answers=False, v2=True):
-    """A config snapshot: retrieval v2's (schema 3 / S3 keys) or the Phase 0 shape."""
+def _config(*, smoke=False, answers=False, v2=True, s5=True):
+    """A config snapshot: S5's (schema 4), S3's (schema 3, ``s5=False``) or the Phase 0 shape."""
     if v2:
-        config = {key: f"value-{key}" for key in check_results.V2_CONFIG_KEYS}
+        keys = check_results.V4_CONFIG_KEYS if s5 else check_results.V2_CONFIG_KEYS
+        config = {key: f"value-{key}" for key in keys}
         config.update(retrieval_version="v2", offline=False, explain={"dense_leg": "plan", "uses_hnsw": True})
         if not answers:
             config["embed_cache"] = None
@@ -55,12 +56,13 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
             del section["headline_k10"]
     return {
         "kind": "retrieval", "schema_version": schema_version, "run_id": str(uuid.uuid4()), "mode": "golden",
-        "config": _config(smoke=smoke, v2=schema_version >= 3), "duration_s": 1.0, "summary": summary,
+        "config": _config(smoke=smoke, v2=schema_version >= 3, s5=schema_version >= 4), "duration_s": 1.0,
+        "summary": summary,
         "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
     }
 
 
-def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True):
+def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True, s5=True):
     example = {
         "id": "q001", "category": "figure_text", "answerable": True, "question": "What were sales?",
         "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
@@ -82,7 +84,7 @@ def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0,
                        "citations_out_of_range": 0},
         })
     return run_answers.build_output(
-        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True, v2=v2), examples=examples,
+        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True, v2=v2, s5=s5), examples=examples,
         duration_s=1.0,
         langsmith={"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-x", "url": url},
         partial=False,
@@ -157,13 +159,33 @@ def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete,
     assert f"FAIL {which}: " in out and fragment in out
 
 
-def test_schema_1_2_and_3_files_pass_against_their_own_version(tmp_path):
-    # Spec req 89: Phase 0 files (schema 1, no k10) and S1 files (2) still pass; the
-    # runner now writes 3. Answers files stay schema 1 in both config shapes.
-    assert run_retrieval.SCHEMA_VERSION == 3
-    for version in (1, 2, 3):
-        for v2_answers in (False, True):
-            assert _run(tmp_path, _retrieval_output(schema_version=version), _answers_output(v2=v2_answers)) == 0
+def test_schema_1_to_4_files_pass_against_their_own_version(tmp_path):
+    # Spec req 89: Phase 0 (1), S1 (2) and S3 (3) files still pass; the runner now
+    # writes 4. Answers files stay schema 1 in all three config shapes.
+    assert run_retrieval.SCHEMA_VERSION == 4
+    for version in (1, 2, 3, 4):
+        for v2, s5 in ((False, False), (True, False), (True, True)):
+            assert _run(tmp_path, _retrieval_output(schema_version=version), _answers_output(v2=v2, s5=s5)) == 0
+
+
+# Answers files are told apart by RERANK_PROVIDER itself, so it is not deleted there.
+@pytest.mark.parametrize("which, key", [
+    *(("retrieval", k) for k in check_results.S5_CONFIG_KEYS),
+    *(("answers", k) for k in check_results.S5_CONFIG_KEYS if k != "RERANK_PROVIDER"),
+])
+def test_schema_4_requires_the_reranker_keys(tmp_path, capsys, which, key):
+    retrieval, answers = _retrieval_output(), _answers_output()
+    target = retrieval if which == "retrieval" else answers
+    del target["config"][key]
+    assert _run(tmp_path, retrieval, answers) == 1
+    assert f"{which}: missing key config.{key}" in capsys.readouterr().out
+
+
+def test_rerank_enabled_required_up_to_schema_3_only(tmp_path, capsys):
+    assert "RERANK_ENABLED" not in _retrieval_output()["config"]  # spec req 90
+    old = _break(_retrieval_output(schema_version=3), ("config", "RERANK_ENABLED"), delete=True)
+    assert _run(tmp_path, old, _answers_output()) == 1
+    assert "missing key config.RERANK_ENABLED" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("key", [*check_results.S1_CONFIG_KEYS, *check_results.S3_CONFIG_KEYS, "embed_cache"])
@@ -203,7 +225,7 @@ def test_unknown_schema_version_fails(tmp_path, capsys):
     retrieval = _retrieval_output()
     retrieval["schema_version"] = 99
     assert _run(tmp_path, retrieval, _answers_output()) == 1
-    assert "schema_version is 99, expected one of [1, 2, 3]" in capsys.readouterr().out
+    assert "schema_version is 99, expected one of [1, 2, 3, 4]" in capsys.readouterr().out
 
 
 # ── --retrieval-only (plan A8, test X10) ───────────────────────────────────

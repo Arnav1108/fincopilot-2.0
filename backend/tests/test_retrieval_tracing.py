@@ -357,7 +357,7 @@ async def test_vector_stage_sorted_and_timings_complete(db, test_user):
 
 async def test_rerank_modes(db, test_user, monkeypatch):
     conv = await _ten_random_chunks(db, test_user)
-    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_PROVIDER", "local")  # S5-4a bridge: was RERANK_ENABLED=True
 
     def failing(chunks, query, top_k):
         raise RuntimeError("no model")

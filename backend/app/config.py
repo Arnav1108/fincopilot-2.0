@@ -63,10 +63,6 @@ class Settings(BaseSettings):
     TITLE_TEMPERATURE: float | None = None
     USER_MEMORY_MAX_COUNT: int = 20
     HYBRID_SEARCH_ALPHA: float = 0.7
-    # Cross-encoder reranking pulls torch + the model into the API process. On a
-    # 1GB container that OOM-kills uvicorn, so it's off by default; retrieval falls
-    # back to hybrid (vector + BM25) ranking. Re-enable once the container has RAM.
-    RERANK_ENABLED: bool = False
     # Retrieval v2 (docs/specs/retrieval-v2.md reqs 26, 28a). The defaults reproduce
     # Phase 0 ranking (req 5).
     FUSION: Literal["linear", "rrf"] = "linear"
@@ -74,7 +70,8 @@ class Settings(BaseSettings):
     RERANK_CANDIDATES: int = 50  # fused pool size with FUSION=rrf
     RERANK_MAX: int = 10  # results returned at most (req 30)
     RERANK_MIN: int = 3  # results kept at least when a floor applies (req 32)
-    # Reranker (reqs 24, 26; S5). RERANK_ENABLED stays until S5-4 removes it.
+    # Reranker (reqs 24, 26, 27; S5). "local" replaces the old RERANK_ENABLED=True: it
+    # pulls torch into the process, so it is test-only and refused in production.
     RERANK_PROVIDER: Literal["passthrough", "voyage", "cohere", "local"] = "passthrough"
     RERANK_MODEL: str = ""  # required for voyage/cohere; local: empty = MiniLM default
     RERANK_FLOOR: float | None = None

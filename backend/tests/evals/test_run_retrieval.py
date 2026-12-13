@@ -202,7 +202,7 @@ async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, sp
     assert code == 0
     out = _only_json(tmp_path)
 
-    assert out["kind"] == "retrieval" and out["schema_version"] == 3 and out["mode"] == "golden"
+    assert out["kind"] == "retrieval" and out["schema_version"] == 4 and out["mode"] == "golden"
     uuid.UUID(out["run_id"])
     assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
     summary = out["summary"]

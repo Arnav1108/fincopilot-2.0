@@ -850,9 +850,9 @@ class RetrievalService:
         if not candidates:
             return candidates[:top_k], "skipped_empty"
 
-        # When disabled, skip the cross-encoder entirely (avoids importing torch,
-        # which OOM-kills the API on a 1GB container) and keep hybrid-ranked order.
-        if not settings.RERANK_ENABLED:
+        # S5-4a bridge: only RERANK_PROVIDER=local runs the in-process cross-encoder
+        # (the old RERANK_ENABLED=True); other providers keep fused order until S5-4b.
+        if settings.RERANK_PROVIDER != "local":
             return candidates[:top_k], "disabled"
 
         try:

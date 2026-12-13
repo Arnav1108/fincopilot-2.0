@@ -167,7 +167,7 @@ async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
     out = json.loads(files[0].read_text(encoding="utf-8"))
     assert out["config"]["offline"] is True and out["config"]["smoke"] is True
     assert out["config"]["FUSION"] == fusion and out["config"]["FTS_MODE"] == fts_mode
-    assert out["schema_version"] == 3
+    assert out["schema_version"] == 4
     summary = out["summary"]
     assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
     assert out["skipped_unanswerable"] == {"count": 1, "ids": ["e004"]}

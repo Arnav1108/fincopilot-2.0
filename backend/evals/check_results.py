@@ -25,14 +25,16 @@ from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail
 
 # ── Required keys ──────────────────────────────────────────────────────────
 
-# Config snapshot keys (spec reqs 74-78) shared by both runners.
-CONFIG_KEYS = (
+# Config snapshot keys (spec reqs 74-78) shared by both runners. RERANK_ENABLED is
+# required up to schema 3 only: S5 removed the setting (spec req 90).
+BASE_CONFIG_KEYS = (
     "timestamp_utc", "git_sha", "git_dirty", "python_version", "langsmith_version",
-    "HYBRID_SEARCH_ALPHA", "RERANK_ENABLED", "ROUTER_MODEL", "PLANNER_MODEL", "TOOL_SELECTOR_MODEL",
+    "HYBRID_SEARCH_ALPHA", "ROUTER_MODEL", "PLANNER_MODEL", "TOOL_SELECTOR_MODEL",
     "SYNTHESIZER_MODEL", "embedding_model", "smoke", "hnsw_ef_search", "pgvector_version",
     "document_count", "chunk_count", "explain", "golden_sha256", "golden_question_count",
     "manifest_sha256", "corpus_sha256",
 )
+CONFIG_KEYS = BASE_CONFIG_KEYS + ("RERANK_ENABLED",)
 ANSWERS_CONFIG_KEYS = ("model", "judge_model", "live_tools", "stubbed_tools")
 EXPLAIN_KEYS_V1 = ("top_k_5", "top_k_50", "uses_hnsw")
 # Retrieval v2 snapshots (spec reqs 80-81, 91d; plan S1-4/S1-6/S1-7, A4, A9).
@@ -43,6 +45,11 @@ S3_CONFIG_KEYS = (
     "hnsw_ef_search_applied", "hnsw_iterative_scan", "fts_stoplist_sha256",
 )
 V2_CONFIG_KEYS = CONFIG_KEYS + S1_CONFIG_KEYS + S3_CONFIG_KEYS
+S5_CONFIG_KEYS = (
+    "RERANK_PROVIDER", "RERANK_MODEL", "RERANK_CANDIDATES", "RERANK_MAX", "RERANK_MIN", "RERANK_FLOOR",
+    "RERANK_TIMEOUT_S", "rerank_instruction_sha256", "rerank_supports_instruction",
+)
+V4_CONFIG_KEYS = BASE_CONFIG_KEYS + S1_CONFIG_KEYS + S3_CONFIG_KEYS + S5_CONFIG_KEYS
 
 # Retrieval (spec req 48).
 RETRIEVAL_TOP_KEYS = ("kind", "schema_version", "run_id", "mode", "config", "summary", "by_category", "questions")
@@ -71,6 +78,11 @@ RETRIEVAL_SCHEMAS: dict[int, dict[str, tuple[str, ...]]] = {
         "sections": ("headline_k5", "headline_k10", "diagnostic_k50"),
         "question": ("id", "category", "error", "k5", "k10", "k50"),
         "config": V2_CONFIG_KEYS + ("embed_cache",), "explain": EXPLAIN_KEYS_V2,
+    },
+    4: {  # S5: reranker settings replace RERANK_ENABLED (spec reqs 81, 90)
+        "sections": ("headline_k5", "headline_k10", "diagnostic_k50"),
+        "question": ("id", "category", "error", "k5", "k10", "k50"),
+        "config": V4_CONFIG_KEYS + ("embed_cache",), "explain": EXPLAIN_KEYS_V2,
     },
 }
 STAGES = ("vector", "fts", "merged")
@@ -212,7 +224,9 @@ def check_answers(data: Any, *, smoke: bool, no_langsmith: bool) -> list[str]:
         return c.problems
     # Answers files stay schema 1; a retrieval v2 snapshot is told by its own key.
     config = data["config"] if isinstance(data["config"], dict) else {}
-    if config.get("retrieval_version") == "v2":
+    if "RERANK_PROVIDER" in config:  # S5 snapshot
+        _common(c, data, "answers", smoke, V4_CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V2)
+    elif config.get("retrieval_version") == "v2":
         _common(c, data, "answers", smoke, V2_CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V2)
     else:
         _common(c, data, "answers", smoke, CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V1)

@@ -189,9 +189,15 @@ REDACTED = "<redacted>"
 # Settings recorded verbatim (spec req 75).
 RECORDED_SETTINGS = (
     "HYBRID_SEARCH_ALPHA",
-    "RERANK_ENABLED",
     "FUSION",  # spec req 81 (S3)
     "FTS_MODE",
+    # spec req 81 (S5); RERANK_MODEL is recorded resolved, in config_snapshot
+    "RERANK_PROVIDER",
+    "RERANK_CANDIDATES",
+    "RERANK_MAX",
+    "RERANK_MIN",
+    "RERANK_FLOOR",
+    "RERANK_TIMEOUT_S",
     "ROUTER_MODEL",
     "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL",
@@ -222,6 +228,8 @@ SECRET_SETTINGS = (
     "BRAVE_SEARCH_API_KEY",
     "SERPER_API_KEY",
     "EMBEDDING_API_KEY",
+    "VOYAGE_API_KEY",  # spec req 82 (S5)
+    "COHERE_API_KEY",
 )
 
 HNSW_INDEX_NAMES = ("ix_document_chunks_embedding_hnsw", "ix_document_chunks_embedding")
@@ -447,6 +455,13 @@ async def config_snapshot(
     from app.services.fts_terms import STOPLIST_SHA256
 
     snapshot["fts_stoplist_sha256"] = STOPLIST_SHA256  # plan A4: null in S3, filled in S4-2
+    # Spec req 81 (S5): the effective model and whether the instruction is sent.
+    from app.services.rerankers import RERANK_INSTRUCTION_SHA256, get_reranker
+    from app.services.rerankers.registry import effective_model
+
+    snapshot["RERANK_MODEL"] = effective_model(settings)
+    snapshot["rerank_instruction_sha256"] = RERANK_INSTRUCTION_SHA256
+    snapshot["rerank_supports_instruction"] = bool(get_reranker(settings).supports_instruction)
     snapshot["pgvector_version"] = await _scalar_or_error(
         db, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
     )
