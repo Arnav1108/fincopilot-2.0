@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 import uuid
@@ -22,10 +21,17 @@ from app.models.document import Document, DocumentChunk, DocumentType
 from app.schemas.document import ChunkResult
 from app.schemas.tools.document_retrieval import normalise_ticker
 from app.services.fts_terms import fts_terms as build_or_terms
+from app.services.rerankers import RERANK_INSTRUCTION, RerankDoc, get_reranker
+from app.services.rerankers.client import rerank_with_resilience
+from app.services.rerankers.registry import effective_model
 
 logger = structlog.get_logger(__name__)
 
-RerankMode = Literal["disabled", "applied", "fallback", "skipped_empty"]
+RerankMode = Literal["passthrough", "applied", "fallback", "circuit_open", "skipped_empty"]
+RerankErrorName = Literal["timeout", "http_429", "http_5xx", "http_4xx", "connection", "invalid_response"]
+
+# Test and offline-mode injection point (req 91c): an httpx transport for the provider.
+_rerank_transport: Any = None
 
 
 class StageCandidate(BaseModel):
@@ -59,7 +65,7 @@ class MergedCandidate(BaseModel):
 
 class RetrievalTrace(BaseModel):
     """Stage-by-stage record of one ``retrieve`` call (``return_trace=True`` only;
-    spec reqs 75-76; the rerank fields of req 77 arrive in S5).
+    spec reqs 75-77).
 
     Holds ids, scores, ranks, counts and timings only: never chunk content, the query
     text, FTS terms or the query vector.
@@ -81,8 +87,30 @@ class RetrievalTrace(BaseModel):
     hnsw_ef_search: int | None  # the ef_search the prelude applied
     hnsw_iterative_scan: str | None  # "strict_order" when the prelude set it
     rerank_mode: RerankMode
+    rerank_provider: str
+    rerank_model: str
+    rerank_instruction_sent: bool
+    rerank_attempts: int
+    rerank_error: RerankErrorName | None
+    rerank_docs_sent: int
+    rerank_scores: list[StageCandidate]  # every score the provider returned, in its order
     final: list[StageCandidate]  # score = similarity_score
     timings_ms: dict[str, float]
+
+
+@dataclass(frozen=True)
+class RerankStep:
+    """What the rerank step did (req 77), for the trace, the span and the log."""
+
+    results: list[ChunkResult]
+    mode: RerankMode
+    provider: str
+    model: str
+    instruction_sent: bool = False
+    attempts: int = 0
+    error: RerankErrorName | None = None
+    docs_sent: int = 0
+    scores: tuple[StageCandidate, ...] = ()
 
 
 def _build_trace(
@@ -95,7 +123,7 @@ def _build_trace(
     fts: list[StageCandidate],
     merged: list[MergedCandidate],
     fused_pre_truncation_count: int,
-    rerank_mode: RerankMode,
+    rerank: RerankStep,
     final: list[StageCandidate],
     timings_ms: dict[str, float],
     fusion: Literal["linear", "rrf"],
@@ -122,7 +150,14 @@ def _build_trace(
         fused_pre_truncation_count=fused_pre_truncation_count,
         hnsw_ef_search=hnsw_ef_search,
         hnsw_iterative_scan=hnsw_iterative_scan,
-        rerank_mode=rerank_mode,
+        rerank_mode=rerank.mode,
+        rerank_provider=rerank.provider,
+        rerank_model=rerank.model,
+        rerank_instruction_sent=rerank.instruction_sent,
+        rerank_attempts=rerank.attempts,
+        rerank_error=rerank.error,
+        rerank_docs_sent=rerank.docs_sent,
+        rerank_scores=list(rerank.scores),
         final=final,
         timings_ms=timings_ms,
     )
@@ -232,7 +267,6 @@ def _ranked(pairs: list[tuple[uuid.UUID, float]]) -> dict[str, Any]:
     """``_ids_and_scores`` plus 1-based ranks, for one stage of ``retrieval.search``."""
     return {**_ids_and_scores(pairs), "ranks": list(range(1, len(pairs) + 1))}
 
-_CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
 # Retrieval v2 constants (req 28). With FUSION=rrf the legs are limited to DENSE_K /
 # FTS_K; with FUSION=linear each leg and the fused pool are top_k * LINEAR_POOL_MULTIPLIER
@@ -242,38 +276,6 @@ FTS_K = 100
 RRF_K = 60
 HNSW_EF_SEARCH = 100
 LINEAR_POOL_MULTIPLIER = 3
-
-_cross_encoder = None
-_cross_encoder_load_failed = False
-
-
-def _get_cross_encoder():
-    """Lazily load and cache the cross-encoder model on first use."""
-    global _cross_encoder, _cross_encoder_load_failed
-    if _cross_encoder is None and not _cross_encoder_load_failed:
-        try:
-            from sentence_transformers import CrossEncoder  # type: ignore[import-untyped]
-
-            _cross_encoder = CrossEncoder(_CROSS_ENCODER_MODEL)
-        except Exception as exc:
-            _cross_encoder_load_failed = True
-            logger.warning("reranker_load_failed", model=_CROSS_ENCODER_MODEL, error=str(exc))
-    return _cross_encoder
-
-
-def _rerank_sync(chunks: list[ChunkResult], query: str, top_k: int) -> list[ChunkResult]:
-    """Score *chunks* against *query* with the cross-encoder and return top_k sorted results.
-
-    Raises on any failure so the caller can catch and fall back.
-    """
-    cross_encoder = _get_cross_encoder()
-    if cross_encoder is None:
-        raise RuntimeError("reranker unavailable")
-    pairs = [(query, c.content) for c in chunks]
-    scores = cross_encoder.predict(pairs)
-    ranked = sorted(zip(scores, chunks), key=lambda x: (-float(x[0]), x[1].chunk_id))
-    return [c for _, c in ranked[:top_k]]
-
 
 def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> ChunkResult:
     return ChunkResult(
@@ -778,14 +780,20 @@ class RetrievalService:
 
         spans.open("retrieval.rerank")
         t_stage = time.perf_counter()
-        results, rerank_mode = await self._rerank(candidates, query, min(top_k, settings.RERANK_MAX))
+        rerank = await _rerank(candidates, query, min(top_k, settings.RERANK_MAX))
+        results, rerank_mode = rerank.results, rerank.mode
         timings["rerank"] = _elapsed_ms(t_stage)
-        spans.close(
+        spans.close(  # req 100: metadata only, never document or query text
             "retrieval.rerank",
             lambda: {
-                **_ids_and_scores([(c.chunk_id, c.similarity_score) for c in results]),
+                **_ids_and_scores([(s.chunk_id, s.score) for s in rerank.scores]),
                 "input_count": len(candidates),
+                "docs_sent": rerank.docs_sent,
+                "provider": rerank.provider,
+                "model": rerank.model,
                 "rerank_mode": rerank_mode,
+                "error": rerank.error,
+                "attempts": rerank.attempts,
                 "latency_ms": timings["rerank"],
             },
         )
@@ -801,6 +809,7 @@ class RetrievalService:
             fts_term_count=None if or_terms is None else len(or_terms),
             fused_count=len(search.rows),
             rerank_mode=rerank_mode,
+            rerank_provider=rerank.provider,
             latency_ms=timings["total"],
         )
         spans.close(
@@ -829,7 +838,7 @@ class RetrievalService:
                 for r in search.rows
             ],
             fused_pre_truncation_count=search.fused_pre_truncation_count,
-            rerank_mode=rerank_mode,
+            rerank=rerank,
             final=[StageCandidate(chunk_id=c.chunk_id, score=c.similarity_score) for c in results],
             timings_ms=timings,
             fusion=fusion,
@@ -840,33 +849,43 @@ class RetrievalService:
             fts_terms_dropped=fts_terms_dropped,
         )
 
-    async def _rerank(
-        self, candidates: list[ChunkResult], query: str, top_k: int
-    ) -> tuple[list[ChunkResult], RerankMode]:
-        """Rerank *candidates* with the cross-encoder; fall back to cosine order on failure.
 
-        Also returns which path was taken, for the trace.
-        """
-        if not candidates:
-            return candidates[:top_k], "skipped_empty"
 
-        # S5-4a bridge: only RERANK_PROVIDER=local runs the in-process cross-encoder
-        # (the old RERANK_ENABLED=True); other providers keep fused order until S5-4b.
-        if settings.RERANK_PROVIDER != "local":
-            return candidates[:top_k], "disabled"
+async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> RerankStep:
+    """Rerank the fused candidates (reqs 31, 34, 45, 50; edge cases 136, 145-149).
 
-        try:
-            reranked = await asyncio.to_thread(_rerank_sync, candidates, query, top_k)
-            logger.debug(
-                "reranker_applied",
-                query_preview=query[:50],
-                input_count=len(candidates),
-                output_count=len(reranked),
-            )
-            return reranked, "applied"
-        except Exception as exc:
-            logger.warning("reranker_failed", error=str(exc))
-            return candidates[:top_k], "fallback"
+    ``passthrough`` never calls a provider. Others get the candidates in fused order with
+    ``top_n = min(RERANK_MAX, n)`` through the resilience wrapper; on any failure or an
+    open circuit the fused order stands. ``rerank_score`` is set only when applied.
+    """
+    provider, model = settings.RERANK_PROVIDER, effective_model(settings)
+    if not candidates:
+        return RerankStep([], "skipped_empty", provider, model)
+    if provider == "passthrough":
+        return RerankStep(candidates[:cut], "passthrough", provider, model)
+    reranker = get_reranker(settings, transport=_rerank_transport)
+    docs_sent_fn = getattr(reranker, "docs_sent", None)
+    docs_sent = docs_sent_fn(len(candidates)) if docs_sent_fn else len(candidates)
+    docs = [RerankDoc(c.chunk_id, c.content) for c in candidates[:docs_sent]]
+    try:
+        outcome = await rerank_with_resilience(
+            reranker, query, RERANK_INSTRUCTION, docs, min(settings.RERANK_MAX, docs_sent),
+            timeout_s=settings.RERANK_TIMEOUT_S,
+        )
+    finally:
+        if _rerank_transport is not None and hasattr(reranker, "aclose"):
+            await reranker.aclose()  # an injected transport gets a fresh, uncached provider
+    step = dict(provider=provider, model=model, attempts=outcome.attempts, error=outcome.error, docs_sent=docs_sent,
+                instruction_sent=bool(outcome.attempts and reranker.supports_instruction))
+    if outcome.mode != "applied" or outcome.results is None:
+        if outcome.mode == "fallback":
+            logger.warning("rerank_fallback", provider=provider, model=model, error=outcome.error,
+                           attempts=outcome.attempts)
+        return RerankStep(candidates[:cut], outcome.mode, **step)
+    by_id = {c.chunk_id: c for c in candidates}
+    ranked = [by_id[r.chunk_id].model_copy(update={"rerank_score": r.score}) for r in outcome.results]
+    scores = tuple(StageCandidate(chunk_id=r.chunk_id, score=r.score) for r in outcome.results)
+    return RerankStep(ranked[:cut], "applied", scores=scores, **step)
 
 
 retrieval_service = RetrievalService()

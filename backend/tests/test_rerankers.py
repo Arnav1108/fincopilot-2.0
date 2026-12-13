@@ -456,6 +456,7 @@ def test_recorded_shape_success_is_sorted_with_chunk_id_ties(cls, model, key):
     [{"index": 0, "relevance_score": "high"}],
     [{"index": 0, "relevance_score": float("nan")}],
     [{"index": 0, "relevance_score": 0.5}, {"index": 1, "relevance_score": 0.4}, {"index": 2, "relevance_score": 0.3}],
+    [{"index": 0, "relevance_score": 0.5}],  # fewer than top_n (A35)
     None,
 ])
 def test_invalid_responses_raise(items):
@@ -465,10 +466,11 @@ def test_invalid_responses_raise(items):
 
 
 def test_instruction_prepended_only_when_the_model_supports_it():
-    transport, seen = _recording(payload={"data": []})
+    one = [{"index": 0, "relevance_score": 0.5}]
+    transport, seen = _recording(payload={"data": one})
     _call(VoyageReranker, "rerank-2.5", transport, top_n=1)
     _call(VoyageReranker, "rerank-3", transport, top_n=1)
-    transport_c, seen_c = _recording(payload={"results": []})
+    transport_c, seen_c = _recording(payload={"results": one})
     _call(CohereReranker, "rerank-v5.0-fast", transport_c, top_n=1)
     queries = [json.loads(r.content)["query"] for r in seen + seen_c]
     assert queries[0] == f"{RERANK_INSTRUCTION}\n\nrevenue?"

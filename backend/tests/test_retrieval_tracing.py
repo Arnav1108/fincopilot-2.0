@@ -20,12 +20,33 @@ from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 from app.services import retrieval
+from app.services.rerankers import client as rerank_client
+from app.services.rerankers import registry as rerank_registry
 from app.services.retrieval import RetrievalTrace, retrieval_service
+from evals.fakes import fake_rerank_transport
 from tests._db import TEST_DATABASE_URL
 
 _TEST_DB_URL = TEST_DATABASE_URL
 
 TIMING_KEYS = {"embed", "prelude", "search", "rerank", "total"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rerank_state():
+    rerank_client.reset_breakers()
+    rerank_registry.clear_reranker_cache()
+    yield
+    rerank_client.reset_breakers()
+    rerank_registry.clear_reranker_cache()
+
+
+def _use_vendor(monkeypatch, behaviour, model="rerank-2.5", timeout_s=1.5):
+    """RERANK_PROVIDER=voyage over the fake transport (req 91c); rerank-2.5 takes the instruction."""
+    monkeypatch.setattr(settings, "RERANK_PROVIDER", "voyage")
+    monkeypatch.setattr(settings, "RERANK_MODEL", model)
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "dummy-voyage")
+    monkeypatch.setattr(settings, "RERANK_TIMEOUT_S", timeout_s)
+    monkeypatch.setattr(retrieval, "_rerank_transport", fake_rerank_transport(behaviour))
 
 
 @asynccontextmanager
@@ -288,8 +309,8 @@ async def test_trace_fts_match(db, test_user):
     assert [c.fusion_rank for c in trace.merged] == list(range(1, len(trace.merged) + 1))
     fused = [c.fusion_score for c in trace.merged]
     assert fused == sorted(fused, reverse=True)
-    # Rerank is disabled by default, so the final list is the head of the pool.
-    assert trace.rerank_mode == "disabled"
+    # The default provider is passthrough, so the final list is the head of the pool.
+    assert trace.rerank_mode == "passthrough" and trace.rerank_attempts == 0 and trace.rerank_scores == []
     assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[:2]]
     assert _key(default) == [(c.chunk_id, c.score) for c in trace.final]
 
@@ -356,31 +377,66 @@ async def test_vector_stage_sorted_and_timings_complete(db, test_user):
 
 
 async def test_rerank_modes(db, test_user, monkeypatch):
-    conv = await _ten_random_chunks(db, test_user)
-    monkeypatch.setattr(settings, "RERANK_PROVIDER", "local")  # S5-4a bridge: was RERANK_ENABLED=True
-
-    def failing(chunks, query, top_k):
-        raise RuntimeError("no model")
-
-    monkeypatch.setattr(retrieval, "_rerank_sync", failing)
-    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
-    assert trace.rerank_mode == "fallback"
-    assert _key(traced) == _key(default)
-
-    def reverse(chunks, query, top_k):
-        return list(reversed(chunks))[:top_k]
-
-    monkeypatch.setattr(retrieval, "_rerank_sync", reverse)
-    default, traced, trace = await _both(test_user.id, conv.id, "zzqx", 2)
-    assert trace.rerank_mode == "applied"
-    assert _key(traced) == _key(default)
-    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in reversed(trace.merged)][:2]
-
-
-async def test_trace_holds_no_content_or_query(db, test_user):
-    # Req 78: no chunk content, query text, FTS terms or query vector, v2 fields included.
+    # Reqs 31, 34, 62, 77: applied = reranker order with rerank_score; every other mode
+    # keeps fused order with rerank_score None.
     conv, chunks = await _fts_corpus(db, test_user)
+    _, passthrough, trace = await _both(test_user.id, conv.id, "revenue services", 3)
+    assert (trace.rerank_mode, trace.rerank_provider, trace.rerank_docs_sent) == ("passthrough", "passthrough", 0)
+    fused_head = [c.chunk_id for c in trace.merged[:3]]
+
+    _use_vendor(monkeypatch, "overlap")
+    default, results, trace = await _both(test_user.id, conv.id, "revenue services", 3)
+    assert (trace.rerank_mode, trace.rerank_provider, trace.rerank_model) == ("applied", "voyage", "rerank-2.5")
+    assert trace.rerank_instruction_sent and trace.rerank_attempts == 1 and trace.rerank_error is None
+    assert trace.rerank_docs_sent == len(trace.merged) == 6
+    assert len(trace.rerank_scores) == min(settings.RERANK_MAX, 6)
+    assert [r.chunk_id for r in results] == [s.chunk_id for s in trace.rerank_scores[:3]]
+    assert [r.rerank_score for r in results] == [s.score for s in trace.rerank_scores[:3]]
+    assert _key(default) == _key(results)
+
+    for behaviour, error in (("http_401", "http_4xx"), ("invalid", "invalid_response")):
+        _use_vendor(monkeypatch, behaviour)
+        _, results, trace = await _both(test_user.id, conv.id, "revenue services", 3)
+        assert (trace.rerank_mode, trace.rerank_error, trace.rerank_attempts) == ("fallback", error, 1)
+        assert [r.chunk_id for r in results] == fused_head and all(r.rerank_score is None for r in results)
+        assert trace.rerank_scores == []
+
+    _use_vendor(monkeypatch, "overlap", model="rerank-3")
+    _, _, trace = await _both(test_user.id, conv.id, "revenue services", 3)
+    assert trace.rerank_mode == "applied" and not trace.rerank_instruction_sent
+
+
+async def test_forced_timeout_falls_back_and_traces(db, test_user, monkeypatch):
+    # Edge case 145, req 107: one attempt, no retry, fused order, no rerank_score.
+    conv, _ = await _fts_corpus(db, test_user)
+    _use_vendor(monkeypatch, "timeout", timeout_s=0.2)
+    results, trace = await _retrieve(test_user.id, conv.id, "revenue", 4, return_trace=True)
+    assert (trace.rerank_mode, trace.rerank_error, trace.rerank_attempts) == ("fallback", "timeout", 1)
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[: len(trace.final)]]
+    assert all(r.rerank_score is None for r in results) and trace.timings_ms["rerank"] < 200 + 150
+
+
+async def test_circuit_open_mode(db, test_user, monkeypatch):
+    # Edge case 149: five failed calls open the breaker; the sixth makes no provider call.
+    conv, _ = await _fts_corpus(db, test_user)
+    _use_vendor(monkeypatch, "http_401")
+    for _ in range(5):
+        _, trace = await _retrieve(test_user.id, conv.id, "revenue", 2, return_trace=True)
+        assert trace.rerank_mode == "fallback"
+    _use_vendor(monkeypatch, "overlap")
+    results, trace = await _retrieve(test_user.id, conv.id, "revenue", 2, return_trace=True)
+    assert (trace.rerank_mode, trace.rerank_attempts, trace.rerank_error) == ("circuit_open", 0, None)
+    assert [c.chunk_id for c in trace.final] == [c.chunk_id for c in trace.merged[:2]]
+    assert not trace.rerank_instruction_sent and all(r.rerank_score is None for r in results)
+
+
+async def test_trace_holds_no_content_or_query(db, test_user, monkeypatch):
+    # Req 78: no chunk content, query text, FTS terms or query vector, v2 and rerank
+    # fields included (an applied rerank, whose request carried text and query).
+    conv, chunks = await _fts_corpus(db, test_user)
+    _use_vendor(monkeypatch, "overlap")
     _, _, trace = await _both(test_user.id, conv.id, "revenue services", 2)
+    assert trace.rerank_mode == "applied" and trace.rerank_scores
     payload = trace.model_dump(mode="json")
     dumped = json.dumps(payload)
     assert "revenue" not in dumped.lower() and "services" not in dumped.lower()
@@ -391,11 +447,12 @@ async def test_trace_holds_no_content_or_query(db, test_user):
 
 
 def test_trace_v2_fields():
-    # Reqs 75-76 (rerank fields of req 77 arrive in S5).
+    # Reqs 75-77 (floor fields join in S5-4c).
     assert set(RetrievalTrace.model_fields) == {
         "top_k", "dense_k", "fts_k", "rrf_k", "rerank_candidates", "fusion", "fts_mode", "vector", "fts",
         "fts_term_count", "fts_terms_dropped", "merged", "fused_pre_truncation_count", "hnsw_ef_search",
-        "hnsw_iterative_scan", "rerank_mode", "final", "timings_ms",
+        "hnsw_iterative_scan", "rerank_mode", "rerank_provider", "rerank_model", "rerank_instruction_sent",
+        "rerank_attempts", "rerank_error", "rerank_docs_sent", "rerank_scores", "final", "timings_ms",
     }
     assert set(retrieval.MergedCandidate.model_fields) == {
         "chunk_id", "dense_rank", "fts_rank", "cosine", "fts_score", "fts_norm", "fusion_score", "fusion_rank",
@@ -488,7 +545,12 @@ async def test_spans_parent_and_three_children_metadata_only(db, test_user):
         assert search[stage]["ranks"] == list(range(1, search[stage]["count"] + 1))
     assert search["fused"]["count"] == 6 and search["fused_pre_truncation_count"] >= 6
     assert search["hnsw_ef_search_applied"] == 100  # max(HNSW_EF_SEARCH, 2 * 3)
-    assert outputs["retrieval.rerank"]["rerank_mode"] == "disabled"
+    rerank_out = outputs["retrieval.rerank"]
+    assert rerank_out["rerank_mode"] == "passthrough" and rerank_out["provider"] == "passthrough"
+    assert set(rerank_out) == {
+        "count", "chunk_ids", "scores", "input_count", "docs_sent", "provider", "model", "rerank_mode", "error",
+        "attempts", "latency_ms",
+    }
     assert outputs["retrieval"]["chunk_ids"] == [str(r.chunk_id) for r in results]
     assert outputs["retrieval"]["scores"] == [r.similarity_score for r in results]
     for out in outputs.values():

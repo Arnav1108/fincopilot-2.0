@@ -21,10 +21,11 @@ from app.services.rerankers.base import (
 
 def parse_ranked(items: Any, sent: list[RerankDoc], top_n: int) -> list[RerankResult]:
     """``[{index, relevance_score}, ...]`` -> results sorted by score, ties by chunk id.
-    Unknown, duplicate or out-of-range index, a non-numeric score, or more than
-    ``top_n`` items raise ``RerankInvalidResponse``."""
-    if not isinstance(items, list) or len(items) > top_n:
-        raise RerankInvalidResponse("rerank response: missing result list or more than top_n items")
+    Unknown, duplicate or out-of-range index, a non-numeric score, or a count other than
+    ``top_n`` (more, req 16; fewer would break req 30's result count, A35) raise
+    ``RerankInvalidResponse``."""
+    if not isinstance(items, list) or len(items) != top_n:
+        raise RerankInvalidResponse("rerank response: missing result list or not top_n items")
     seen: set[int] = set()
     results = []
     for item in items:

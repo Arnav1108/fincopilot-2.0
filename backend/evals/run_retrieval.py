@@ -389,24 +389,25 @@ def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
 
 @contextlib.contextmanager
 def offline_mode(enabled: bool):
-    """With ``--offline``, swap ``retrieval._embed_query`` for ``fake_embed`` for this run.
+    """With ``--offline``, swap ``retrieval._embed_query`` for ``fake_embed`` and install
+    ``fake_rerank_transport("overlap")`` for this run (reqs 91c, 91d; plan A6).
 
-    No ``openai`` client is created (req 91c). The fake reranker transport joins in S5
-    (plan A6). The original function is restored afterwards.
+    No ``openai`` client is created and no vendor is contacted. Both are restored afterwards.
     """
     if not enabled:
         yield
         return
     from app.services import retrieval
-    from evals.fakes import fake_embed
+    from evals.fakes import fake_embed, fake_rerank_transport
 
-    original = retrieval._embed_query
+    original, original_transport = retrieval._embed_query, retrieval._rerank_transport
     retrieval._embed_query = fake_embed
+    retrieval._rerank_transport = fake_rerank_transport("overlap")
     print(OFFLINE_NOTICE)
     try:
         yield
     finally:
-        retrieval._embed_query = original
+        retrieval._embed_query, retrieval._rerank_transport = original, original_transport
 
 
 # ── Query-embedding cache (plan S1-7) ──────────────────────────────────────
