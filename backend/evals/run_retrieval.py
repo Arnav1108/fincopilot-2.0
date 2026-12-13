@@ -44,8 +44,8 @@ SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 HEADLINE_K = 5
 GATE_K = 10  # spec reqs 72-73: nDCG@10 is the Phase 1 gate metric
 DIAGNOSTIC_K = 50
-SCHEMA_VERSION = 4  # 2: k10 per question and headline_k10 (spec reqs 73, 89); 3: retrieval v2 config (req 81);
-# 4: reranker settings replace RERANK_ENABLED (reqs 81, 90)
+SCHEMA_VERSION = 5  # 2: k10 per question and headline_k10 (spec reqs 73, 89); 3: retrieval v2 config (req 81);
+# 4: reranker settings replace RERANK_ENABLED (reqs 81, 90); 5: include_unanswerable and its diagnostic (85-86)
 # A failing retrieve is retried up to 3 times, 2 s apart (spec edge case).
 RETRIES = 3
 RETRY_DELAY_S = 2.0
@@ -206,6 +206,52 @@ def score_k10(results: list[Any], trace: Any, sets: list[set[uuid.UUID]]) -> dic
         "returned": _returned(results, sets),
         "timings_ms": dict(trace.timings_ms),
     }
+
+
+def _scores(candidates: Any) -> list[dict[str, Any]]:
+    return [{"chunk_id": str(c.chunk_id), "score": float(c.score)} for c in candidates]
+
+
+def rerank_fields(trace: Any, sets: list[set[uuid.UUID]]) -> dict[str, Any]:
+    """``--include-unanswerable``: a k10 call's rerank mode and every score the provider
+    returned, before the floor (spec req 86). ``best_relevant_rerank_score`` is the highest
+    score among chunks relevant to any evidence item, or None."""
+    relevant = set().union(*sets)
+    best = max((float(c.score) for c in trace.rerank_scores if c.chunk_id in relevant), default=None)
+    return {"rerank_mode": trace.rerank_mode, "rerank_scores": _scores(trace.rerank_scores),
+            "best_relevant_rerank_score": best}
+
+
+async def unanswerable_diagnostic(
+    session_factory: Any, user_id: uuid.UUID, conversation_id: uuid.UUID, questions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Spec req 85: each unanswerable question once, ``top_k=RERANK_MAX`` with a trace.
+    Ids, modes and scores only; never the question or chunk text."""
+    from app.config import settings
+
+    entries = []
+    for q in questions:
+        entry: dict[str, Any] = {"id": q["id"], "category": q["category"], "error": None,
+                                 "rerank_mode": None, "rerank_scores": [], "final_count": 0}
+        try:
+            results, trace = await call_retrieve(
+                session_factory, user_id, conversation_id, q["question"],
+                top_k=settings.RERANK_MAX, return_trace=True,
+            )
+        except RetrieveFailed as exc:
+            entry["error"] = str(exc)
+            log.error("eval_question_failed", id=q["id"], error=str(exc))
+        else:
+            entry.update(rerank_mode=trace.rerank_mode, rerank_scores=_scores(trace.rerank_scores),
+                         final_count=len(results))
+        entries.append(entry)
+    return entries
+
+
+def top1_score_mean(entries: list[dict[str, Any]]) -> float | None:
+    """Mean top-1 rerank score over unanswerable questions that got scores, else None."""
+    tops = [max(s["score"] for s in e["rerank_scores"]) for e in entries if e["rerank_scores"]]
+    return sum(tops) / len(tops) if tops else None
 
 
 def _stage_coverage(ids: set[uuid.UUID], sets: list[set[uuid.UUID]]) -> float:
@@ -385,6 +431,13 @@ def render_markdown(output: dict[str, Any], questions: dict[str, str]) -> str:
     if errored:
         lines += ["", "## Errored questions", ""] + _table(["id", "category", "error"],
                                                            [[q["id"], q["category"], q["error"]] for q in errored])
+    if output.get("include_unanswerable"):
+        lines += ["", "## Unanswerable diagnostic (top_k=RERANK_MAX)", "",
+                  f"unanswerable_top1_score_mean: {_fmt(summary['unanswerable_top1_score_mean'])}", ""]
+        lines += _table(["id", "category", "rerank_mode", "top1_score", "final_count", "error"], [
+            [e["id"], e["category"], e["rerank_mode"],
+             max((s["score"] for s in e["rerank_scores"]), default=None), e["final_count"], e["error"]]
+            for e in output["unanswerable_diagnostic"]])
     return "\n".join(lines) + "\n"
 
 
@@ -501,6 +554,8 @@ def embed_cache_mode(cache: EmbedCache | None):
 
 async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
     """Run the retrieval eval (golden or replay mode) and write the results. Returns the exit code."""
+    if getattr(args, "include_unanswerable", False) and args.replay:
+        fail("--include-unanswerable is golden-only; it cannot be combined with --replay")
     offline = bool(getattr(args, "offline", False))
     cache_path = getattr(args, "embed_cache", None)
     if offline and cache_path:
@@ -540,6 +595,7 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
         )
     answerable = [q for q in golden if q["answerable"]]
     skipped = [q["id"] for q in golden if not q["answerable"]]
+    include = bool(getattr(args, "include_unanswerable", False))
     run_id = str(uuid.uuid4())
     started = time.perf_counter()
     log.info("eval_run_started", run_id=run_id, kind="retrieval", n=len(answerable), duration_s=0.0)
@@ -562,6 +618,8 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
                 session_factory, user_id, conversation_id, q["question"], top_k=GATE_K, return_trace=True,
             )
             record["k10"] = score_k10(results10, trace10, sets)
+            if include:
+                record["k10"].update(rerank_fields(trace10, sets))
             results50, trace = await call_retrieve(
                 session_factory, user_id, conversation_id, q["question"],
                 top_k=DIAGNOSTIC_K, return_trace=True,
@@ -572,6 +630,9 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
             log.error("eval_question_failed", id=q["id"], error=str(exc))
         records.append(record)
 
+    diagnostic = await unanswerable_diagnostic(
+        session_factory, user_id, conversation_id, [q for q in golden if not q["answerable"]]
+    ) if include else []
     overall, by_category = summarise(records)
     n_errors = overall["n_errors"]
     duration_s = round(time.perf_counter() - started, 3)
@@ -580,6 +641,7 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id,
         "mode": "golden",
+        "include_unanswerable": include,
         "config": config,
         "duration_s": duration_s,
         "summary": {
@@ -594,6 +656,9 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
         "by_category": by_category,
         "questions": records,
     }
+    if include:  # spec req 85; the headline sections above are unchanged
+        output["summary"]["unanswerable_top1_score_mean"] = top1_score_mean(diagnostic)
+        output["unanswerable_diagnostic"] = diagnostic
     stem = results_path("retrieval", smoke=args.smoke, out_dir=args.out, sha=config["git_sha"])
     json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
     write_json(json_path, output)
@@ -602,7 +667,7 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
     print_headline(output["summary"])
     print(f"wrote {json_path}")
     print(f"wrote {md_path}")
-    return EXIT_FAILURE if n_errors else EXIT_OK
+    return EXIT_FAILURE if n_errors or any(e["error"] for e in diagnostic) else EXIT_OK
 
 
 # ── Replay mode (spec req 47) ──────────────────────────────────────────────
@@ -718,6 +783,7 @@ async def run_replay(
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id,
         "mode": "replay",
+        "include_unanswerable": False,  # golden-only flag (spec req 85)
         "replay_source": Path(args.replay).name,
         "config": config,
         "duration_s": duration_s,
@@ -804,6 +870,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offline", action="store_true",
                         help="fake embeddings, no network (D12); the file is marked offline and never "
                              "counts as a smoke or baseline run")
+    parser.add_argument("--include-unanswerable", action="store_true",
+                        help="golden mode: also retrieve each unanswerable question once at top_k=RERANK_MAX and "
+                             "record rerank scores for floor calibration (spec reqs 85-86)")
     return parser
 
 

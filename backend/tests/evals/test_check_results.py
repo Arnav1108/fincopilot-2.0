@@ -30,8 +30,9 @@ def _config(*, smoke=False, answers=False, v2=True, s5=True):
     return config
 
 
-def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
-    """A file as run_retrieval writes it; ``schema_version=1`` drops the S1 keys (Phase 0 shape)."""
+def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION, include_unanswerable=False):
+    """A file as run_retrieval writes it; ``schema_version=1`` drops the S1 keys (Phase 0 shape).
+    From schema 5, ``include_unanswerable`` adds the diagnostic keys (spec reqs 85-86)."""
     a, b, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     doc = uuid.uuid4()
     sets = [{a}, {b}]
@@ -54,12 +55,22 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION):
             del record["k10"]
         for section in by_category.values():
             del section["headline_k10"]
-    return {
+    output = {
         "kind": "retrieval", "schema_version": schema_version, "run_id": str(uuid.uuid4()), "mode": "golden",
         "config": _config(smoke=smoke, v2=schema_version >= 3, s5=schema_version >= 4), "duration_s": 1.0,
         "summary": summary,
         "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
     }
+    if schema_version >= 5:
+        output["include_unanswerable"] = include_unanswerable
+    if include_unanswerable:
+        trace.rerank_mode, trace.rerank_scores = "applied", [MagicMock(chunk_id=a, score=0.9)]
+        for record in records:
+            record["k10"].update(run_retrieval.rerank_fields(trace, sets))
+        output["unanswerable_diagnostic"] = [{"id": "q009", "category": "unanswerable", "error": None,
+                                              "rerank_mode": "applied", "rerank_scores": [], "final_count": 0}]
+        summary["unanswerable_top1_score_mean"] = None
+    return output
 
 
 def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True, s5=True):
@@ -159,11 +170,12 @@ def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete,
     assert f"FAIL {which}: " in out and fragment in out
 
 
-def test_schema_1_to_4_files_pass_against_their_own_version(tmp_path):
-    # Spec req 89: Phase 0 (1), S1 (2) and S3 (3) files still pass; the runner now
-    # writes 4. Answers files stay schema 1 in all three config shapes.
-    assert run_retrieval.SCHEMA_VERSION == 4
-    for version in (1, 2, 3, 4):
+def test_schema_1_to_5_files_pass_against_their_own_version(tmp_path):
+    # Spec req 89: Phase 0 (1), S1 (2), S3 (3) and S5 (4) files still pass; the runner now
+    # writes 5. Answers files stay schema 1 in all three config shapes.
+    assert run_retrieval.SCHEMA_VERSION == 5
+    assert _run(tmp_path, _retrieval_output(include_unanswerable=True), _answers_output()) == 0
+    for version in (1, 2, 3, 4, 5):
         for v2, s5 in ((False, False), (True, False), (True, True)):
             assert _run(tmp_path, _retrieval_output(schema_version=version), _answers_output(v2=v2, s5=s5)) == 0
 
@@ -225,7 +237,7 @@ def test_unknown_schema_version_fails(tmp_path, capsys):
     retrieval = _retrieval_output()
     retrieval["schema_version"] = 99
     assert _run(tmp_path, retrieval, _answers_output()) == 1
-    assert "schema_version is 99, expected one of [1, 2, 3, 4]" in capsys.readouterr().out
+    assert "schema_version is 99, expected one of [1, 2, 3, 4, 5]" in capsys.readouterr().out
 
 
 # ── --retrieval-only (plan A8, test X10) ───────────────────────────────────
@@ -327,3 +339,27 @@ def test_main_calls_bootstrap_first(tmp_path, monkeypatch):
     monkeypatch.setattr(check_results, "run", lambda args: order.append("run") or original(args))
     assert check_results.main(["--retrieval", str(r), "--answers", str(a)]) == 0
     assert order == ["bootstrap", "run"]
+
+
+def test_schema_5_requires_include_unanswerable(tmp_path, capsys):
+    retrieval = _retrieval_output()
+    del retrieval["include_unanswerable"]
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert "retrieval: missing key file.include_unanswerable" in capsys.readouterr().out
+    assert _run(tmp_path, _retrieval_output(schema_version=4), _answers_output()) == 0  # not before 5
+
+
+@pytest.mark.parametrize("path, fragment", [
+    (("unanswerable_diagnostic",), "unanswerable_diagnostic is missing or not a list"),
+    (("unanswerable_diagnostic", 0, "rerank_scores"), "missing key unanswerable_diagnostic[0].rerank_scores"),
+    (("summary", "unanswerable_top1_score_mean"), "missing key summary.unanswerable_top1_score_mean"),
+    (("questions", 0, "k10", "best_relevant_rerank_score"), "missing key questions[0].k10.best_relevant_rerank_score"),
+])
+def test_schema_5_diagnostic_keys_required_only_with_the_flag(tmp_path, capsys, path, fragment):
+    retrieval = _retrieval_output(include_unanswerable=True)
+    target = retrieval
+    for step in path[:-1]:
+        target = target[step]
+    del target[path[-1]]
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert fragment in capsys.readouterr().out

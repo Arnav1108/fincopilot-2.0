@@ -85,6 +85,10 @@ RETRIEVAL_SCHEMAS: dict[int, dict[str, tuple[str, ...]]] = {
         "config": V4_CONFIG_KEYS + ("embed_cache",), "explain": EXPLAIN_KEYS_V2,
     },
 }
+RETRIEVAL_SCHEMAS[5] = RETRIEVAL_SCHEMAS[4]  # S7: plus include_unanswerable (checked in check_retrieval)
+# Schema 5 keys required only when include_unanswerable is true (spec reqs 85-86).
+UNANSWERABLE_KEYS = ("id", "category", "rerank_mode", "rerank_scores", "final_count")
+K10_RERANK_KEYS = ("rerank_mode", "rerank_scores", "best_relevant_rerank_score")
 STAGES = ("vector", "fts", "merged")
 COUNT_KEYS = ("vector", "fts", "merged", "final")
 
@@ -173,6 +177,18 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
         c.add(f"schema_version is {data['schema_version']!r}, expected one of {sorted(RETRIEVAL_SCHEMAS)}")
         return c.problems
     _common(c, data, "retrieval", smoke, schema["config"], schema["explain"])
+    include = False
+    if data["schema_version"] >= 5:
+        if "include_unanswerable" not in data:
+            c.add("missing key file.include_unanswerable")
+        include = data.get("include_unanswerable") is True
+    if include:
+        diagnostic = data.get("unanswerable_diagnostic")
+        if not isinstance(diagnostic, list):
+            c.add("unanswerable_diagnostic is missing or not a list")
+        for i, entry in enumerate(diagnostic if isinstance(diagnostic, list) else []):
+            c.keys(entry, UNANSWERABLE_KEYS, f"unanswerable_diagnostic[{i}]")
+        c.keys(data["summary"], ("unanswerable_top1_score_mean",), "summary")
 
     sections = [("summary", data["summary"])]
     if isinstance(data["by_category"], dict):
@@ -205,6 +221,8 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
                 c.keys(item, RETURNED_KEYS, f"{where}.k5.returned[{j}]")
         if "k10" in schema["question"] and "k10" in q and c.keys(q["k10"], K10_KEYS, f"{where}.k10"):
             c.rates(q["k10"], HEADLINE_K10_KEYS, f"{where}.k10")
+            if include:
+                c.keys(q["k10"], K10_RERANK_KEYS, f"{where}.k10")
             for j, item in enumerate(q["k10"].get("returned") or []):
                 c.keys(item, RETURNED_KEYS, f"{where}.k10.returned[{j}]")
         if "k50" in q and c.keys(q["k50"], K50_KEYS, f"{where}.k50"):

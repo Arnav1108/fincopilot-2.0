@@ -202,7 +202,7 @@ async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, sp
     assert code == 0
     out = _only_json(tmp_path)
 
-    assert out["kind"] == "retrieval" and out["schema_version"] == 4 and out["mode"] == "golden"
+    assert out["kind"] == "retrieval" and out["schema_version"] == 5 and out["mode"] == "golden"
     uuid.UUID(out["run_id"])
     assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
     summary = out["summary"]
@@ -821,3 +821,76 @@ def test_written_output_redacts_key_shaped_error_text(tmp_path, monkeypatch):
     ]})
     text = path.read_text(encoding="utf-8")
     assert "SENTINEL" not in text and text.count("<redacted>") == 2
+
+
+# ── S7-1: --include-unanswerable (spec reqs 85, 86, 88) ────────────────────
+
+@pytest.fixture
+def overlap_reranker(monkeypatch):
+    """Voyage rerank-3 through the fake 'overlap' transport, so rerank scores exist."""
+    from app.services import retrieval
+    from app.services.rerankers.client import reset_breakers
+    from evals.fakes import fake_rerank_transport
+
+    for name, value in (("RERANK_PROVIDER", "voyage"), ("RERANK_MODEL", "rerank-3"),
+                        ("VOYAGE_API_KEY", "dummy-voyage")):
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(retrieval, "_rerank_transport", fake_rerank_transport("overlap"))
+    reset_breakers()
+    yield
+    reset_breakers()
+
+
+async def test_include_unanswerable_adds_the_diagnostic_and_k10_rerank_scores(
+    session_factory, corpus, openai_mock, spy, tmp_path, overlap_reranker
+):
+    code = await run_retrieval.run(_args(corpus, tmp_path, include_unanswerable=True), session_factory=session_factory)
+    assert code == 0
+    out = _only_json(tmp_path)
+    assert out["schema_version"] == 5 and out["include_unanswerable"] is True
+    # One call per unanswerable question, top_k=RERANK_MAX with a trace (req 85).
+    assert [kw for q, kw in spy if q == GOLDEN[3]["question"]] == [
+        {"top_k": settings.RERANK_MAX, "return_trace": True, "_positional": ()}]
+    (entry,) = out["unanswerable_diagnostic"]
+    assert (entry["id"], entry["category"], entry["rerank_mode"], entry["error"]) == (
+        "q004", GOLDEN[3]["category"], "applied", None)
+    assert entry["final_count"] == len(entry["rerank_scores"]) == settings.RERANK_MAX
+    top1 = max(s["score"] for s in entry["rerank_scores"])
+    assert out["summary"]["unanswerable_top1_score_mean"] == pytest.approx(top1)
+    assert out["skipped_unanswerable"] == {"count": 1, "ids": ["q004"]}
+    for q in out["questions"]:  # req 86
+        k10 = q["k10"]
+        assert k10["rerank_mode"] == "applied" and len(k10["rerank_scores"]) == 10
+        relevant = {r["chunk_id"] for r in k10["returned"] if r["relevant_to"]}
+        expected = max((s["score"] for s in k10["rerank_scores"] if s["chunk_id"] in relevant), default=None)
+        assert k10["best_relevant_rerank_score"] == expected
+    assert GOLDEN[3]["question"] not in json.dumps(out)  # ids and scores only
+    md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
+    assert "## Unanswerable diagnostic" in md
+
+
+async def test_include_unanswerable_leaves_the_headline_sections_unchanged(
+    session_factory, corpus, openai_mock, spy, tmp_path, overlap_reranker
+):
+    await run_retrieval.run(_args(corpus, tmp_path / "off"), session_factory=session_factory)
+    await run_retrieval.run(_args(corpus, tmp_path / "on", include_unanswerable=True), session_factory=session_factory)
+    off, on = _only_json(tmp_path / "off"), _only_json(tmp_path / "on")
+    for key in ("headline_k5", "headline_k10", "diagnostic_k50", "n_answerable", "n_errors", "complete"):
+        assert on["summary"][key] == off["summary"][key]
+    assert on["by_category"] == off["by_category"]
+    assert on["skipped_unanswerable"] == off["skipped_unanswerable"]
+    assert off["include_unanswerable"] is False and "unanswerable_diagnostic" not in off
+    assert "unanswerable_top1_score_mean" not in off["summary"]
+    assert all("rerank_scores" not in q["k10"] for q in off["questions"])
+
+
+async def test_include_unanswerable_with_replay_exits_2(session_factory, corpus, spy, tmp_path):
+    args = _args(corpus, tmp_path, include_unanswerable=True, replay=tmp_path / "answers.json")
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(args, session_factory=session_factory)
+    assert exc.value.code == 2 and spy == []
+
+
+def test_include_unanswerable_flag_parses():
+    assert run_retrieval.parse_args([]).include_unanswerable is False
+    assert run_retrieval.parse_args(["--include-unanswerable"]).include_unanswerable is True
