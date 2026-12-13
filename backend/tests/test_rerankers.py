@@ -1,6 +1,7 @@
 """Reranker package (plan S5; spec reqs 9-24, 91c). No network: providers use injected transports."""
 import asyncio
 import hashlib
+import time
 import importlib.util
 import re
 import uuid
@@ -137,3 +138,161 @@ def test_error_messages_never_contain_the_key():
     with pytest.raises(RerankConfigError) as exc:
         validate_rerank_config(_settings(RERANK_PROVIDER="voyage", VOYAGE_API_KEY=secret))
     assert secret not in str(exc.value)
+
+
+# ── resilience wrapper (plan S5-2; reqs 19, 20) ─────────────────────────────────
+
+from app.services.rerankers import client  # noqa: E402
+from app.services.rerankers.base import (  # noqa: E402
+    RerankConnectionError,
+    RerankInvalidResponse,
+    RerankTimeout,
+)
+
+
+class FakeClock:
+    def __init__(self, t: float = 1000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.t += seconds
+
+    sleeps: list
+
+
+class Scripted:
+    """A reranker whose attempts follow a script of (seconds taken, error or None)."""
+
+    name, model, supports_instruction = "fake", "m1", False
+
+    def __init__(self, clock: FakeClock, script):
+        self.clock, self.script, self.calls = clock, list(script), 0
+
+    async def rerank(self, query, instruction, docs, top_n):
+        took, error = self.script[self.calls]
+        self.calls += 1
+        self.clock.t += took
+        if error is not None:
+            raise error
+        return [RerankResult(d.chunk_id, 0.5) for d in docs[:top_n]]
+
+
+DOCS = [RerankDoc(uuid.UUID(int=i), f"doc {i}") for i in range(3)]
+
+
+def _run(reranker, clock, *, timeout_s=1.5, jitter=0.2, budgets=None, monkeypatch=None):
+    clock.sleeps = []
+    if budgets is not None:
+        async def spy(aw, timeout):
+            budgets.append(round(timeout, 6))
+            return await aw
+        monkeypatch.setattr(client, "_wait_for", spy)
+    return asyncio.run(client.rerank_with_resilience(
+        reranker, "q", RERANK_INSTRUCTION, DOCS, 2, timeout_s=timeout_s,
+        clock=clock, sleep=clock.sleep, jitter=lambda lo, hi: jitter,
+    ))
+
+
+@pytest.mark.parametrize("error", [RerankHTTPError(503), RerankHTTPError(429), RerankConnectionError("x")])
+def test_retry_once_at_0_2_s_with_only_the_remaining_budget(error, monkeypatch):
+    clock, budgets = FakeClock(), []
+    out = _run(Scripted(clock, [(0.2, error), (0.1, None)]), clock, budgets=budgets, monkeypatch=monkeypatch)
+    assert (out.mode, out.attempts, out.error) == ("applied", 2, None)
+    assert len(out.results) == 2 and clock.sleeps == [0.2]
+    assert budgets == [1.5, pytest.approx(1.5 - 0.2 - 0.2)]
+
+
+def test_jitter_is_drawn_from_100_to_300_ms():
+    seen = []
+    clock = FakeClock()
+    clock.sleeps = []
+    asyncio.run(client.rerank_with_resilience(
+        Scripted(clock, [(0.2, RerankHTTPError(503)), (0.1, None)]), "q", "", DOCS, 2, timeout_s=1.5,
+        clock=clock, sleep=clock.sleep,
+        jitter=lambda lo, hi: seen.append((lo, hi)) or 0.15,
+    ))
+    assert seen == [(0.1, 0.3)] and clock.sleeps == [0.15]
+
+
+def test_no_retry_at_1_2_s():
+    clock = FakeClock()
+    out = _run(Scripted(clock, [(1.2, RerankHTTPError(503))]), clock)
+    assert (out.mode, out.attempts, out.error) == ("fallback", 1, "http_5xx") and clock.sleeps == []
+
+
+def test_retry_that_also_fails_reports_the_last_error():
+    clock = FakeClock()
+    out = _run(Scripted(clock, [(0.1, RerankHTTPError(503)), (0.1, RerankConnectionError("x"))]), clock)
+    assert (out.mode, out.attempts, out.error) == ("fallback", 2, "connection")
+
+
+@pytest.mark.parametrize("status, code", [(401, "http_4xx"), (400, "http_4xx"), (404, "http_4xx")])
+def test_4xx_other_than_429_is_not_retried(status, code):
+    clock = FakeClock()
+    out = _run(Scripted(clock, [(0.05, RerankHTTPError(status))]), clock)
+    assert (out.mode, out.attempts, out.error) == ("fallback", 1, code) and clock.sleeps == []
+
+
+def test_invalid_response_is_not_retried_and_unknown_errors_are_wrapped():
+    clock = FakeClock()
+    out = _run(Scripted(clock, [(0.05, RerankInvalidResponse("dup index"))]), clock)
+    assert (out.attempts, out.error) == (1, "invalid_response")
+
+    class Leaky(Scripted):
+        async def rerank(self, *a):
+            raise ValueError("body: secret-key-vk-123")
+
+    with pytest.raises(RerankInvalidResponse) as exc:
+        asyncio.run(client._attempt(Leaky(clock, []), "q", "", DOCS, 2, 1.0))
+    assert "secret-key-vk-123" not in str(exc.value) and "ValueError" in str(exc.value)
+
+
+def test_error_code_mapping():
+    assert [client.error_code(e) for e in (
+        RerankTimeout(), RerankConnectionError(), RerankHTTPError(429), RerankHTTPError(502),
+        RerankHTTPError(403), RerankInvalidResponse(),
+    )] == ["timeout", "connection", "http_429", "http_5xx", "http_4xx", "invalid_response"]
+
+
+class Hangs:
+    name, model, supports_instruction = "hang", "m1", False
+
+    def __init__(self, first_error=None):
+        self.first_error, self.calls = first_error, 0
+
+    async def rerank(self, *a):
+        self.calls += 1
+        if self.calls == 1 and self.first_error is not None:
+            await asyncio.sleep(0.02)
+            raise self.first_error
+        await asyncio.sleep(10)
+
+
+def _timed(reranker, timeout_s):
+    async def go():
+        start = time.monotonic()
+        out = await client.rerank_with_resilience(
+            reranker, "q", "", DOCS, 2, timeout_s=timeout_s,
+            jitter=lambda lo, hi: 0.1,
+        )
+        return out, time.monotonic() - start
+    return asyncio.run(go())
+
+
+def test_first_attempt_hitting_the_deadline_is_one_attempt_no_retry():
+    reranker = Hangs()
+    out, took = _timed(reranker, 0.3)
+    assert (out.mode, out.attempts, out.error, reranker.calls) == ("fallback", 1, "timeout", 1)
+    assert took < 0.3 + 0.1
+
+
+def test_no_path_exceeds_the_deadline():
+    # 503 after 20 ms, 100 ms jitter, then a retry that hangs: cut at the same deadline.
+    reranker = Hangs(first_error=RerankHTTPError(503))
+    out, took = _timed(reranker, 0.4)
+    assert (out.mode, out.attempts, out.error, reranker.calls) == ("fallback", 2, "timeout", 2)
+    assert took < 0.4 + 0.1
