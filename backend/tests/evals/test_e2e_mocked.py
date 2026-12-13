@@ -24,6 +24,7 @@ from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
 from app.services import retrieval
+from app.services.rerankers import client as rerank_client
 from app.services.rerankers.client import reset_breakers
 from app.services.rerankers.registry import clear_reranker_cache
 from evals import check_results, fakes, run_retrieval
@@ -281,3 +282,47 @@ async def test_overlap_rerank_orders_final_by_overlap_then_chunk_id(session_fact
         assert [r.chunk_id for r in results] == [
             r.chunk_id for r in sorted(results, key=lambda r: (-r.rerank_score, r.chunk_id))]
         assert [c.chunk_id for c in trace.final] == [r.chunk_id for r in results]
+
+
+# Spec reqs 107 (gate 3), 108a (fallback, breaker, no network); plan S6-2.
+FALLBACKS = [  # behaviour, error code, attempts per call
+    ("timeout", "timeout", 1), ("http_503", "http_5xx", 2), ("http_401", "http_4xx", 1),
+    ("invalid", "invalid_response", 1),
+]
+
+
+@pytest.mark.parametrize("behaviour, error, attempts", FALLBACKS)
+async def test_rerank_failure_falls_back_to_the_fused_order(
+    session_factory, synthetic_corpus, monkeypatch, behaviour, error, attempts
+):
+    # A run makes 9 rerank calls (3 questions x k5/k10/k50), so the breaker would open at
+    # the 5th. It has its own test below; here it never opens, so every call reaches the
+    # transport and every k10 trace shows the fallback (gate 3 reads all of them).
+    monkeypatch.setattr(rerank_client, "BREAKER_THRESHOLD", 1000)
+    if behaviour == "timeout":
+        monkeypatch.setattr(settings, "RERANK_TIMEOUT_S", 0.05)  # the fake sleeps an hour
+    code, _, out, traced, requests = await _smoke(
+        synthetic_corpus, session_factory, monkeypatch, provider="voyage", behaviour=behaviour)
+    assert code == 0 and out["summary"]["n_errors"] == 0 and len(traced) == 3
+    for results, trace in traced:
+        assert (trace.rerank_mode, trace.rerank_error, trace.rerank_attempts) == ("fallback", error, attempts)
+        final = [c.chunk_id for c in trace.final]
+        assert final and final == [m.chunk_id for m in trace.merged][:len(final)]
+        assert all(r.rerank_score is None for r in results)
+    assert len(requests) == 9 * attempts
+
+
+async def test_breaker_opens_after_five_failures_and_skips_the_transport(
+    session_factory, synthetic_corpus, monkeypatch
+):
+    # Calls 1-5 (e001 k5/k10/k50, e002 k5/k10) fail and open the breaker; calls 6-9 never
+    # reach the transport. e003's k10 call is the 8th.
+    code, _, out, traced, requests = await _smoke(
+        synthetic_corpus, session_factory, monkeypatch, provider="voyage", behaviour="http_401")
+    assert code == 0 and out["summary"]["n_errors"] == 0
+    assert len(requests) == 5
+    assert [t.rerank_mode for _, t in traced] == ["fallback", "fallback", "circuit_open"]
+    _, opened = traced[2]
+    assert (opened.rerank_attempts, opened.rerank_error) == (0, None)
+    final = [c.chunk_id for c in opened.final]
+    assert final == [m.chunk_id for m in opened.merged][:len(final)]
