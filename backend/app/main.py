@@ -14,6 +14,19 @@ from app.middleware.logging import RequestLoggingMiddleware
 logger = structlog.get_logger(__name__)
 
 
+async def _detect_pgvector() -> None:
+    """Spec req 37 / R9: read pgvector's version once at startup. A failure is logged,
+    not fatal: the first retrieve then detects it on its own session."""
+    from app.database import AsyncSessionFactory
+    from app.services.retrieval import detect_pgvector
+
+    try:
+        async with AsyncSessionFactory() as db:
+            await detect_pgvector(db)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pgvector_detection_failed", error=type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
@@ -34,6 +47,7 @@ async def lifespan(app: FastAPI):
             + ", ".join(missing)
         )
     logger.info("startup_validation_passed")
+    await _detect_pgvector()
 
     yield
 

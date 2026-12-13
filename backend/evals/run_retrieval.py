@@ -508,6 +508,9 @@ async def _run(args: argparse.Namespace, *, session_factory: Any, embed_cache: E
     doc_ids = {name: uuid.UUID(str(i)) for name, i in manifest["documents"].items()}
 
     async with session_factory() as db:
+        from app.services.retrieval import detect_pgvector
+
+        await detect_pgvector(db)  # spec req 37: at startup, after bootstrap()
         problems = await verify_manifest(db, manifest)
         if problems:
             for problem in problems:

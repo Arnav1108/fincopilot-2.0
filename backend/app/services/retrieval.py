@@ -294,21 +294,37 @@ def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> Ch
 ITERATIVE_SCAN_MIN_VERSION = (0, 8, 0)
 _PG_EXTENSION = table("pg_extension", column("extname"), column("extversion"))
 _pgvector_version: tuple[int, ...] | None = None
+_iterative_scan_warned = False
 
 
 def _parse_version(text_version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text_version.split(".") if part.isdigit())
 
 
+async def detect_pgvector(db: AsyncSession) -> tuple[int, ...]:
+    """Read pgvector's version on *db* and cache it for the process (spec req 37, R9).
+
+    Called at startup (API lifespan, eval runners); logs ``pgvector_version_detected``,
+    and WARNING ``hnsw_iterative_scan_unavailable`` once per process when the version
+    is below 0.8.0 (only ``hnsw.ef_search`` is set then).
+    """
+    global _pgvector_version, _iterative_scan_warned
+    version = func.coalesce(func.max(_PG_EXTENSION.c.extversion), "0")
+    found = (await db.execute(select(version).where(_PG_EXTENSION.c.extname == "vector"))).scalar_one()
+    _pgvector_version = _parse_version(found)
+    available = _pgvector_version >= ITERATIVE_SCAN_MIN_VERSION
+    logger.info("pgvector_version_detected", version=found, iterative_scan=available)
+    if not available and not _iterative_scan_warned:
+        _iterative_scan_warned = True
+        logger.warning("hnsw_iterative_scan_unavailable", version=found, required="0.8.0")
+    return _pgvector_version
+
+
 async def _iterative_scan_available(db: AsyncSession) -> bool:
-    """Whether ``hnsw.iterative_scan`` exists (pgvector >= 0.8.0). The version is read
-    once per process; the first ``retrieve`` that finds it unset reads it on ``db``."""
-    global _pgvector_version
-    if _pgvector_version is None:
-        version = func.coalesce(func.max(_PG_EXTENSION.c.extversion), "0")
-        found = (await db.execute(select(version).where(_PG_EXTENSION.c.extname == "vector"))).scalar_one()
-        _pgvector_version = _parse_version(found)
-    return _pgvector_version >= ITERATIVE_SCAN_MIN_VERSION
+    """Whether ``hnsw.iterative_scan`` exists (pgvector >= 0.8.0). When nothing detected
+    the version yet (tests, a failed startup check), it is detected once on ``db``."""
+    version = _pgvector_version if _pgvector_version is not None else await detect_pgvector(db)
+    return version >= ITERATIVE_SCAN_MIN_VERSION
 
 
 # ── Statement builders (spec reqs 35, 39-43; D1) ──────────────────────────

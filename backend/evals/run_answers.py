@@ -747,6 +747,9 @@ async def _run(
     conversation_id = uuid.UUID(str(manifest["conversation_id"]))
 
     async with session_factory() as db:
+        from app.services.retrieval import detect_pgvector
+
+        await detect_pgvector(db)  # spec req 37: at startup, after bootstrap()
         problems = await verify_manifest(db, manifest)
         if problems:
             for problem in problems:
