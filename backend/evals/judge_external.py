@@ -3,6 +3,7 @@
 Run from ``backend/`` as::
 
     python -m evals.judge_external export --answers PATH [--rubric PATH]
+    python -m evals.judge_external ingest --answers PATH --judge-output PATH --label LABEL [--rubric PATH]
 
 ``export`` writes ``<answers stem>-judge-input.jsonl``: one line per non-errored example
 with ``id``, ``question``, ``answerable``, ``answer`` (``final_output``), ``chunks`` (the
@@ -11,6 +12,14 @@ numbered chunks the synthesizer saw, rebuilt from ``synth_chunks`` with the exis
 the internal judges decide them). Answers files hold chunk ids, never chunk text, so the
 text is read from the database ``DATABASE_URL`` names (read-only SELECT); a chunk that is
 not there exits 2. Works for Phase 0 (schema 1) files too, for re-judging parity.
+
+``ingest`` (plan J-2) reads the external judge's JSON list, one record per exported example:
+``{id, rubric_id, faithfulness, abstained}`` (A29). Every record carries ``faithfulness``: null
+where the faithfulness rubric does not apply, else a number in [0, 1] or null (no factual
+claims). ``abstained`` is a required boolean. Any problem exits 1 and lists each id; an
+unreadable file exits 2. On success the scores are merged, the summary and ``by_category``
+are recomputed with ``run_answers.summarise``, ``config.judge`` becomes ``external:<label>``
+with the rubric id and SHAs, and ``<stem>-judged.json`` is written; the input is never changed.
 """
 from __future__ import annotations
 
@@ -18,15 +27,17 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
-from evals.common import EXIT_OK, bootstrap, fail, redact_secrets
+from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail, redact_secrets
 
 RUBRIC_PATH = Path(__file__).resolve().parent / "rubrics" / "v1.json"
 RUBRIC_NAMES = ("faithfulness", "abstention")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def load_json(path: Path, kind: str) -> dict[str, Any]:
@@ -103,12 +114,103 @@ async def export(answers_path: Path, *, session_factory: Any, rubric_path: Path 
     return out
 
 
+def validate(records: Any, exported: dict[str, dict[str, Any]], rubric_id: str) -> list[str]:
+    """Every problem in the judge output, each naming its id (plan J-2)."""
+    if not isinstance(records, list):
+        return ["judge output is not a JSON list"]
+    problems, seen = [], set()
+    for i, record in enumerate(records):
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            problems.append(f"record {i}: not an object with a string id")
+            continue
+        where = f"id {record['id']}"
+        if record["id"] in seen:
+            problems.append(f"{where}: duplicate record")
+            continue
+        seen.add(record["id"])
+        example = exported.get(record["id"])
+        if example is None:
+            problems.append(f"{where}: unknown id (not an exported example)")
+            continue
+        if record.get("rubric_id") != rubric_id:
+            problems.append(f"{where}: rubric_id is {record.get('rubric_id')!r}, expected {rubric_id!r}")
+        if record.get("abstained") is None:
+            problems.append(f"{where}: abstained is required (true or false)")
+        elif not isinstance(record["abstained"], bool):
+            problems.append(f"{where}: abstained is {record['abstained']!r}, expected true or false")
+        score = record.get("faithfulness")
+        if "faithfulness" not in record:
+            problems.append(f"{where}: faithfulness is required (a number in [0, 1] or null)")
+        elif score is not None and "faithfulness" not in rubrics_for(example):
+            problems.append(f"{where}: faithfulness must be null (the faithfulness rubric does not apply)")
+        elif score is not None and (isinstance(score, bool) or not isinstance(score, (int, float))
+                                    or not 0.0 <= score <= 1.0):
+            problems.append(f"{where}: faithfulness is {score!r}, expected a number in [0, 1] or null")
+    problems += [f"id {i}: missing (exported but not in the judge output)" for i in exported if i not in seen]
+    return problems
+
+
+def merge(data: dict[str, Any], records: list[dict[str, Any]], rubric: dict[str, Any], label: str) -> dict[str, Any]:
+    """The answers document with the external scores merged and the summaries recomputed."""
+    from evals.run_answers import summarise
+
+    by_id = {r["id"]: r for r in records}
+    for example in data["examples"]:
+        record = by_id.get(example["id"])
+        if record is None:  # errored examples are not exported or judged
+            continue
+        score, abstained = record["faithfulness"], record["abstained"]
+        example["scores"]["faithfulness"] = score
+        example["scores"]["abstention_correct"] = abstained if not example["answerable"] else not abstained
+        example["abstained"] = abstained
+        example["judge_raw"] = {"faithfulness": None if score is None else {"score": score},
+                                "abstention": {"abstained": abstained}}
+        example["judge_errors"] = {}
+    examples = data["examples"]
+    summary = summarise(examples)
+    summary["complete"] = summary["n_errors"] == 0
+    summary["live_tools"] = bool(data["config"].get("live_tools"))
+    data["summary"] = summary
+    data["by_category"] = {c: summarise([e for e in examples if e["category"] == c])
+                           for c in sorted({e["category"] for e in examples})}
+    data["config"].update(judge=f"external:{label}", judge_rubric_id=rubric["rubric_id"],
+                          judge_rubric_sha256={n: rubric["rubrics"][n]["sha256"] for n in RUBRIC_NAMES})
+    return data
+
+
+def ingest(answers_path: Path, judge_output_path: Path, label: str, *, rubric_path: Path = RUBRIC_PATH) -> Path:
+    """Validate and merge the external judge output; write and return ``<stem>-judged.json``."""
+    if not LABEL_RE.match(label or ""):
+        fail(f"--label {label!r} must match {LABEL_RE.pattern}")
+    rubric = load_rubric(rubric_path)
+    data = load_answers(answers_path)
+    try:
+        records = json.loads(Path(judge_output_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"cannot read judge output {judge_output_path}: {type(exc).__name__}")
+    exported = {e["id"]: e for e in data["examples"] if not e.get("error")}
+    problems = validate(records, exported, rubric["rubric_id"])
+    if problems:
+        for problem in problems:
+            print(f"FAIL {problem}")
+        print(f"{len(problems)} problem(s) in {judge_output_path}; nothing written", file=sys.stderr)
+        sys.exit(EXIT_FAILURE)
+    out = Path(answers_path).with_name(f"{Path(answers_path).stem}-judged.json")
+    out.write_text(json.dumps(merge(data, records, rubric, label), indent=2) + "\n", encoding="utf-8")
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m evals.judge_external", description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     exp = sub.add_parser("export", help="write <stem>-judge-input.jsonl from an answers file")
     exp.add_argument("--answers", type=Path, required=True)
     exp.add_argument("--rubric", type=Path, default=RUBRIC_PATH)
+    ing = sub.add_parser("ingest", help="merge an external judge output into <stem>-judged.json")
+    ing.add_argument("--answers", type=Path, required=True)
+    ing.add_argument("--judge-output", type=Path, required=True)
+    ing.add_argument("--label", required=True, help="who or what judged, e.g. claude-2026-12 (A29)")
+    ing.add_argument("--rubric", type=Path, default=RUBRIC_PATH)
     return parser
 
 
@@ -125,6 +227,9 @@ async def _main(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "ingest":  # file only: no database, no network
+        print(f"wrote {ingest(args.answers, args.judge_output, args.label, rubric_path=args.rubric)}")
+        return EXIT_OK
     bootstrap(no_trace=True)
     return asyncio.run(_main(args))
 

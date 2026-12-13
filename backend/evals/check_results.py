@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,10 @@ STAGES = ("vector", "fts", "merged")
 COUNT_KEYS = ("vector", "fts", "merged", "final")
 
 # Answers (spec reqs 63, 72).
+# Answers config keys added per schema version (spec req 89; plan J-2). Schema 1 (Phase 0)
+# files carry no config.judge and were judged internally.
+ANSWERS_SCHEMA_CONFIG_KEYS: dict[int, tuple[str, ...]] = {1: (), 2: ("judge",)}
+JUDGE_RE = re.compile(r"^(internal|external:[A-Za-z0-9._-]+)$")
 ANSWERS_TOP_KEYS = ("kind", "schema_version", "run_id", "config", "langsmith", "summary", "by_category", "examples")
 LANGSMITH_KEYS = ("dataset", "experiment_name", "url")
 ANSWER_RATE_KEYS = (
@@ -248,6 +253,17 @@ def check_answers(data: Any, *, smoke: bool, no_langsmith: bool) -> list[str]:
         _common(c, data, "answers", smoke, V2_CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V2)
     else:
         _common(c, data, "answers", smoke, CONFIG_KEYS + ANSWERS_CONFIG_KEYS, EXPLAIN_KEYS_V1)
+    version = data["schema_version"]
+    if version not in ANSWERS_SCHEMA_CONFIG_KEYS:
+        c.add(f"schema_version is {version!r}, expected one of {sorted(ANSWERS_SCHEMA_CONFIG_KEYS)}")
+    else:
+        c.keys(config, ANSWERS_SCHEMA_CONFIG_KEYS[version], "config")
+    judge = config.get("judge", "internal")
+    if judge == "external:pending":
+        c.add("config.judge is external:pending: merge the judge output first (python -m evals.judge_external "
+              "ingest); an unmerged file is never a smoke or baseline run (plan J-2)")
+    elif not isinstance(judge, str) or not JUDGE_RE.match(judge):
+        c.add(f"config.judge is {judge!r}, expected internal or external:<label>")
 
     if c.keys(data["langsmith"], LANGSMITH_KEYS, "langsmith") and not no_langsmith:
         if not data["langsmith"].get("url"):

@@ -10,7 +10,7 @@ from sqlalchemy.pool import NullPool
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
-from evals import judge_external
+from evals import judge_external, run_answers
 from evals.evaluators import ABSTENTION_PROMPT, FAITHFULNESS_PROMPT, judge_prompt_sha256
 from tests._db import TEST_DATABASE_URL
 
@@ -109,4 +109,113 @@ async def test_export_exits_2_on_a_file_that_is_not_answers(session_factory, tmp
     path.write_text(json.dumps({"kind": "retrieval"}), encoding="utf-8")
     with pytest.raises(SystemExit) as exc:
         await judge_external.export(path, session_factory=session_factory)
+    assert exc.value.code == 2
+
+
+# ── J-2: ingest (X14b) ─────────────────────────────────────────────────────
+
+def _example(i, *, answerable=True, rag_used=True, faith=0.75, abstained=False, error=None, category="figure_text"):
+    judged = error is None
+    return {
+        "id": f"q{i:03d}", "category": category, "answerable": answerable, "question": f"Question {i}?",
+        "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
+        "filters_used": False, "tools_called": [], "stubbed_tool_calls": {},
+        "retrieval_outcome": "retrieval_hit" if answerable and judged else None, "rag_used": rag_used,
+        "synth_chunks": [], "final_output": f"Answer {i}.", "citations": [], "citations_out_of_range": 0,
+        "error": error, "latency_ms": 1.0,
+        "scores": {"figure_match": None, "figure_recall": None,
+                   "faithfulness": faith if answerable and rag_used and judged else None,
+                   "abstention_correct": (abstained if not answerable else not abstained) if judged else None,
+                   "citations_out_of_range": 0},
+        "judge_raw": {"faithfulness": None, "abstention": None}, "judge_errors": {},
+        "abstained": abstained if judged else None,
+    }
+
+
+def _answers(tmp_path):
+    """A Phase 0-shaped (schema 1) answers file with recorded internal judge scores."""
+    examples = [_example(1), _example(2, faith=0.5, abstained=True), _example(4, rag_used=False),
+                _example(3, answerable=False, abstained=True, category="unanswerable"),
+                _example(5, error="RuntimeError: x")]
+    out = run_answers.build_output(run_id="r", config={"judge_model": "gpt-4o", "live_tools": False},
+                                   examples=examples, duration_s=1.0, partial=False,
+                                   langsmith={"dataset": None, "experiment_name": None, "url": None})
+    out["schema_version"] = 1
+    path = tmp_path / "answers-20261209T194854Z-409b11b.json"
+    path.write_text(json.dumps(out), encoding="utf-8")
+    return path, out
+
+
+def _recorded(out):
+    """Judge output equal to the recorded scores, one record per exported (non-errored) example."""
+    return [{"id": e["id"], "rubric_id": "rag-judge-v1", "faithfulness": e["scores"]["faithfulness"],
+             "abstained": e["abstained"]} for e in out["examples"] if not e["error"]]
+
+
+def _ingest(tmp_path, path, records, label="claude-2026-12"):
+    judge_path = tmp_path / "judge-output.json"
+    judge_path.write_text(json.dumps(records), encoding="utf-8")
+    return judge_external.main(["ingest", "--answers", str(path), "--judge-output", str(judge_path), "--label", label])
+
+
+def test_parity_rejudge_with_recorded_scores_reproduces_the_metrics(tmp_path):
+    path, out = _answers(tmp_path)
+    before = path.read_bytes()
+    assert _ingest(tmp_path, path, _recorded(out)) == 0
+    assert path.read_bytes() == before  # the input is never overwritten
+    merged = json.loads(path.with_name(f"{path.stem}-judged.json").read_text(encoding="utf-8"))
+    assert merged["summary"] == out["summary"] and merged["by_category"] == out["by_category"]
+    assert [e["scores"] for e in merged["examples"]] == [e["scores"] for e in out["examples"]]
+    rubric = judge_external.load_rubric()
+    assert merged["config"]["judge"] == "external:claude-2026-12"
+    assert merged["config"]["judge_rubric_id"] == "rag-judge-v1"
+    assert merged["config"]["judge_rubric_sha256"] == {n: rubric["rubrics"][n]["sha256"] for n in rubric["rubrics"]}
+
+
+def test_merged_summary_equals_summarise_over_the_new_scores(tmp_path):
+    path, out = _answers(tmp_path)
+    records = _recorded(out)
+    records[0].update(faithfulness=0.25, abstained=True)  # q001: answerable, so now a false abstention
+    assert _ingest(tmp_path, path, records) == 0
+    merged = json.loads(path.with_name(f"{path.stem}-judged.json").read_text(encoding="utf-8"))
+    q1 = merged["examples"][0]
+    assert (q1["scores"]["faithfulness"], q1["abstained"], q1["scores"]["abstention_correct"]) == (0.25, True, False)
+    expected = run_answers.summarise(merged["examples"])
+    assert {k: merged["summary"][k] for k in expected} == expected
+    assert merged["summary"]["faithfulness_mean"] == pytest.approx((0.25 + 0.5) / 2)
+
+
+@pytest.mark.parametrize("change, fragment", [
+    (lambda r: r.pop(0), "id q001: missing"),
+    (lambda r: r.append(dict(r[0])), "id q001: duplicate record"),
+    (lambda r: r.append({**r[0], "id": "q999"}), "id q999: unknown id"),
+    (lambda r: r[1].update(rubric_id="rag-judge-v0"), "id q002: rubric_id is 'rag-judge-v0'"),
+    (lambda r: r[0].update(faithfulness=1.5), "id q001: faithfulness is 1.5"),
+    (lambda r: r[0].update(faithfulness="0.5"), "id q001: faithfulness is '0.5'"),
+    (lambda r: r[0].pop("faithfulness"), "id q001: faithfulness is required"),
+    (lambda r: r[3].update(faithfulness=0.5), "id q003: faithfulness must be null"),
+    (lambda r: r[2].update(faithfulness=0.5), "id q004: faithfulness must be null"),
+    (lambda r: r[1].update(abstained=None), "id q002: abstained is required"),
+    (lambda r: r[1].update(abstained="no"), "id q002: abstained is 'no'"),
+])
+def test_each_validation_failure_exits_1_and_names_the_id(tmp_path, capsys, change, fragment):
+    path, out = _answers(tmp_path)
+    records = _recorded(out)
+    change(records)
+    with pytest.raises(SystemExit) as exc:
+        _ingest(tmp_path, path, records)
+    assert exc.value.code == 1 and fragment in capsys.readouterr().out
+    assert not path.with_name(f"{path.stem}-judged.json").exists()
+
+
+def test_unreadable_judge_output_or_bad_label_exits_2(tmp_path):
+    path, out = _answers(tmp_path)
+    (tmp_path / "judge-output.json").write_text("{not json", encoding="utf-8")
+    for argv in (["--judge-output", str(tmp_path / "judge-output.json"), "--label", "x"],
+                 ["--judge-output", str(tmp_path / "missing.json"), "--label", "x"]):
+        with pytest.raises(SystemExit) as exc:
+            judge_external.main(["ingest", "--answers", str(path), *argv])
+        assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        _ingest(tmp_path, path, _recorded(out), label="bad label")
     assert exc.value.code == 2

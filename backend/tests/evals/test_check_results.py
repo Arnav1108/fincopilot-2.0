@@ -73,7 +73,7 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION, 
     return output
 
 
-def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True, s5=True):
+def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0, v2=True, s5=True, judge="internal"):
     example = {
         "id": "q001", "category": "figure_text", "answerable": True, "question": "What were sales?",
         "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
@@ -94,8 +94,12 @@ def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0,
             "scores": {"figure_match": 0, "figure_recall": 0.0, "faithfulness": None, "abstention_correct": None,
                        "citations_out_of_range": 0},
         })
+    config = _config(smoke=smoke, answers=True, v2=v2, s5=s5)
+    config["judge"] = judge  # answers schema 2 (plan J-2)
+    if judge.startswith("external"):
+        config["judge_model"] = None
     return run_answers.build_output(
-        run_id=str(uuid.uuid4()), config=_config(smoke=smoke, answers=True, v2=v2, s5=s5), examples=examples,
+        run_id=str(uuid.uuid4()), config=config, examples=examples,
         duration_s=1.0,
         langsmith={"dataset": "fincopilot-rag-golden-v1", "experiment_name": "rag-p0-x", "url": url},
         partial=False,
@@ -362,4 +366,33 @@ def test_schema_5_diagnostic_keys_required_only_with_the_flag(tmp_path, capsys, 
         target = target[step]
     del target[path[-1]]
     assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert fragment in capsys.readouterr().out
+
+
+# ── J-2: answers schema 2 and config.judge (X14b) ──────────────────────────
+
+def test_external_merged_file_passes_and_pending_is_rejected(tmp_path, capsys):
+    assert run_answers.SCHEMA_VERSION == 2
+    assert _run(tmp_path, _retrieval_output(), _answers_output(judge="external:claude-2026-12")) == 0
+    assert _run(tmp_path, _retrieval_output(), _answers_output(judge="external:pending")) == 1
+    assert "config.judge is external:pending" in capsys.readouterr().out
+
+
+def test_phase0_schema_1_answers_file_passes_unchanged(tmp_path):
+    phase0 = _answers_output(v2=False, s5=False)
+    phase0["schema_version"] = 1
+    del phase0["config"]["judge"]  # judged internally, before config.judge existed
+    assert _run(tmp_path, _retrieval_output(schema_version=1), phase0) == 0
+
+
+@pytest.mark.parametrize("judge, fragment", [
+    (None, "missing key config.judge"), ("external:", "config.judge is 'external:'"), ("gpt", "config.judge is 'gpt'"),
+])
+def test_schema_2_answers_need_a_valid_judge(tmp_path, capsys, judge, fragment):
+    answers = _answers_output()
+    if judge is None:
+        del answers["config"]["judge"]
+    else:
+        answers["config"]["judge"] = judge
+    assert _run(tmp_path, _retrieval_output(), answers) == 1
     assert fragment in capsys.readouterr().out

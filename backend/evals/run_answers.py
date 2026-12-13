@@ -46,7 +46,7 @@ log = structlog.get_logger("evals.run_answers")
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 DEFAULT_CONCURRENCY = 2
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: config.judge (internal | external:pending | external:<label>; plan J-2)
 FILTER_KEYS = ("ticker", "doc_type", "fiscal_year")
 
 # ── Tool stubs (spec reqs 62, 62a) ─────────────────────────────────────────

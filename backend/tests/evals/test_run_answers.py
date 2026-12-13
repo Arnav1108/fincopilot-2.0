@@ -478,7 +478,7 @@ async def test_no_langsmith_run_records_path_fields(
     code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
     assert code == 0
     out = _result(answers_env)
-    assert out["kind"] == "answers" and out["schema_version"] == 1 and "partial" not in out
+    assert out["kind"] == "answers" and out["schema_version"] == 2 and "partial" not in out
     assert out["config"]["runner"] == "answers" and out["config"]["live_tools"] is False
     assert out["config"]["stubbed_tools"] == ["company_comparator", "document_finder", "financial_data", "web_search"]
     assert set(out["config"]["judge_prompt_sha256"]) == {"faithfulness", "abstention"}
