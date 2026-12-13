@@ -140,7 +140,9 @@ def test_error_messages_never_contain_the_key():
     assert secret not in str(exc.value)
 
 
-# ── resilience wrapper (plan S5-2; reqs 19, 20) ─────────────────────────────────
+# ── resilience wrapper (plan S5-2; reqs 19-21) ─────────────────────────────────
+
+from structlog.testing import capture_logs  # noqa: E402
 
 from app.services.rerankers import client  # noqa: E402
 from app.services.rerankers.base import (  # noqa: E402
@@ -184,7 +186,7 @@ class Scripted:
 DOCS = [RerankDoc(uuid.UUID(int=i), f"doc {i}") for i in range(3)]
 
 
-def _run(reranker, clock, *, timeout_s=1.5, jitter=0.2, budgets=None, monkeypatch=None):
+def _run(reranker, clock, *, breaker=None, timeout_s=1.5, jitter=0.2, budgets=None, monkeypatch=None):
     clock.sleeps = []
     if budgets is not None:
         async def spy(aw, timeout):
@@ -193,6 +195,7 @@ def _run(reranker, clock, *, timeout_s=1.5, jitter=0.2, budgets=None, monkeypatc
         monkeypatch.setattr(client, "_wait_for", spy)
     return asyncio.run(client.rerank_with_resilience(
         reranker, "q", RERANK_INSTRUCTION, DOCS, 2, timeout_s=timeout_s,
+        breaker=breaker or client.CircuitBreaker("fake", "m1", clock),
         clock=clock, sleep=clock.sleep, jitter=lambda lo, hi: jitter,
     ))
 
@@ -212,7 +215,7 @@ def test_jitter_is_drawn_from_100_to_300_ms():
     clock.sleeps = []
     asyncio.run(client.rerank_with_resilience(
         Scripted(clock, [(0.2, RerankHTTPError(503)), (0.1, None)]), "q", "", DOCS, 2, timeout_s=1.5,
-        clock=clock, sleep=clock.sleep,
+        breaker=client.CircuitBreaker("fake", "m1", clock), clock=clock, sleep=clock.sleep,
         jitter=lambda lo, hi: seen.append((lo, hi)) or 0.15,
     ))
     assert seen == [(0.1, 0.3)] and clock.sleeps == [0.15]
@@ -277,7 +280,7 @@ def _timed(reranker, timeout_s):
         start = time.monotonic()
         out = await client.rerank_with_resilience(
             reranker, "q", "", DOCS, 2, timeout_s=timeout_s,
-            jitter=lambda lo, hi: 0.1,
+            breaker=client.CircuitBreaker("hang", "m1"), jitter=lambda lo, hi: 0.1,
         )
         return out, time.monotonic() - start
     return asyncio.run(go())
@@ -296,3 +299,103 @@ def test_no_path_exceeds_the_deadline():
     out, took = _timed(reranker, 0.4)
     assert (out.mode, out.attempts, out.error, reranker.calls) == ("fallback", 2, "timeout", 2)
     assert took < 0.4 + 0.1
+
+
+def test_one_breaker_failure_per_logical_call():
+    clock = FakeClock()
+    breaker = client.CircuitBreaker("fake", "m1", clock)
+    _run(Scripted(clock, [(0.1, RerankHTTPError(503)), (0.1, RerankHTTPError(503))]), clock, breaker=breaker)
+    assert len(breaker._failures) == 1
+
+
+# ── circuit breaker (plan S5-2; reqs 21-23) ────────────────────────────────────
+
+def _fail(breaker, clock, times):
+    for t in times:
+        clock.t = 1000.0 + t
+        breaker.record_failure()
+
+
+def test_five_failures_in_59_s_open_the_breaker():
+    clock = FakeClock()
+    breaker = client.CircuitBreaker("voyage", "rerank-3", clock)
+    with capture_logs() as logs:
+        _fail(breaker, clock, [0, 15, 30, 45, 59])
+    assert breaker.state == "open" and not breaker.allow()
+    assert logs == [{"event": "rerank_circuit_opened", "log_level": "warning", "provider": "voyage", "model": "rerank-3"}]
+
+
+def test_five_failures_over_61_s_do_not():
+    clock = FakeClock()
+    breaker = client.CircuitBreaker("voyage", "rerank-3", clock)
+    _fail(breaker, clock, [0, 15, 30, 45, 61])
+    assert breaker.state == "closed" and breaker.allow()
+
+
+def test_successes_while_closed_do_not_reset_the_window():
+    clock = FakeClock()
+    breaker = client.CircuitBreaker("voyage", "rerank-3", clock)
+    _fail(breaker, clock, [0, 10])
+    breaker.record_success()
+    _fail(breaker, clock, [20, 30, 40])
+    assert breaker.state == "open"
+
+
+def test_open_breaker_makes_no_provider_call():
+    clock = FakeClock()
+    breaker = client.CircuitBreaker("fake", "m1", clock)
+    _fail(breaker, clock, [0, 1, 2, 3, 4])
+    reranker = Scripted(clock, [])
+    out = _run(reranker, clock, breaker=breaker)
+    assert (out.mode, out.attempts, out.results, reranker.calls) == ("circuit_open", 0, None, 0)
+
+
+def _opened(clock):
+    breaker = client.CircuitBreaker("fake", "m1", clock)
+    _fail(breaker, clock, [0, 1, 2, 3, 4])
+    return breaker
+
+
+def test_one_trial_after_60_s_and_success_closes():
+    clock = FakeClock()
+    breaker = _opened(clock)
+    clock.t = 1000.0 + 4 + 59.9
+    assert not breaker.allow()
+    clock.t = 1000.0 + 4 + 60
+    with capture_logs() as logs:
+        assert breaker.allow() and not breaker.allow()  # exactly one trial in flight
+        breaker.record_success()
+    assert breaker.state == "closed" and breaker.allow() and not breaker._failures
+    assert [e["event"] for e in logs] == ["rerank_circuit_half_open", "rerank_circuit_closed"]
+    assert [e["log_level"] for e in logs] == ["info", "info"]
+
+
+def test_trial_failure_reopens_for_60_s():
+    clock = FakeClock()
+    breaker = _opened(clock)
+    clock.t = 1000.0 + 64
+    assert breaker.allow()
+    with capture_logs() as logs:
+        breaker.record_failure()
+    assert breaker.state == "open" and [e["event"] for e in logs] == ["rerank_circuit_opened"]
+    clock.t = 1000.0 + 64 + 59
+    assert not breaker.allow()
+    clock.t = 1000.0 + 64 + 60
+    assert breaker.allow()
+
+
+def test_trial_through_the_wrapper():
+    clock = FakeClock()
+    breaker = _opened(clock)
+    clock.t = 1000.0 + 70
+    out = _run(Scripted(clock, [(0.1, None)]), clock, breaker=breaker)
+    assert out.mode == "applied" and breaker.state == "closed"
+
+
+def test_breakers_are_per_provider_and_model():
+    client.reset_breakers()
+    a = client.get_breaker("voyage", "rerank-3")
+    assert client.get_breaker("voyage", "rerank-3") is a
+    assert client.get_breaker("voyage", "rerank-3-lite") is not a
+    assert client.get_breaker("cohere", "rerank-3") is not a
+    client.reset_breakers()
