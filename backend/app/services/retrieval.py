@@ -13,7 +13,7 @@ import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
-from sqlalchemy import Select, case, cast, column, func, literal, select, table, true
+from sqlalchemy import Select, case, cast, column, false, func, literal, select, table, true
 from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +21,7 @@ from app.config import settings
 from app.models.document import Document, DocumentChunk, DocumentType
 from app.schemas.document import ChunkResult
 from app.schemas.tools.document_retrieval import normalise_ticker
+from app.services.fts_terms import fts_terms as build_or_terms
 
 logger = structlog.get_logger(__name__)
 
@@ -101,6 +102,8 @@ def _build_trace(
     fts_mode: Literal["and", "or"],
     hnsw_ef_search: int,
     hnsw_iterative_scan: str | None,
+    fts_term_count: int | None = None,
+    fts_terms_dropped: int | None = None,
 ) -> RetrievalTrace:
     """Build the trace from the values the call used."""
     return RetrievalTrace(
@@ -113,8 +116,8 @@ def _build_trace(
         fts_mode=fts_mode,
         vector=vector,
         fts=fts,
-        fts_term_count=None,
-        fts_terms_dropped=None,
+        fts_term_count=fts_term_count,
+        fts_terms_dropped=fts_terms_dropped,
         merged=merged,
         fused_pre_truncation_count=fused_pre_truncation_count,
         hnsw_ef_search=hnsw_ef_search,
@@ -442,8 +445,9 @@ def _search_statement(
     fts_k: int,
     pool_k: int,
     fusion: Literal["linear", "rrf"] = "linear",
-    fts_mode: Literal["and"] = "and",
+    fts_mode: Literal["and", "or"] = "and",
     filters: RetrievalFilters | None = None,
+    or_terms: list[str] | None = None,
 ) -> Select:
     """Reqs 38-43: dense leg, FTS leg and fusion in one statement.
 
@@ -453,8 +457,12 @@ def _search_statement(
     41): ``1/(RRF_K + dense_rank) + 1/(RRF_K + fts_rank)``, 0 for a missing side;
     ``fts_norm`` is NULL. Ties break on the chunk id (D3). The first row also carries
     both legs as JSON (trace only).
+
+    FTS query (req 41b): ``and`` is ``websearch_to_tsquery('english', :query)``; ``or``
+    is ``to_tsquery('english', :tsq_text)`` over ``' | '.join(or_terms)`` (req 54), and
+    an empty term list makes the FTS leg ``WHERE false`` (same statement shape, req 40).
     """
-    if fusion not in ("linear", "rrf") or fts_mode != "and":
+    if fusion not in ("linear", "rrf") or fts_mode not in ("and", "or"):
         raise ValueError(f"unsupported fusion/fts_mode: {fusion}/{fts_mode}")
     dense_raw = dense_leg_statement(user_id, conversation_id, query_vec, limit=dense_k, filters=filters).subquery(
         "dense_raw"
@@ -465,11 +473,17 @@ def _search_statement(
         func.row_number().over(order_by=(dense_raw.c.distance, dense_raw.c.id)).label("dense_rank"),
     ).cte("dense")
 
-    tsq = func.websearch_to_tsquery("english", query)
+    fts_conditions = list(_scope_conditions(user_id, conversation_id, filters))
+    if fts_mode == "or":
+        tsq = func.to_tsquery("english", " | ".join(or_terms or []))
+        if not or_terms:
+            fts_conditions.append(false())
+    else:
+        tsq = func.websearch_to_tsquery("english", query)
     fts_score = cast(func.ts_rank_cd(DocumentChunk.content_tsv, tsq), DOUBLE_PRECISION)
     fts_raw = (
         select(DocumentChunk.id.label("id"), fts_score.label("fts_score"))
-        .where(*_scope_conditions(user_id, conversation_id, filters), DocumentChunk.content_tsv.op("@@")(tsq))
+        .where(*fts_conditions, DocumentChunk.content_tsv.op("@@")(tsq))
         .order_by(fts_score.desc(), DocumentChunk.id)
         .limit(fts_k)
         .subquery("fts_raw")
@@ -734,10 +748,14 @@ class RetrievalService:
         iterative = await _iterative_scan_available(db)
         prelude = await _run_prelude(db, user_id, conversation_id, ef_search=ef_search, iterative_scan=iterative)
         timings["prelude"] = _elapsed_ms(t_search)
+        or_terms: list[str] | None = None
+        fts_terms_dropped: int | None = None
+        if fts_mode == "or":  # req 53: the conversation's tickers are extra stopwords
+            or_terms, fts_terms_dropped = build_or_terms(query, set(prelude.tickers))
         t_stage = time.perf_counter()
         search = await _run_search(db, _search_statement(
             user_id, conversation_id, query, query_vec, dense_k=dense_k, fts_k=fts_k, pool_k=pool_k,
-            fusion=fusion, fts_mode=fts_mode, filters=filters,
+            fusion=fusion, fts_mode=fts_mode, filters=filters, or_terms=or_terms,
         ))
         timings["search"] = _elapsed_ms(t_stage)
         candidates = [_build_chunk_result(r.chunk, r.document, r.cosine) for r in search.rows]
@@ -780,7 +798,7 @@ class RetrievalService:
             results_count=len(results),
             dense_count=len(search.dense),
             fts_count=len(search.fts),
-            fts_term_count=None,
+            fts_term_count=None if or_terms is None else len(or_terms),
             fused_count=len(search.rows),
             rerank_mode=rerank_mode,
             latency_ms=timings["total"],
@@ -818,6 +836,8 @@ class RetrievalService:
             fts_mode=fts_mode,
             hnsw_ef_search=prelude.ef_search,
             hnsw_iterative_scan=prelude.iterative_scan,
+            fts_term_count=None if or_terms is None else len(or_terms),
+            fts_terms_dropped=fts_terms_dropped,
         )
 
     async def _rerank(

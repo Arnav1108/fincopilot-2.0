@@ -18,10 +18,9 @@ def test_defaults_are_the_phase0_rung():
     assert s.HYBRID_SEARCH_ALPHA == 0.7
 
 
-def test_fts_mode_or_rejected_until_s4():
-    # X6: FTS_MODE=or needs the S4 term builder.
-    with pytest.raises(ValidationError, match="FTS_MODE='or' is not available yet"):
-        _settings(FTS_MODE="or")
+def test_fts_mode_or_accepted_since_s4():
+    # X6: the S4 term builder exists, so FTS_MODE=or is a valid rung.
+    assert _settings(FTS_MODE="or").FTS_MODE == "or"
 
 
 def test_fusion_values():

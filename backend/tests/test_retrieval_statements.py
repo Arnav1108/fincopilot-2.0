@@ -132,11 +132,27 @@ def test_query_text_is_bound_never_interpolated():
     assert query in compiled.params.values()
 
 
-def test_only_linear_and_is_built_yet():
+def test_unknown_fusion_or_fts_mode_rejected():
     with pytest.raises(ValueError, match="unsupported fusion/fts_mode"):
         retrieval._search_statement(
-            USER_ID, CONVERSATION_ID, "q", [0.0] * 1536, dense_k=3, fts_k=3, pool_k=3, fts_mode="or"
+            USER_ID, CONVERSATION_ID, "q", [0.0] * 1536, dense_k=3, fts_k=3, pool_k=3, fts_mode="phrase"
         )
+
+
+def test_or_terms_are_one_bind_parameter():
+    # Req 54: to_tsquery over ' | '.join(terms), bound; never interpolated.
+    statement = retrieval._search_statement(
+        USER_ID, CONVERSATION_ID, "raw query text", [0.0] * 1536, dense_k=3, fts_k=3, pool_k=3,
+        fts_mode="or", or_terms=["revenue", "margins"],
+    )
+    compiled = statement.compile(dialect=postgresql.dialect())
+    assert "to_tsquery" in str(compiled) and "websearch_to_tsquery" not in str(compiled)
+    assert "revenue" not in str(compiled) and "raw query text" not in compiled.params.values()
+    assert "revenue | margins" in compiled.params.values()
+    empty = retrieval._search_statement(
+        USER_ID, CONVERSATION_ID, "q", [0.0] * 1536, dense_k=3, fts_k=3, pool_k=3, fts_mode="or", or_terms=[],
+    )
+    assert "false" in str(empty.compile(dialect=postgresql.dialect())).lower()
 
 
 async def test_dense_leg_is_v1_vector_stage(parity_corpus):

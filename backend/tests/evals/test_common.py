@@ -398,7 +398,9 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert (snap["retrieval_version"], snap["FUSION"], snap["FTS_MODE"]) == ("v2", "linear", "and")
     assert (snap["linear_pool_multiplier"], snap["dense_k"], snap["fts_k"], snap["rrf_k"]) == (3, 100, 100, 60)
     assert snap["hnsw_ef_search_applied"] == 100 and snap["hnsw_iterative_scan"] == "strict_order"
-    assert snap["fts_stoplist_sha256"] is None  # plan A4
+    from app.services.fts_terms import STOPLIST_SHA256
+
+    assert snap["fts_stoplist_sha256"] == STOPLIST_SHA256  # plan A4: filled in S4-2
     assert snap["cli_args"]["golden"] == golden_path.as_posix()
     # The whole snapshot is JSON-serialisable.
     json.dumps(snap)

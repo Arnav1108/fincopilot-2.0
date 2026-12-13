@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     # back to hybrid (vector + BM25) ranking. Re-enable once the container has RAM.
     RERANK_ENABLED: bool = False
     # Retrieval v2 (docs/specs/retrieval-v2.md reqs 26, 28a). The defaults reproduce
-    # Phase 0 ranking (req 5). FTS_MODE="or" is rejected until plan step S4 lands.
+    # Phase 0 ranking (req 5).
     FUSION: Literal["linear", "rrf"] = "linear"
     FTS_MODE: Literal["and", "or"] = "and"
     RERANK_CANDIDATES: int = 50  # fused pool size with FUSION=rrf
@@ -94,13 +94,6 @@ class Settings(BaseSettings):
     def parse_origins(cls, v):
         if isinstance(v, str):
             return [origin.strip() for origin in v.split(",") if origin.strip()]
-        return v
-
-    @field_validator("FTS_MODE")
-    @classmethod
-    def fts_mode_or_not_yet(cls, v):
-        if v == "or":
-            raise ValueError("FTS_MODE='or' is not available yet (retrieval v2 plan step S4); use 'and'")
         return v
 
     @model_validator(mode="after")

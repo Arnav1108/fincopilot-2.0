@@ -144,11 +144,14 @@ def bootstrap_env(monkeypatch):
     asyncio.set_event_loop_policy(policy)
 
 
-@pytest.mark.parametrize("fusion", ["linear", "rrf"])  # plan S3-8: the rrf rung runs end to end too
+# Plan S3-8 / S4-2: every FUSION x FTS_MODE rung runs end to end.
+@pytest.mark.parametrize("fusion", ["linear", "rrf"])
+@pytest.mark.parametrize("fts_mode", ["and", "or"])
 async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
-    session_factory, synthetic_corpus, bootstrap_env, capsys, monkeypatch, fusion
+    session_factory, synthetic_corpus, bootstrap_env, capsys, monkeypatch, fusion, fts_mode
 ):
     monkeypatch.setattr(settings, "FUSION", fusion)
+    monkeypatch.setattr(settings, "FTS_MODE", fts_mode)
     args = run_retrieval.parse_args([
         "--smoke", "--offline", "--golden", str(synthetic_corpus["golden_path"]),
         "--manifest", str(synthetic_corpus["manifest_path"]), "--out", str(synthetic_corpus["out"]),
@@ -163,7 +166,8 @@ async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
     assert len(files) == 1
     out = json.loads(files[0].read_text(encoding="utf-8"))
     assert out["config"]["offline"] is True and out["config"]["smoke"] is True
-    assert out["config"]["FUSION"] == fusion and out["schema_version"] == 3
+    assert out["config"]["FUSION"] == fusion and out["config"]["FTS_MODE"] == fts_mode
+    assert out["schema_version"] == 3
     summary = out["summary"]
     assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
     assert out["skipped_unanswerable"] == {"count": 1, "ids": ["e004"]}

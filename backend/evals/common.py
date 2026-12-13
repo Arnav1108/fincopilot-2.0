@@ -444,7 +444,9 @@ async def config_snapshot(
     snapshot["hnsw_iterative_scan"] = (
         "strict_order" if await retrieval._iterative_scan_available(db) else "unavailable"
     )
-    snapshot["fts_stoplist_sha256"] = None  # plan A4: filled in by S4
+    from app.services.fts_terms import STOPLIST_SHA256
+
+    snapshot["fts_stoplist_sha256"] = STOPLIST_SHA256  # plan A4: null in S3, filled in S4-2
     snapshot["pgvector_version"] = await _scalar_or_error(
         db, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
     )

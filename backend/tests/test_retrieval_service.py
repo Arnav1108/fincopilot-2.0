@@ -554,3 +554,35 @@ async def test_filters_ticker_and_form_type(db: AsyncSession, test_user: User):
     assert await ids(ticker="AAPL", form_type=k) == {chunks[("AAPL", k)]}
     assert await ids(ticker="NVDA") == set()
     assert await ids(ticker="  ") == set(chunks.values())  # empty after stripping: no filter
+
+
+# ── FTS_MODE=or (plan S4-2; spec reqs 41b, 54) ─────────────────────────────────
+
+async def test_or_fts_matches_partial_terms(db: AsyncSession, test_user: User, monkeypatch):
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    rev = await make_chunk(db, doc.id, test_user.id, conv.id, "revenue grew strongly", _with_cosine(0.3, 0), 0)
+    mar = await make_chunk(db, doc.id, test_user.id, conv.id, "margins fell sharply", _with_cosine(0.2, 1), 1)
+    await make_chunk(db, doc.id, test_user.id, conv.id, "dividend declared", _with_cosine(0.9, 2), 2)
+    query = "revenue and margins guidance"
+    _, trace = await _retrieve(db, test_user.id, conv.id, query, 3, return_trace=True)
+    assert trace.fts == [] and trace.fts_term_count is None  # and: every term required
+    monkeypatch.setattr(settings, "FTS_MODE", "or")
+    _, trace = await _retrieve(db, test_user.id, conv.id, query, 3, return_trace=True)
+    assert {c.chunk_id for c in trace.fts} == {rev.id, mar.id}
+    assert (trace.fts_mode, trace.fts_term_count, trace.fts_terms_dropped) == ("or", 3, 0)
+
+
+async def test_or_all_stopword_query_is_dense_only(db: AsyncSession, test_user: User, monkeypatch):
+    monkeypatch.setattr(settings, "FTS_MODE", "or")
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    doc.ticker = "AAPL"
+    await db.commit()
+    await make_chunk(db, doc.id, test_user.id, conv.id, "what was the fiscal year", _with_cosine(0.9, 0), 0)
+    await make_chunk(db, doc.id, test_user.id, conv.id, "aapl company filing", _with_cosine(0.5, 1), 1)
+    # Every term is a stopword, a year, or the conversation's ticker (extra_stop).
+    results, trace = await _retrieve(db, test_user.id, conv.id, "What was AAPL's fiscal 2025 year?", 5, return_trace=True)
+    assert trace.fts_term_count == 0 and trace.fts == []
+    assert [m.fusion_score for m in trace.merged] == pytest.approx([m.cosine for m in trace.merged])
+    assert len(results) == 2
