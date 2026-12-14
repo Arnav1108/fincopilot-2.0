@@ -1119,10 +1119,12 @@ async def test_judge_external_makes_no_judge_call_and_exports_the_input(
     lines = [json.loads(line) for line in text.splitlines()]
     assert [line["id"] for line in lines] == ["q001", "q002", "q003"]  # one per non-errored example
     q1, _, q3 = lines
-    assert set(q1) == {"id", "question", "answerable", "answer", "chunks", "rubric_id", "rubrics"}
+    assert set(q1) == {"id", "question", "answerable", "answer", "chunks", "rubric_id", "rubrics",
+                       "faithfulness_applies"}
     assert (q1["question"], q1["answer"], q1["rubric_id"]) == (GOLDEN_3[0]["question"], ANSWER, "rag-judge-v1")
     assert q1["chunks"] == f"[1] [Source: {AAPL_K}] {SALES_QUOTE}\n\n[2] [Source: {AAPL_K}] Filler text."
     assert q1["rubrics"] == ["faithfulness", "abstention"] and q3["rubrics"] == ["abstention"]
+    assert (q1["faithfulness_applies"], q3["faithfulness_applies"]) == (True, False)  # A37
     assert settings.OPENAI_API_KEY not in text
 
 

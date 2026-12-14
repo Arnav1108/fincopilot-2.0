@@ -8,15 +8,17 @@ Run from ``backend/`` as::
 ``export`` writes ``<answers stem>-judge-input.jsonl``: one line per non-errored example
 with ``id``, ``question``, ``answerable``, ``answer`` (``final_output``), ``chunks`` (the
 numbered chunks the synthesizer saw, rebuilt from ``synth_chunks`` with the existing
-``build_judge_context``), ``rubric_id`` and ``rubrics`` (the rubric names that apply, as
-the internal judges decide them). Answers files hold chunk ids, never chunk text, so the
+``build_judge_context``), ``rubric_id``, ``rubrics`` (the rubric names that apply, as
+the internal judges decide them) and ``faithfulness_applies`` (A37). Answers files hold chunk ids, never chunk text, so the
 text is read from the database ``DATABASE_URL`` names (read-only SELECT); a chunk that is
 not there exits 2. Works for Phase 0 (schema 1) files too, for re-judging parity.
 
 ``ingest`` (plan J-2) reads the external judge's JSON list, one record per exported example:
-``{id, rubric_id, faithfulness, abstained}`` (A29). Every record carries ``faithfulness``: null
-where the faithfulness rubric does not apply, else a number in [0, 1] or null (no factual
-claims). ``abstained`` is a required boolean. Any problem exits 1 and lists each id; an
+``{id, rubric_id, faithfulness, abstained[, no_factual_claims]}`` (A29, A37). Every record
+carries ``faithfulness``: where the faithfulness rubric applies, a number in [0, 1], or null
+together with ``no_factual_claims: true``; elsewhere null, without the marker. ``abstained``
+is a required boolean. ``recorded_judge_output`` rebuilds that list from an internally judged
+file (the parity path; a recorded 0/0 claim count becomes the marker). Any problem exits 1 and lists each id; an
 unreadable file exits 2. On success the scores are merged, the summary and ``by_category``
 are recomputed with ``run_answers.summarise``, ``config.judge`` becomes ``external:<label>``
 with the rubric id and SHAs, and ``<stem>-judged.json`` is written; the input is never changed.
@@ -74,6 +76,26 @@ def rubrics_for(example: dict[str, Any]) -> list[str]:
     return ["faithfulness", "abstention"] if faithful else ["abstention"]
 
 
+def faithfulness_applies(example: dict[str, Any]) -> bool:
+    return "faithfulness" in rubrics_for(example)
+
+
+def _no_claims(raw: Any) -> bool:
+    return isinstance(raw, dict) and raw.get("supported_claims") == 0 and raw.get("unsupported_claims") == 0
+
+
+def recorded_judge_output(data: dict[str, Any], rubric_id: str) -> list[dict[str, Any]]:
+    """The internal judge's recorded results as external judge output (parity path, A37)."""
+    records = []
+    for e in (e for e in data["examples"] if not e.get("error")):
+        record = {"id": e["id"], "rubric_id": rubric_id, "faithfulness": e["scores"]["faithfulness"],
+                  "abstained": e["abstained"]}
+        if faithfulness_applies(e) and record["faithfulness"] is None and _no_claims(e["judge_raw"]["faithfulness"]):
+            record["no_factual_claims"] = True
+        records.append(record)
+    return records
+
+
 async def load_chunks(session_factory: Any, ids: set[uuid.UUID]) -> dict[str, dict[str, Any]]:
     """``{chunk_id: {content, metadata}}`` shaped like the synthesizer's chunks (doc_filename label)."""
     from sqlalchemy import select
@@ -109,7 +131,8 @@ async def export(answers_path: Path, *, session_factory: Any, rubric_path: Path 
             seen = [chunks[str(c["chunk_id"])] for c in e["synth_chunks"] if c.get("chunk_id")]
             line = {"id": e["id"], "question": e["question"], "answerable": e["answerable"],
                     "answer": e["final_output"], "chunks": build_judge_context(seen),
-                    "rubric_id": rubric["rubric_id"], "rubrics": rubrics_for(e)}
+                    "rubric_id": rubric["rubric_id"], "rubrics": rubrics_for(e),
+                    "faithfulness_applies": faithfulness_applies(e)}
             f.write(json.dumps(redact_secrets(line), ensure_ascii=False) + "\n")
     return out
 
@@ -138,16 +161,30 @@ def validate(records: Any, exported: dict[str, dict[str, Any]], rubric_id: str) 
             problems.append(f"{where}: abstained is required (true or false)")
         elif not isinstance(record["abstained"], bool):
             problems.append(f"{where}: abstained is {record['abstained']!r}, expected true or false")
-        score = record.get("faithfulness")
-        if "faithfulness" not in record:
-            problems.append(f"{where}: faithfulness is required (a number in [0, 1] or null)")
-        elif score is not None and "faithfulness" not in rubrics_for(example):
-            problems.append(f"{where}: faithfulness must be null (the faithfulness rubric does not apply)")
-        elif score is not None and (isinstance(score, bool) or not isinstance(score, (int, float))
-                                    or not 0.0 <= score <= 1.0):
-            problems.append(f"{where}: faithfulness is {score!r}, expected a number in [0, 1] or null")
+        problems += _faithfulness_problems(where, record, faithfulness_applies(example))
     problems += [f"id {i}: missing (exported but not in the judge output)" for i in exported if i not in seen]
     return problems
+
+
+def _faithfulness_problems(where: str, record: dict[str, Any], applies: bool) -> list[str]:
+    """A37: a number where the rubric applies (null only with no_factual_claims), else null."""
+    score, marker = record.get("faithfulness"), record.get("no_factual_claims", False)
+    if "faithfulness" not in record:
+        return [f"{where}: faithfulness is required (a number where the rubric applies, else null)"]
+    if not isinstance(marker, bool):
+        return [f"{where}: no_factual_claims is {marker!r}, expected true or false"]
+    if not applies:
+        if marker:
+            return [f"{where}: no_factual_claims is allowed only where the faithfulness rubric applies"]
+        return [] if score is None else [f"{where}: faithfulness must be null (the faithfulness rubric does not apply)"]
+    if marker:
+        return [] if score is None else [f"{where}: no_factual_claims is true, so faithfulness must be null"]
+    if score is None:
+        return [f"{where}: faithfulness is null but the faithfulness rubric applies: "
+                "give a number in [0, 1], or no_factual_claims: true"]
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0.0 <= score <= 1.0:
+        return [f"{where}: faithfulness is {score!r}, expected a number in [0, 1]"]
+    return []
 
 
 def merge(data: dict[str, Any], records: list[dict[str, Any]], rubric: dict[str, Any], label: str) -> dict[str, Any]:
@@ -163,7 +200,8 @@ def merge(data: dict[str, Any], records: list[dict[str, Any]], rubric: dict[str,
         example["scores"]["faithfulness"] = score
         example["scores"]["abstention_correct"] = abstained if not example["answerable"] else not abstained
         example["abstained"] = abstained
-        example["judge_raw"] = {"faithfulness": None if score is None else {"score": score},
+        faith_raw = {"no_factual_claims": True} if record.get("no_factual_claims") else None
+        example["judge_raw"] = {"faithfulness": faith_raw if score is None else {"score": score},
                                 "abstention": {"abstained": abstained}}
         example["judge_errors"] = {}
     examples = data["examples"]

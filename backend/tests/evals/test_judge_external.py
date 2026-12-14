@@ -94,6 +94,7 @@ async def test_export_phase0_file_rebuilds_the_synthesizer_context(session_facto
     assert q1["chunks"] == f"[1] [Source: {NAME}] Cloud revenue was 135 billion.\n\n[2] [Source: {NAME}] Other text."
     assert (q1["answer"], q1["question"], q1["answerable"]) == ("Answer 1 [1].", "Question 1?", True)
     assert [line["rubrics"] for line in lines] == [["faithfulness", "abstention"], ["abstention"], ["abstention"]]
+    assert [line["faithfulness_applies"] for line in lines] == [True, False, False]  # A37
     assert q4["chunks"] == ""
 
 
@@ -114,8 +115,10 @@ async def test_export_exits_2_on_a_file_that_is_not_answers(session_factory, tmp
 
 # ── J-2: ingest (X14b) ─────────────────────────────────────────────────────
 
-def _example(i, *, answerable=True, rag_used=True, faith=0.75, abstained=False, error=None, category="figure_text"):
+def _example(i, *, answerable=True, rag_used=True, faith=0.75, abstained=False, error=None, category="figure_text",
+             no_claims=False):
     judged = error is None
+    faith = None if no_claims else faith
     return {
         "id": f"q{i:03d}", "category": category, "answerable": answerable, "question": f"Question {i}?",
         "classification": "simple", "router_override_hit": False, "plan": [], "retrieval_queries": [],
@@ -127,7 +130,8 @@ def _example(i, *, answerable=True, rag_used=True, faith=0.75, abstained=False, 
                    "faithfulness": faith if answerable and rag_used and judged else None,
                    "abstention_correct": (abstained if not answerable else not abstained) if judged else None,
                    "citations_out_of_range": 0},
-        "judge_raw": {"faithfulness": None, "abstention": None}, "judge_errors": {},
+        "judge_raw": {"faithfulness": {"supported_claims": 0, "unsupported_claims": 0, "unsupported": []}
+                      if no_claims else None, "abstention": None}, "judge_errors": {},
         "abstained": abstained if judged else None,
     }
 
@@ -136,20 +140,32 @@ def _answers(tmp_path):
     """A Phase 0-shaped (schema 1) answers file with recorded internal judge scores."""
     examples = [_example(1), _example(2, faith=0.5, abstained=True), _example(4, rag_used=False),
                 _example(3, answerable=False, abstained=True, category="unanswerable"),
-                _example(5, error="RuntimeError: x")]
+                _example(5, error="RuntimeError: x"), _example(6, no_claims=True)]  # q006: the q022 pattern
     out = run_answers.build_output(run_id="r", config={"judge_model": "gpt-4o", "live_tools": False},
                                    examples=examples, duration_s=1.0, partial=False,
                                    langsmith={"dataset": None, "experiment_name": None, "url": None})
     out["schema_version"] = 1
+    if tmp_path is None:
+        return None, out
     path = tmp_path / "answers-20261209T194854Z-409b11b.json"
     path.write_text(json.dumps(out), encoding="utf-8")
     return path, out
 
 
 def _recorded(out):
-    """Judge output equal to the recorded scores, one record per exported (non-errored) example."""
-    return [{"id": e["id"], "rubric_id": "rag-judge-v1", "faithfulness": e["scores"]["faithfulness"],
-             "abstained": e["abstained"]} for e in out["examples"] if not e["error"]]
+    """Judge output equal to the recorded scores: records q001, q002, q004, q003, q006 (r[0]..r[4])."""
+    return judge_external.recorded_judge_output(out, "rag-judge-v1")
+
+
+def test_recorded_output_marks_only_zero_claim_answers():
+    records = _recorded(_answers_shape())
+    assert [r["id"] for r in records] == ["q001", "q002", "q004", "q003", "q006"]
+    assert [r.get("no_factual_claims") for r in records] == [None, None, None, None, True]
+    assert [r["faithfulness"] for r in records] == [0.75, 0.5, None, None, None]
+
+
+def _answers_shape():
+    return _answers(None)[1]
 
 
 def _ingest(tmp_path, path, records, label="claude-2026-12"):
@@ -170,6 +186,8 @@ def test_parity_rejudge_with_recorded_scores_reproduces_the_metrics(tmp_path):
     assert merged["config"]["judge"] == "external:claude-2026-12"
     assert merged["config"]["judge_rubric_id"] == "rag-judge-v1"
     assert merged["config"]["judge_rubric_sha256"] == {n: rubric["rubrics"][n]["sha256"] for n in rubric["rubrics"]}
+    q6 = merged["examples"][-1]  # q022 pattern: marker + null accepted, still counted as unscored
+    assert (q6["id"], q6["scores"]["faithfulness"], q6["judge_raw"]["faithfulness"]) == ("q006", None, {"no_factual_claims": True})
 
 
 def test_merged_summary_equals_summarise_over_the_new_scores(tmp_path):
@@ -190,6 +208,12 @@ def test_merged_summary_equals_summarise_over_the_new_scores(tmp_path):
     (lambda r: r.append(dict(r[0])), "id q001: duplicate record"),
     (lambda r: r.append({**r[0], "id": "q999"}), "id q999: unknown id"),
     (lambda r: r[1].update(rubric_id="rag-judge-v0"), "id q002: rubric_id is 'rag-judge-v0'"),
+    (lambda r: r[0].update(faithfulness=None), "id q001: faithfulness is null but the faithfulness rubric applies"),
+    (lambda r: r[4].pop("no_factual_claims"), "id q006: faithfulness is null but the faithfulness rubric applies"),
+    (lambda r: r[4].update(faithfulness=0.5), "id q006: no_factual_claims is true, so faithfulness must be null"),
+    (lambda r: r[4].update(no_factual_claims="yes"), "id q006: no_factual_claims is 'yes'"),
+    (lambda r: r[2].update(no_factual_claims=True), "id q004: no_factual_claims is allowed only where"),
+    (lambda r: r[3].update(no_factual_claims=True), "id q003: no_factual_claims is allowed only where"),
     (lambda r: r[0].update(faithfulness=1.5), "id q001: faithfulness is 1.5"),
     (lambda r: r[0].update(faithfulness="0.5"), "id q001: faithfulness is '0.5'"),
     (lambda r: r[0].pop("faithfulness"), "id q001: faithfulness is required"),
