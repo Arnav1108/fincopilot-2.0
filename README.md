@@ -14,7 +14,7 @@
 
 FinCopilot 2.0 is a full-stack AI research assistant purpose-built for financial analysts. Ask it about any public company — revenue trends, balance sheet health, recent earnings — and it reasons through the question using a multi-node LangGraph agent that selects tools, executes them in parallel, and streams a cited answer back token by token over SSE. Complex questions ("compare Apple and Microsoft free cash flow and find this week's analyst coverage") produce structured multi-step plans. Simple ones ("what is AAPL's current price?") get answered with a single tool call.
 
-What makes it interesting technically is the RAG pipeline. When you upload a document — an earnings transcript, a 10-K, an internal model — it gets chunked at 800-token windows with 100-token overlap, embedded with `text-embedding-3-small`, and indexed in PostgreSQL with pgvector. At query time, retrieval is hybrid: pgvector cosine similarity and PostgreSQL full-text search (`ts_rank_cd`) are merged with a configurable alpha, then reranked by a local cross-encoder (`ms-marco-MiniLM-L-6-v2`). SEC EDGAR filings are fetched on demand, previewed with a human-in-the-loop confirmation step, then ingested into the same pipeline — no manual downloading required.
+What makes it interesting technically is the RAG pipeline. When you upload a document — an earnings transcript, a 10-K, an internal model — it gets chunked at 800-token windows with 100-token overlap, embedded with `text-embedding-3-small`, and indexed in PostgreSQL with pgvector. At query time, retrieval is hybrid: a pgvector dense leg and a PostgreSQL full-text leg (`ts_rank_cd`) are fused, by the original weighted blend or by reciprocal rank fusion, and can then be reranked by a hosted reranker (Voyage or Cohere) with a fallback to the fused order. Every stage is selected by a setting, so each step of the retrieval ablation ladder runs without a code change (`docs/specs/retrieval-v2.md`). SEC EDGAR filings are fetched on demand, previewed with a human-in-the-loop confirmation step, then ingested into the same pipeline — no manual downloading required.
 
 Across sessions, the system quietly extracts analyst preferences (tickers you care about, sectors you follow, research patterns) from each conversation using GPT-4o-mini and stores them as structured facts. The next time you open a chat, the synthesizer already knows your context. Conversations auto-title on the first message, maintain a rolling 300-word summary every 6 turns, and every agent run is traced end-to-end in LangSmith.
 
@@ -35,7 +35,7 @@ flowchart TD
 
     FinData["financial_data\nyfinance — price, income,\nbalance sheet, cash flow"]
     WebSearch["web_search\nSerper / Tavily / Brave"]
-    DocRetrieval["document_retrieval\nhybrid pgvector + FTS\n→ cross-encoder rerank"]
+    DocRetrieval["document_retrieval\npgvector + FTS legs → fusion\n→ optional rerank (flagged)"]
     DocFinder["document_finder\nSEC EDGAR fetch + HIL confirm\n→ ingest pipeline"]
     Comparator["company_comparator\nmulti-ticker side-by-side"]
     Portfolio["portfolio_analysis\nportfolio holdings + live prices"]
@@ -86,7 +86,7 @@ flowchart TD
 | **Database** | PostgreSQL 15 + pgvector | Vector storage, FTS, relational data |
 | **ORM / Migrations** | SQLAlchemy 2.0 async + Alembic | Async sessions, 11 versioned migrations |
 | **RAG Embeddings** | OpenAI text-embedding-3-small | 1536-dim document chunk vectors |
-| **Reranker** | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Local cross-encoder for precision reranking |
+| **Reranker** | `RERANK_PROVIDER`: passthrough (default), Voyage, Cohere | Optional hosted rerank with deadline, retry, circuit breaker and fused-order fallback |
 | **Task Queue** | Celery 5.4 | Document ingestion + memory extraction |
 | **Message Broker** | Redis 7 | Celery broker, result backend, HIL confirm tokens |
 | **Financial Data** | yfinance | Real-time prices, income statements, balance sheets |
@@ -110,8 +110,8 @@ flowchart TD
 
 ### Document Intelligence
 - **Multi-format ingestion** — PDF, DOCX (with headings, tables, text boxes), CSV, TXT, HTML; all parsed in Celery workers
-- **Hybrid search** — combines pgvector cosine similarity with PostgreSQL `ts_rank_cd` FTS; score merged as `α·cosine + (1−α)·BM25_norm` where `α=0.7` by default (configurable)
-- **Cross-encoder reranking** — `ms-marco-MiniLM-L-6-v2` reranks the top 3× candidate set before returning the final `top_k` chunks to the synthesizer
+- **Hybrid search (retrieval v2)** — a dense leg (pgvector HNSW) and an FTS leg (`ts_rank_cd`) are fused by `FUSION=linear` (the Phase 0 weighted blend, `HYBRID_SEARCH_ALPHA=0.7`; default) or `FUSION=rrf` (reciprocal rank fusion, k=60); `FTS_MODE=or` matches any non-stopword query term instead of all of them (default `and`)
+- **Optional reranking** — `RERANK_PROVIDER=voyage|cohere` reranks the fused pool through a hosted API with a deadline, one retry and a circuit breaker; on any failure the fused order stands. The default `passthrough` keeps the fused order; `local` (a MiniLM cross-encoder) is test-only and needs the `rerank-local` extra
 - **Multi-document synthesis** — planner issues one `document_retrieval` step per document when comparing filings; synthesizer cites each source with `[N]` inline references
 - **Real-time ingestion progress** — SSE `ingest_progress` events show pending / ready / failed counts; agent graph runs only after all uploads reach `DocumentStatus.ready`
 - **SEC EDGAR on demand** — fetches any 10-K or 10-Q by ticker + form type, streams to a temp file, creates a `Document` record, and queues the Celery ingestion task
@@ -184,12 +184,12 @@ FinCopilot-2.0/
 │   │   ├── tools/              # Tool implementations
 │   │   │   ├── financial_data.py    # yfinance wrapper (price, IS, BS, CF)
 │   │   │   ├── web_search.py        # Serper/Tavily/Brave Search
-│   │   │   ├── document_retrieval.py# pgvector hybrid search
+│   │   │   ├── document_retrieval.py# retrieval tool (SQL ticker/form filters)
 │   │   │   ├── document_finder.py   # SEC EDGAR fetch + HIL confirmation
 │   │   │   ├── company_comparator.py# Multi-ticker metric comparison
 │   │   │   └── portfolio_analysis.py# Portfolio holdings + live valuations
 │   │   ├── services/
-│   │   │   ├── retrieval.py    # Hybrid search + cross-encoder reranker
+│   │   │   ├── retrieval.py    # Retrieval v2: dense + FTS legs, fusion, rerank
 │   │   │   ├── sec_edgar.py    # EDGAR API client (CIK lookup, submissions)
 │   │   │   ├── redis_pubsub.py # Redis pub/sub for document status SSE
 │   │   │   └── title_generator.py  # Auto-title via GPT-4o-mini
@@ -369,12 +369,25 @@ Document ingestion is a Celery task (`ingest_document`) that runs in a separate 
 3. **Embed** — `text-embedding-3-small` via OpenAI in batches of 200 with exponential-backoff retry on rate limit errors
 4. **Store** — bulk insert of `DocumentChunk` rows; each chunk carries the pgvector embedding, a `tsvector` column (auto-populated via trigger), and metadata (page numbers, source filename, file type)
 
-At query time, `RetrievalService.retrieve()` runs two candidate queries:
+At query time, `RetrievalService.retrieve()` runs one SQL statement on one session with two legs (retrieval v2, `docs/specs/retrieval-v2.md`):
 
-- **Vector query** — pgvector cosine distance via HNSW index, fetching `top_k × 3` candidates
-- **FTS query** — `websearch_to_tsquery('english', query)` against the `content_tsv` GIN index, scored with `ts_rank_cd`
+- **Dense leg** — pgvector cosine distance via the HNSW index (`hnsw.ef_search` set per query; `hnsw.iterative_scan` on pgvector ≥ 0.8)
+- **FTS leg** — `websearch_to_tsquery('english', query)` (`FTS_MODE=and`, default) or an OR of the query's non-stopword terms (`FTS_MODE=or`) against the `content_tsv` GIN index, scored with `ts_rank_cd`
+- Ticker and form-type filters are applied in SQL to both legs
 
-Results are merged with `hybrid_score = 0.7 × cosine + 0.3 × BM25_normalized`, sorted, then passed to the cross-encoder (`ms-marco-MiniLM-L-6-v2`) running in a thread pool via `asyncio.to_thread`. If either FTS or the reranker fails, the service falls back gracefully to pure vector order.
+The legs are fused by `FUSION` and the pool is passed to the reranker selected by `RERANK_PROVIDER`. Results are capped at `RERANK_MAX`; ties break by `chunk_id`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FUSION` | `linear` | `linear`: `α·cosine + (1−α)·fts_norm` over a `top_k × 3` pool per leg (Phase 0 ranking); `rrf`: `Σ 1/(60 + rank)` over legs of up to 100, pool of `RERANK_CANDIDATES` |
+| `HYBRID_SEARCH_ALPHA` | `0.7` | `α` for `FUSION=linear` |
+| `FTS_MODE` | `and` | `and`: every query term must match; `or`: any non-stopword term |
+| `RERANK_PROVIDER` / `RERANK_MODEL` | `passthrough` / empty | `voyage` (e.g. `rerank-3`) or `cohere` (e.g. `rerank-v5.0-fast`) need a model and `VOYAGE_API_KEY` / `COHERE_API_KEY`; `local` is test-only |
+| `RERANK_CANDIDATES`, `RERANK_MAX`, `RERANK_MIN` | 50, 10, 3 | pool size, most results returned, fewest kept when a floor applies |
+| `RERANK_FLOOR` | unset | drop applied rerank scores below it, never below `RERANK_MIN` results |
+| `RERANK_TIMEOUT_S` | 1.5 | rerank deadline; on timeout, error or an open circuit the fused order is returned |
+
+An invalid reranker configuration stops the API at startup and makes the eval runners exit 2.
 
 ### SSE Streaming
 
