@@ -478,7 +478,7 @@ async def test_no_langsmith_run_records_path_fields(
     code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
     assert code == 0
     out = _result(answers_env)
-    assert out["kind"] == "answers" and out["schema_version"] == 1 and "partial" not in out
+    assert out["kind"] == "answers" and out["schema_version"] == 2 and "partial" not in out
     assert out["config"]["runner"] == "answers" and out["config"]["live_tools"] is False
     assert out["config"]["stubbed_tools"] == ["company_comparator", "document_finder", "financial_data", "web_search"]
     assert set(out["config"]["judge_prompt_sha256"]) == {"faithfulness", "abstention"}
@@ -1073,3 +1073,65 @@ def test_initial_state_model_defaults_to_setting():
 
     state = run_answers.build_initial_state(query="q", user_id="u", conversation_id="c", available_documents=[])
     assert state["model"] == settings.SYNTHESIZER_MODEL
+
+
+# ── J-1: --judge external (X14a) ───────────────────────────────────────────
+
+@pytest.fixture
+def db_retrieval_tool(monkeypatch, answers_env, session_factory):
+    """document_retrieval returning the seeded chunks with their real ids, so export can read them."""
+    from sqlalchemy import select
+
+    async def fake(tool_input):
+        doc = answers_env["ids"]["doc"]
+        async with session_factory() as db:
+            rows = (await db.execute(select(DocumentChunk.id, DocumentChunk.content)
+                                     .where(DocumentChunk.document_id == doc).order_by(DocumentChunk.chunk_index))).all()
+        return DocumentRetrievalOutput(chunks=[
+            ChunkResult(chunk_id=cid, document_id=doc, similarity_score=0.9 - i / 10, content=content,
+                        metadata={"doc_filename": AAPL_K}, document_filename=AAPL_K, document_type="10-K")
+            for i, (cid, content) in enumerate(rows)])
+
+    monkeypatch.setitem(TOOL_REGISTRY, "document_retrieval", fake)
+
+
+async def test_judge_external_makes_no_judge_call_and_exports_the_input(
+    session_factory, answers_env, agent_llm, db_retrieval_tool, no_network, monkeypatch
+):
+    from evals import evaluators
+
+    for name in ("faithfulness", "abstention", "_judge"):
+        monkeypatch.setattr(evaluators, name, AsyncMock(side_effect=AssertionError("no judge call")))
+    with patch("openai.AsyncOpenAI", side_effect=AssertionError("no judge client")) as ctor:
+        code = await run_answers.run(_args(answers_env, "--judge", "external"), session_factory=session_factory)
+    assert code == 0
+    ctor.assert_not_called()
+    out = _result(answers_env)
+    assert out["config"]["judge"] == "external:pending" and out["config"]["judge_model"] is None
+    for e in out["examples"]:
+        assert (e["scores"]["faithfulness"], e["scores"]["abstention_correct"], e["abstained"]) == (None, None, None)
+        assert e["judge_raw"] == {"faithfulness": None, "abstention": None} and e["judge_errors"] == {}
+    assert out["examples"][0]["scores"]["figure_match"] == 1  # computed locally, never judged
+    assert out["summary"]["faithfulness_mean"] is None and out["summary"]["correct_abstention_rate"] is None
+
+    (path,) = answers_env["out"].glob("answers-*-judge-input.jsonl")
+    text = path.read_text(encoding="utf-8")
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert [line["id"] for line in lines] == ["q001", "q002", "q003"]  # one per non-errored example
+    q1, _, q3 = lines
+    assert set(q1) == {"id", "question", "answerable", "answer", "chunks", "rubric_id", "rubrics",
+                       "faithfulness_applies"}
+    assert (q1["question"], q1["answer"], q1["rubric_id"]) == (GOLDEN_3[0]["question"], ANSWER, "rag-judge-v1")
+    assert q1["chunks"] == f"[1] [Source: {AAPL_K}] {SALES_QUOTE}\n\n[2] [Source: {AAPL_K}] Filler text."
+    assert q1["rubrics"] == ["faithfulness", "abstention"] and q3["rubrics"] == ["abstention"]
+    assert (q1["faithfulness_applies"], q3["faithfulness_applies"]) == (True, False)  # A37
+    assert settings.OPENAI_API_KEY not in text
+
+
+async def test_judge_internal_is_the_default_and_recorded(session_factory, answers_env, agent_llm, retrieval_tool,
+                                                          no_network):
+    assert run_answers.parse_args([]).judge == "internal"
+    await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=_judge_client())
+    out = _result(answers_env)
+    assert out["config"]["judge"] == "internal" and out["config"]["judge_model"] == settings.JUDGE_MODEL
+    assert not list(answers_env["out"].glob("*-judge-input.jsonl"))

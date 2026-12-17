@@ -1,5 +1,7 @@
 # Spec: Hybrid Search
 
+> **Superseded by [retrieval-v2.md](retrieval-v2.md)** (Phase 1, 2026-12). Kept for history: the weighted blend described here is `FUSION=linear` in retrieval v2.
+
 ## Goal
 Improve retrieval precision for exact financial terms (e.g. "EBITDA margin", clause numbers) by combining PostgreSQL full-text search (BM25) with existing pgvector cosine similarity, so keyword-exact chunks rank above semantically adjacent but textually different chunks.
 

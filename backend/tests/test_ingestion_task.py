@@ -3,10 +3,18 @@ import tempfile
 import uuid
 from unittest.mock import MagicMock, patch
 
+import httpx
+import openai
+import pytest
 import tiktoken
+from celery.exceptions import Retry
 
-from app.models.document import DocumentStatus
+from app.models.document import DocumentStatus, DocumentType
 from app.tasks.ingestion import _build_chunks, ingest_document
+
+# ingest_document(document_id, file_path, file_type, conversation_id)
+_FILE_TYPE = "pdf"
+_CONVERSATION_ID = str(uuid.uuid4())
 
 
 def _make_text(n_tokens: int) -> str:
@@ -79,6 +87,21 @@ class TestIngestDocument:
         mock_client.embeddings.create.return_value = mock_response
         return MagicMock(return_value=mock_client)
 
+    @staticmethod
+    def _failing_openai() -> MagicMock:
+        """OpenAI client whose embeddings call raises a retryable APIError (no network)."""
+        mock_client = MagicMock()
+        mock_client.embeddings.create.side_effect = openai.APIError(
+            "upstream error", request=httpx.Request("POST", "https://api.openai.com/v1/embeddings"), body=None
+        )
+        return MagicMock(return_value=mock_client)
+
+    @staticmethod
+    def _tmp_pdf() -> str:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
+            f.write(b"%PDF-1.4 test")
+            return f.name
+
     # ── tests ─────────────────────────────────────────────────────────────────
 
     def test_happy_path(self):
@@ -89,7 +112,7 @@ class TestIngestDocument:
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
 
         mock_db.add_all.assert_called_once()
         assert mock_doc.status == DocumentStatus.ready
@@ -101,7 +124,7 @@ class TestIngestDocument:
 
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader("")):
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
 
         mock_db.add_all.assert_not_called()
         assert mock_doc.status == DocumentStatus.failed
@@ -118,7 +141,7 @@ class TestIngestDocument:
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
-            ingest_document.apply(args=[doc_id, file_path])
+            ingest_document.apply(args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID])
 
         assert not os.path.exists(file_path)
 
@@ -132,6 +155,91 @@ class TestIngestDocument:
 
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", side_effect=Exception("corrupt pdf")):
-            ingest_document.apply(args=[doc_id, file_path])
+            ingest_document.apply(args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID])
 
         assert not os.path.exists(file_path)
+
+    def test_tmp_file_kept_when_retrying(self):
+        doc_id = str(uuid.uuid4())
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+        mock_db, _ = self._mock_db(doc_id)
+        file_path = self._tmp_pdf()
+
+        try:
+            # A bare Retry (no signature) stops apply() from running the retry
+            # eagerly, so only the first attempt (retries=0 < max_retries) runs.
+            with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+                 patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+                 patch("app.tasks.ingestion.openai.OpenAI", self._failing_openai()), \
+                 patch.object(ingest_document, "retry", side_effect=Retry("retrying", None)) as mock_retry:
+                result = ingest_document.apply(args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID])
+
+            mock_retry.assert_called_once()
+            assert result.state == "RETRY"
+            assert os.path.exists(file_path)
+        finally:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+
+    def test_tmp_file_deleted_on_final_retry(self):
+        doc_id = str(uuid.uuid4())
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+        mock_db, mock_doc = self._mock_db(doc_id)
+        file_path = self._tmp_pdf()
+
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+             patch("app.tasks.ingestion.openai.OpenAI", self._failing_openai()):
+            ingest_document.apply(
+                args=[doc_id, file_path, _FILE_TYPE, _CONVERSATION_ID],
+                retries=ingest_document.max_retries,
+            )
+
+        assert mock_doc.status == DocumentStatus.failed
+        assert not os.path.exists(file_path)
+
+    def test_embedding_batch_size_setting(self, monkeypatch):
+        # Plan S1-6 (X11): 450 chunks in batches of EMBEDDING_BATCH_SIZE=80 -> 6 calls.
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 80)
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = self._mock_db(doc_id)
+        chunks = [{"chunk_index": i, "content": f"chunk {i}", "page_numbers": [0]} for i in range(450)]
+        client = MagicMock()
+        client.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+            data=[MagicMock(embedding=[0.1] * 1536) for _ in input]
+        )
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+             patch("app.tasks.ingestion._build_chunks", return_value=chunks), \
+             patch("app.tasks.ingestion.time.sleep"), \
+             patch("app.tasks.ingestion.openai.OpenAI", return_value=client):
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
+
+        sizes = [len(call.kwargs["input"]) for call in client.embeddings.create.call_args_list]
+        assert sizes == [80, 80, 80, 80, 80, 50]
+        assert mock_doc.status == DocumentStatus.ready and mock_doc.chunk_count == 450
+
+    @pytest.mark.parametrize("doc_ticker, chunk_ticker", [
+        (" aapl ", "AAPL"), ("MSFT", "MSFT"), ("", None), ("   ", None), (None, None),
+    ])
+    def test_ingestion_writes_filter_columns(self, doc_ticker, chunk_ticker):
+        # Req 70 / plan A32: every chunk copies the stripped, upper-cased ticker (empty or
+        # whitespace-only -> None) and the document's doc_type as form_type.
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = self._mock_db(doc_id)
+        mock_doc.ticker = doc_ticker
+        mock_doc.doc_type = DocumentType.filing_10q
+        page_text = "The quick brown fox jumps over the lazy dog. " * 7
+
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
+             patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)):
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID])
+
+        chunks = mock_db.add_all.call_args.args[0]
+        assert chunks and mock_doc.status == DocumentStatus.ready
+        assert {(c.ticker, c.form_type) for c in chunks} == {(chunk_ticker, DocumentType.filing_10q)}

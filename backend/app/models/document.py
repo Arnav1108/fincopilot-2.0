@@ -68,6 +68,10 @@ class Document(Base):
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
+    # Req 69: declared here so create_all test schemas match migration 0012.
+    __table_args__ = (
+        sa.Index("ix_document_chunks_conv_ticker_form", "conversation_id", "ticker", "form_type"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     document_id: Mapped[uuid.UUID] = mapped_column(
@@ -96,6 +100,12 @@ class DocumentChunk(Base):
     )
     embedding: Mapped[Optional[list]] = mapped_column(Vector(1536), nullable=True)
     chunk_metadata: Mapped[Optional[dict]] = mapped_column("metadata", JSONB, nullable=True)
+    # Copies of Document.ticker / Document.doc_type for SQL-side filters (reqs 65, 69, 70).
+    ticker: Mapped[Optional[str]] = mapped_column(sa.Text, nullable=True)
+    form_type: Mapped[Optional[DocumentType]] = mapped_column(
+        sa.Enum(DocumentType, name="document_type", create_type=False, values_callable=lambda x: [e.value for e in x]),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
 
     document: Mapped["Document"] = relationship("Document", back_populates="chunks")

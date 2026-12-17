@@ -335,7 +335,7 @@ SNAPSHOT_KEYS = {
     # req 74
     "timestamp_utc", "git_sha", "git_dirty", "python_version", "langsmith_version",
     # req 75
-    "HYBRID_SEARCH_ALPHA", "RERANK_ENABLED", "ROUTER_MODEL", "PLANNER_MODEL",
+    "HYBRID_SEARCH_ALPHA", "ROUTER_MODEL", "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL", "SYNTHESIZER_MODEL", "embedding_model", "smoke",
     # req 76
     "hnsw_ef_search", "pgvector_version", "document_count", "chunk_count",
@@ -345,6 +345,12 @@ SNAPSHOT_KEYS = {
     "golden_sha256", "golden_question_count", "manifest_sha256", "corpus_sha256",
     # plan A4
     "runner", "cli_args",
+    # spec req 81 (S3)
+    "retrieval_version", "FUSION", "FTS_MODE", "linear_pool_multiplier", "dense_k", "fts_k", "rrf_k",
+    "hnsw_ef_search_applied", "hnsw_iterative_scan", "fts_stoplist_sha256",
+    # spec req 81 (S5)
+    "RERANK_PROVIDER", "RERANK_MODEL", "RERANK_CANDIDATES", "RERANK_MAX", "RERANK_MIN", "RERANK_FLOOR",
+    "RERANK_TIMEOUT_S", "rerank_instruction_sha256", "rerank_supports_instruction",
 }
 
 
@@ -381,7 +387,13 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert snap["smoke"] is True
     assert snap["embedding_model"] == "text-embedding-3-small"
     assert snap["HYBRID_SEARCH_ALPHA"] == settings.HYBRID_SEARCH_ALPHA
-    assert snap["RERANK_ENABLED"] == settings.RERANK_ENABLED
+    assert "RERANK_ENABLED" not in snap  # spec req 90
+    assert (snap["RERANK_PROVIDER"], snap["RERANK_MODEL"], snap["RERANK_FLOOR"]) == ("passthrough", "", None)
+    assert (snap["RERANK_CANDIDATES"], snap["RERANK_MAX"], snap["RERANK_MIN"], snap["RERANK_TIMEOUT_S"]) == (50, 10, 3, 1.5)
+    from app.services.rerankers import RERANK_INSTRUCTION_SHA256
+
+    assert snap["rerank_instruction_sha256"] == RERANK_INSTRUCTION_SHA256
+    assert snap["rerank_supports_instruction"] is False
     assert snap["document_count"] == 2
     assert snap["chunk_count"] == 6
     assert snap["golden_question_count"] == 3
@@ -391,7 +403,13 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert isinstance(snap["git_dirty"], (bool, type(None)))
     assert snap["langsmith_version"] == "0.16.8"
     assert snap["pgvector_version"] and not str(snap["pgvector_version"]).startswith("error")
-    assert snap["hnsw_ef_search"] is not None
+    assert snap["hnsw_ef_search"] == "40"  # the session default: the prelude ran in a rolled-back savepoint
+    assert (snap["retrieval_version"], snap["FUSION"], snap["FTS_MODE"]) == ("v2", "linear", "and")
+    assert (snap["linear_pool_multiplier"], snap["dense_k"], snap["fts_k"], snap["rrf_k"]) == (3, 100, 100, 60)
+    assert snap["hnsw_ef_search_applied"] == 100 and snap["hnsw_iterative_scan"] == "strict_order"
+    from app.services.fts_terms import STOPLIST_SHA256
+
+    assert snap["fts_stoplist_sha256"] == STOPLIST_SHA256  # plan A4: filled in S4-2
     assert snap["cli_args"]["golden"] == golden_path.as_posix()
     # The whole snapshot is JSON-serialisable.
     json.dumps(snap)
@@ -403,21 +421,34 @@ async def test_config_snapshot_explain(db, test_user, tmp_path, secret_settings)
         db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
     )
     explain = snap["explain"]
-    assert set(explain) == {"top_k_5", "top_k_50", "uses_hnsw"}
-    # Plain EXPLAIN text of a LIMIT query (the LIMIT values are covered by
-    # test_vector_statement_mirrors_retrieval_limit).
-    assert explain["top_k_5"].startswith("Limit") and explain["top_k_50"].startswith("Limit")
-    assert "ANALYZE" not in explain["top_k_5"] and "actual time" not in explain["top_k_5"]
+    assert set(explain) == {"dense_leg", "uses_hnsw"}  # plan A9
+    # Plain EXPLAIN text of a LIMIT query (the LIMIT is covered by
+    # test_dense_leg_statement_is_retrievals).
+    assert explain["dense_leg"].startswith("Limit")
+    assert "ANALYZE" not in explain["dense_leg"] and "actual time" not in explain["dense_leg"]
     # The test schema comes from create_all, so the HNSW index does not exist (F22).
     assert explain["uses_hnsw"] is False
     # The 1536-float literal is not stored.
-    assert "0.0,0.0,0.0" not in explain["top_k_5"]
+    assert "0.0,0.0,0.0" not in explain["dense_leg"]
 
 
-def test_vector_statement_mirrors_retrieval_limit():
-    stmt = common.vector_statement(uuid.uuid4(), uuid.uuid4(), 5)
-    assert stmt._limit_clause.value == 15
-    assert common.vector_statement(uuid.uuid4(), uuid.uuid4(), 50)._limit_clause.value == 150
+def test_dense_leg_statement_is_retrievals(monkeypatch):
+    from sqlalchemy.dialects import postgresql
+
+    from app.services import retrieval
+
+    # Req 47: Phase 0's _RERANK_CANDIDATE_MULTIPLIER is now LINEAR_POOL_MULTIPLIER.
+    assert retrieval.LINEAR_POOL_MULTIPLIER == 3 and not hasattr(retrieval, "_RERANK_CANDIDATE_MULTIPLIER")
+    assert not hasattr(common, "vector_statement")
+    user_id, conversation_id = uuid.uuid4(), uuid.uuid4()
+    # Req 80: the same builder as retrieval.py; plan A9: the top_k=10 call's leg.
+    ours = common.dense_leg_statement(user_id, conversation_id)
+    theirs = retrieval.dense_leg_statement(user_id, conversation_id, common._EXPLAIN_QUERY_VECTOR, limit=30)
+    dialect = postgresql.dialect()
+    assert str(ours.compile(dialect=dialect)) == str(theirs.compile(dialect=dialect))
+    assert ours._limit_clause.value == 30 and common.ef_search_applied() == 100
+    monkeypatch.setattr(settings, "FUSION", "rrf")
+    assert common.dense_leg_statement(user_id, conversation_id)._limit_clause.value == retrieval.DENSE_K == 100
 
 
 async def test_config_snapshot_answers_tool_fields(db, test_user, tmp_path, secret_settings):
@@ -504,3 +535,31 @@ def test_recorded_settings_cover_every_step():
             key = f"{step.upper()}_{name}"
             assert key in common.RECORDED_SETTINGS and hasattr(settings, key)
     assert "EVALUATOR_MODEL" not in common.RECORDED_SETTINGS
+
+
+async def test_config_snapshot_embedding_settings(db, test_user, tmp_path, monkeypatch, secret_settings):
+    # Plan S1-6 / A22: the model id is the setting; only the base URL's host is recorded.
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL_ID", "openai/text-embedding-3-small")
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://user:pw@models.example.ai/inference?tok=1")
+    monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 80)
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert snap["embedding_model"] == "openai/text-embedding-3-small"
+    assert snap["embedding_base_url_host"] == "models.example.ai"
+    assert snap["EMBEDDING_BATCH_SIZE"] == 80
+    text = json.dumps(snap)
+    assert "inference" not in text and "user:pw" not in text and "tok=1" not in text
+    assert "EMBEDDING_API_KEY" in common.SECRET_SETTINGS
+    assert secret_settings["EMBEDDING_API_KEY"] not in text
+
+
+@pytest.mark.parametrize("url, host", [
+    ("", "api.openai.com"),
+    ("https://models.example.ai/inference", "models.example.ai"),
+    ("http://127.0.0.1:8080/v1", "127.0.0.1"),
+    ("models.example.ai/inference", "models.example.ai"),
+])
+def test_embedding_base_url_host(url, host):
+    assert common.embedding_base_url_host(url) == host

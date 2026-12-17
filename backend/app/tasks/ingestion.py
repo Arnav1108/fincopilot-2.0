@@ -236,6 +236,9 @@ def ingest_document(
 
     start_time = time.monotonic()
     db = _SessionLocal()
+    # The uploaded temp file is deleted on every exit (success, non-retryable
+    # failure, final retry) except when a retry is scheduled, which re-reads it.
+    should_delete = True
 
     try:
         # 1. Fetch document and set processing
@@ -267,15 +270,15 @@ def ingest_document(
         chunk_dicts = _build_chunks(full_text, pages)
         log.info("chunking_complete", chunk_count=len(chunk_dicts))
 
-        # 5. Embed chunks in batches of 500 to stay within OpenAI token limits
-        BATCH_SIZE = 200
+        # 5. Embed chunks in batches (EMBEDDING_BATCH_SIZE) to stay within token limits
+        BATCH_SIZE = settings.EMBEDDING_BATCH_SIZE
         all_embeddings = []
-        client = openai.OpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.OpenAI(**settings.embedding_client_kwargs())
         try:
             for i in range(0, len(chunk_dicts), BATCH_SIZE):
                 batch = chunk_dicts[i:i + BATCH_SIZE]
                 response = client.embeddings.create(
-                    model="text-embedding-3-small",
+                    model=settings.EMBEDDING_MODEL_ID,
                     input=[c["content"] for c in batch],
                 )
                 all_embeddings.extend([e.embedding for e in response.data])
@@ -299,6 +302,8 @@ def ingest_document(
 
         # 6. Build DocumentChunk objects
         conv_uuid = uuid.UUID(conversation_id)
+        # Req 70 / plan A32: stripped and upper-cased; empty or whitespace-only -> None.
+        chunk_ticker = (doc.ticker or "").strip().upper() or None
         chunks = [
             DocumentChunk(
                 document_id=doc.id,
@@ -307,6 +312,8 @@ def ingest_document(
                 chunk_index=c["chunk_index"],
                 content=c["content"],
                 embedding=all_embeddings[i],
+                ticker=chunk_ticker,
+                form_type=doc.doc_type,
                 chunk_metadata={
                     "page_numbers": c["page_numbers"],
                     "chunk_index": c["chunk_index"],
@@ -336,6 +343,7 @@ def ingest_document(
         )
 
     except Retry:
+        should_delete = False
         raise
 
     except Exception as exc:
@@ -354,6 +362,10 @@ def ingest_document(
 
     finally:
         db.close()
-        # Only delete the temp file if we're not going to retry
-        if os.path.exists(file_path) and self.request.retries >= self.max_retries:
-            os.remove(file_path)
+        if should_delete:
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warning("temp_file_cleanup_failed", file_path=file_path, error=str(exc))

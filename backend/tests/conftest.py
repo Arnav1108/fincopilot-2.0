@@ -1,4 +1,15 @@
+# Offline test suite (D12, req 91e). Set before any `app` import so settings
+# never pick up real keys from .env (env vars beat .env in pydantic-settings).
+import os
+
+os.environ["OPENAI_API_KEY"] = "sk-dummy-offline"
+os.environ["VOYAGE_API_KEY"] = "dummy-voyage"
+os.environ["COHERE_API_KEY"] = "dummy-cohere"
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+
 import asyncio
+import ipaddress
+import socket
 import sys
 import uuid
 
@@ -36,10 +47,130 @@ _engine = create_async_engine(TEST_DATABASE_URL, echo=False, poolclass=NullPool)
 _TestSession = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
 
 
+# ── Outbound network guard (D12, req 91e) ──────────────────────────────────
+# Allows loopback (127.0.0.0/8, ::1, "localhost") and AF_UNIX only. Anything
+# else raises RuntimeError("network access blocked in tests (D12): <host>") (req 91e). Wraps every
+# connect and resolve path, including asyncio's and Windows Proactor's ConnectEx,
+# which bypasses socket.socket.connect.
+
+def _host_allowed(host) -> bool:
+    if host is None:
+        return True
+    if isinstance(host, (bytes, bytearray)):
+        host = host.decode("ascii", "replace")
+    host = str(host).strip().lower()
+    if host in ("", "localhost"):
+        return True
+    host = host.removeprefix("[").removesuffix("]").split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_address(address, family=None) -> None:
+    if family is not None and family == getattr(socket, "AF_UNIX", None):
+        return
+    if isinstance(address, (str, bytes)):  # AF_UNIX path
+        return
+    host = address[0] if isinstance(address, tuple) and address else address
+    if not _host_allowed(host):
+        raise RuntimeError(f"network access blocked in tests (D12): {host}")
+
+
+def _install_network_guard():
+    """Patch the connect/resolve paths; return a function that restores them."""
+    from asyncio import base_events, proactor_events, selector_events
+
+    _absent = object()
+    saved: list[tuple[object, str, object]] = []
+
+    def patch_attr(owner, name, value):
+        # vars(): an inherited attribute (socket.socket.connect lives on
+        # _socket.socket) is restored by deleting the override, not copying it in.
+        saved.append((owner, name, vars(owner).get(name, _absent)))
+        setattr(owner, name, value)
+
+    orig_connect = socket.socket.connect
+    orig_connect_ex = socket.socket.connect_ex
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_create_connection = base_events.BaseEventLoop.create_connection
+
+    def connect(self, address):
+        _check_address(address, self.family)
+        return orig_connect(self, address)
+
+    def connect_ex(self, address):
+        _check_address(address, self.family)
+        return orig_connect_ex(self, address)
+
+    def getaddrinfo(host, *args, **kwargs):
+        if not _host_allowed(host):
+            raise RuntimeError(f"network access blocked in tests (D12): {host}")
+        return orig_getaddrinfo(host, *args, **kwargs)
+
+    async def create_connection(self, protocol_factory, host=None, port=None, *args, **kwargs):
+        if not _host_allowed(host):
+            raise RuntimeError(f"network access blocked in tests (D12): {host}")
+        return await orig_create_connection(self, protocol_factory, host, port, *args, **kwargs)
+
+    def wrap_sock_connect(cls):
+        orig = cls.__dict__.get("sock_connect")
+        if orig is None:
+            return
+
+        async def sock_connect(self, sock, address):
+            _check_address(address, getattr(sock, "family", None))
+            return await orig(self, sock, address)
+
+        patch_attr(cls, "sock_connect", sock_connect)
+
+    patch_attr(socket.socket, "connect", connect)
+    patch_attr(socket.socket, "connect_ex", connect_ex)
+    # loop.getaddrinfo looks up socket.getaddrinfo at call time, so this also
+    # covers asyncio, anyio, httpx and asyncpg resolution.
+    patch_attr(socket, "getaddrinfo", getaddrinfo)
+    patch_attr(base_events.BaseEventLoop, "create_connection", create_connection)
+    for cls in (
+        base_events.BaseEventLoop,
+        selector_events.BaseSelectorEventLoop,
+        proactor_events.BaseProactorEventLoop,
+    ):
+        wrap_sock_connect(cls)
+
+    if sys.platform == "win32":
+        from asyncio import windows_events
+
+        orig_iocp_connect = windows_events.IocpProactor.connect
+
+        def iocp_connect(self, conn, address):
+            _check_address(address, getattr(conn, "family", None))
+            return orig_iocp_connect(self, conn, address)
+
+        patch_attr(windows_events.IocpProactor, "connect", iocp_connect)
+        wrap_sock_connect(windows_events.ProactorEventLoop)
+
+    def restore():
+        for owner, name, value in reversed(saved):
+            if value is _absent:
+                delattr(owner, name)
+            else:
+                setattr(owner, name, value)
+
+    return restore
+
+
+@pytest.fixture(scope="session", autouse=True)
+def network_guard():
+    restore = _install_network_guard()
+    yield
+    restore()
+
+
 # ── Session-level table setup ──────────────────────────────────────────────
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
-async def setup_test_db():
+async def setup_test_db(network_guard):
     await ensure_test_database(TEST_DATABASE_NAME)
     async with _engine.begin() as conn:
         await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))

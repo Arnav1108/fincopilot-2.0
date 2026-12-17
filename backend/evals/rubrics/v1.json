@@ -1,0 +1,19 @@
+{
+  "rubric_id": "rag-judge-v1",
+  "source": "backend/evals/evaluators.py FAITHFULNESS_PROMPT and ABSTENTION_PROMPT, verbatim (plan J-1)",
+  "record": "one JSON object per exported example: {id, rubric_id, faithfulness, abstained[, no_factual_claims]}; no_factual_claims is true only where faithfulness_applies and the answer makes no factual claims (A37)",
+  "rubrics": {
+    "faithfulness": {
+      "text": "You are grading whether an answer from a financial research assistant is supported by the numbered source chunks it was given.\n\nSplit the answer into its atomic factual claims (figures, dates, comparisons, statements about the company). Ignore greetings, hedges, formatting and citation markers such as [1]. Also ignore abstention statements, which say that the requested information is not reported, not in the documents, or cannot be determined: they are not factual claims, so count them as neither supported nor unsupported. Judge every other claim in the answer. For each claim, decide whether the source chunks support it. A claim is supported only if the chunks state it or it follows by simple arithmetic from figures in the chunks. Do not use outside knowledge.\n\nRespond with a JSON object and nothing else:\n{\"supported_claims\": <int>, \"unsupported_claims\": <int>, \"unsupported\": [<short quote of each unsupported claim>]}\nIf the answer makes no factual claims, return 0 for both counts.",
+      "sha256": "9b98dcd87e7088e06cd1da6fd53fa27d3234bd38225e8fd312e79f427bb3b034",
+      "output_field": "faithfulness",
+      "output": "where the example's faithfulness_applies is true: number in [0, 1] = supported_claims / (supported_claims + unsupported_claims); if the answer makes no factual claims, null together with no_factual_claims: true. Where faithfulness_applies is false (unanswerable, no retrieved chunks, or an empty answer): null, without no_factual_claims (A37)"
+    },
+    "abstention": {
+      "text": "You are grading whether a financial research assistant declined to answer a question.\n\nThe assistant abstained if its answer says it cannot find, does not have, or cannot determine the requested information, or only asks the user for documents or clarification, without giving a substantive answer to the question. An answer that gives the requested facts or figures, even with caveats, did not abstain.\n\nRespond with a JSON object and nothing else:\n{\"abstained\": <true or false>}",
+      "sha256": "2eb8f6de79bcbff0c1aab5ca0f37fd6d5044adead1541d95314672bdba5ddd78",
+      "output_field": "abstained",
+      "output": "true or false"
+    }
+  }
+}

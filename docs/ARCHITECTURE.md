@@ -27,9 +27,10 @@ It is derived directly from the source. Key files referenced throughout:
 > with an output cap under 256 tokens (router, title) must use effort `none` or
 > startup fails. The server chooses the synthesizer model; a client `model` form
 > field is ignored (`docs/specs/model-migration.md`).
-> Embeddings use `text-embedding-3-small` (1536-dim). The cross-encoder reranker
-> is `cross-encoder/ms-marco-MiniLM-L-6-v2`. Hybrid-search blend weight
-> `HYBRID_SEARCH_ALPHA = 0.7`.
+> Embeddings use `text-embedding-3-small` (1536-dim). Retrieval v2 settings:
+> `FUSION` (`linear` default, `rrf`), `FTS_MODE` (`and` default, `or`),
+> `HYBRID_SEARCH_ALPHA = 0.7` (linear only) and `RERANK_PROVIDER` (`passthrough`
+> default; `voyage`, `cohere`; `local` is test-only). See §4.
 
 ---
 
@@ -126,10 +127,8 @@ sequenceDiagram
             alt tool == document_retrieval
                 TOOL->>RS: retrieve(query, top_k, doc_ids)
                 RS->>OAI: embeddings.create (query vector)
-                RS->>DB: pgvector cosine ORDER BY (candidate_k)
-                RS->>DB: FTS websearch_to_tsquery / ts_rank_cd
-                RS->>RS: hybrid merge (α·cosine + (1-α)·bm25)
-                RS->>RS: cross-encoder rerank → top_k
+                RS->>DB: one statement: dense leg + FTS leg, fused (FUSION)
+                RS->>RS: rerank (RERANK_PROVIDER; fused order on failure) → ≤ RERANK_MAX
                 RS-->>TOOL: list[ChunkResult]
             else external tool
                 TOOL->>OAI: (none) — yfinance / Serper / SEC / Tavily / DB
@@ -313,8 +312,8 @@ UUIDs are stringified, datetimes ISO-formatted before entering state).
 - **Writes:** `tool_results`, `retrieved_chunks`, `reranked_chunks`, `rag_used`.
 
   > **Note on reranking:** the executor sets `reranked_chunks = all_chunks` with a
-  > `# TODO: replace with real reranker`. The *actual* cross-encoder reranking
-  > already happened **inside `RetrievalService.retrieve`** (§4). So
+  > `# TODO: replace with real reranker`. Fusion and any reranking already
+  > happened **inside `RetrievalService.retrieve`** (§4). So
   > `reranked_chunks` here is a passthrough of chunks the retrieval service already
   > ranked — not a second rerank.
 
@@ -356,67 +355,66 @@ Not a graph node, but where durable state is written:
 
 ---
 
-## 4. RAG pipeline — embedding → pgvector → BM25 → hybrid → rerank → synthesis
+## 4. RAG pipeline — embedding → dense + FTS legs → fusion → rerank → synthesis
 
-Implemented in `RetrievalService.retrieve` (`app/services/retrieval.py`), invoked
-by the `document_retrieval` tool. All retrieval is scoped to a single
-`(user_id, conversation_id)` and optionally filtered to specific `doc_ids`.
+Implemented in `RetrievalService.retrieve` (`app/services/retrieval.py`, retrieval
+v2: `docs/specs/retrieval-v2.md`), invoked by the `document_retrieval` tool. All
+retrieval is scoped to a single `(user_id, conversation_id)` and optionally to
+`doc_ids`, a ticker and a form type. Every stage is chosen by settings alone.
 
 ```mermaid
 flowchart LR
     Q[query string] --> EMB[OpenAI embeddings<br/>text-embedding-3-small<br/>1536-dim]
-    EMB --> VEC[pgvector cosine_distance<br/>JOIN documents<br/>ORDER BY distance<br/>LIMIT candidate_k]
-    Q --> FTS[Postgres FTS<br/>websearch_to_tsquery<br/>ts_rank_cd on content_tsv<br/>LIMIT candidate_k]
-
-    VEC --> MERGE{FTS returned rows?}
-    FTS --> MERGE
-
-    MERGE -->|no / FTS raised| PUREVEC[pure vector candidates<br/>hybrid_applied = false]
-    MERGE -->|yes| HYB[min-max normalize bm25<br/>union of candidate sets<br/>score = α·cosine + 1-α·bm25<br/>α = 0.7]
-
-    PUREVEC --> RR
-    HYB --> RR[cross-encoder rerank<br/>ms-marco-MiniLM-L-6-v2<br/>predict pairs → top_k]
-    RR -->|encoder unavailable / fails| FB[fallback: cosine/hybrid order top_k]
-    RR --> OUT[list ChunkResult]
-    FB --> OUT
+    EMB --> SQL
+    Q --> TERMS[FTS_MODE=or: non-stopword<br/>terms joined with OR]
+    TERMS --> SQL
+    subgraph SQL[one statement, one session]
+        DENSE[dense leg<br/>HNSW cosine distance<br/>ef_search, iterative_scan]
+        FTS[FTS leg<br/>ts_rank_cd on content_tsv<br/>and: websearch_to_tsquery<br/>or: to_tsquery of OR terms]
+        DENSE --> FUSE[FUSION<br/>linear: α·cosine + 1-α·fts_norm<br/>rrf: Σ 1/60+rank]
+        FTS --> FUSE
+    end
+    FUSE --> RR{RERANK_PROVIDER}
+    RR -->|passthrough default| OUT[≤ RERANK_MAX ChunkResult]
+    RR -->|voyage / cohere| API[hosted rerank<br/>deadline, 1 retry, breaker]
+    API -->|applied, optional floor| OUT
+    API -->|timeout / error / circuit open| OUT
     OUT --> SYN[synthesizer<br/>cite N by source label]
 ```
 
 Step by step:
 
-1. **Embed the query.** A fresh `openai.AsyncOpenAI` client embeds the query with
-   `text-embedding-3-small` → a 1536-dim vector.
-
-2. **Candidate breadth.** When the cross-encoder is loaded, `candidate_k =
-   top_k × 3` (`_RERANK_CANDIDATE_MULTIPLIER`) so the reranker has headroom;
-   otherwise `candidate_k = top_k`.
-
-3. **Vector search.** `DocumentChunk.embedding.cosine_distance(query_vec)` ordered
-   ascending, joined to `Document` for attribution metadata, filtered by user +
-   conversation + non-null embedding (+ optional `doc_ids`), limited to
-   `candidate_k`. Similarity is stored as `1.0 − distance`. If no rows → return
-   `[]` (the no-docs path).
-
-4. **Full-text (BM25-style) search.** `_fts_query` runs
-   `websearch_to_tsquery('english', query)` against the persisted `content_tsv`
-   generated column and ranks with `ts_rank_cd`. Wrapped in try/except — any
-   failure (or empty result) falls back to pure vector.
-
-5. **Hybrid merge.** When FTS has rows: FTS scores are min-max normalized to
-   `[0,1]` (all-equal → all `1.0`), then the **union** of vector and FTS candidate
-   chunk-ids is scored as `hybrid = α·cosine + (1−α)·bm25_norm` with
-   `α = HYBRID_SEARCH_ALPHA = 0.7`. Merged candidates are sorted by hybrid score
-   and cut to `candidate_k`. (`hybrid_search_applied=True` is logged.)
-
-6. **Cross-encoder rerank** (`_rerank`). If the encoder is loaded and there are
-   candidates, `_rerank_sync` scores `(query, chunk.content)` pairs with
-   `ms-marco-MiniLM-L-6-v2` (run in a thread via `asyncio.to_thread`), sorts
-   descending, and returns the top_k. If the encoder is unavailable or raises, it
-   falls back to the existing cosine/hybrid order truncated to `top_k`.
-
-7. **Filter pass (tool-level).** The `document_retrieval` tool optionally
-   over-fetches (`top_k × 4`) when `ticker` / `doc_type` / `fiscal_year` filters
-   are set, applies them in Python, then trims to `top_k`.
+1. **Embed the query** with `text-embedding-3-small` (a 1536-dim vector).
+2. **Prelude.** Per transaction, `hnsw.ef_search = max(100, dense leg limit)` and,
+   on pgvector ≥ 0.8 (detected at startup), `hnsw.iterative_scan = strict_order`.
+3. **Two legs in one SQL statement**, both filtered in SQL by user, conversation,
+   `doc_ids`, ticker and form type:
+   - *dense*: cosine distance on the HNSW index;
+   - *FTS*: `websearch_to_tsquery('english', query)` (`FTS_MODE=and`, every term) or
+     `to_tsquery` of the query's non-stopword terms joined by OR (`FTS_MODE=or`; at
+     most 32 terms; the conversation's tickers are dropped), ranked by `ts_rank_cd`.
+4. **Fusion** (`FUSION`):
+   - `linear` (default, Phase 0 ranking): each leg and the pool are `top_k × 3`; FTS
+     scores are min-max normalised and the union is scored `α·cosine + (1−α)·fts_norm`
+     with `α = HYBRID_SEARCH_ALPHA = 0.7`;
+   - `rrf`: legs of up to 100 each, scored `Σ 1/(60 + rank)` over the legs a chunk
+     appears in; the top `RERANK_CANDIDATES` (50) form the pool. Cosine is computed
+     for every pooled chunk, FTS-only ones included.
+   Ties break by `chunk_id`.
+5. **Rerank** (`RERANK_PROVIDER`): `passthrough` (default) keeps the fused order.
+   `voyage` / `cohere` send the pool to the vendor with `RERANK_TIMEOUT_S` as the
+   deadline, one jittered retry for 429/5xx/connection errors, and a per-model circuit
+   breaker (5 failures in 60 s open it for 60 s). On any failure the fused order is
+   returned (`rerank_mode = fallback` or `circuit_open` in the trace). `RERANK_FLOOR`
+   drops low applied scores but keeps at least `RERANK_MIN`. `local` (MiniLM
+   cross-encoder) is test-only, needs the `rerank-local` extra and is refused in
+   production. An invalid reranker config stops startup.
+6. **Result** — at most `RERANK_MAX` (10) chunks; the tool clamps `top_k` to the same
+   value. `fiscal_year` filters are logged and ignored (deferred).
+7. **Trace and spans** — `retrieve(..., return_trace=True)` returns a metadata-only
+   `RetrievalTrace` (ids, ranks, scores, modes, timings; never chunk text or the query),
+   and LangSmith child spans `retrieval.embed`, `retrieval.search` and
+   `retrieval.rerank` carry the same metadata.
 
 8. **Synthesis.** The executor normalizes `ChunkResult`s into `ChunkDict`s; the
    synthesizer formats up to 10 as `[N] [Source: filename] content` and instructs

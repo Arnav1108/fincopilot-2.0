@@ -236,6 +236,11 @@ FORBIDDEN_DB_NAMES = frozenset({"fincopilot_test"})
 TEST_DB_NAME_RE = re.compile(r"^fincopilot_test(_[a-z0-9]+)?$")
 SCHEMA_COLUMN = ("document_chunks", "content_tsv")
 SCHEMA_INDEX = "ix_document_chunks_embedding_hnsw"
+# Migration 0012 (retrieval v2 reqs 65-67, plan S2-2): the chunk filter columns and index.
+FILTER_COLUMNS = (("document_chunks", "ticker"), ("document_chunks", "form_type"))
+FILTER_INDEX = "ix_document_chunks_conv_ticker_form"
+REQUIRED_COLUMNS = (SCHEMA_COLUMN, *FILTER_COLUMNS)
+REQUIRED_INDEXES = (SCHEMA_INDEX, FILTER_INDEX)
 
 
 def database_name(url: str) -> str | None:
@@ -260,28 +265,30 @@ def check_environment() -> None:
 
 
 async def schema_problems(db: Any) -> list[str]:
-    """What is missing for the schema to be at head (spec req 21): the ``content_tsv``
-    column and the HNSW index."""
+    """What is missing for the schema to be at head (spec req 21; retrieval v2 plan S2-2):
+    the ``content_tsv``, ``ticker`` and ``form_type`` columns, the HNSW index and the
+    0012 filter index."""
     from sqlalchemy import text
 
     problems: list[str] = []
-    table, column = SCHEMA_COLUMN
-    has_column = (
-        await db.execute(
-            text(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
-                "AND table_name = :t AND column_name = :c"
-            ),
-            {"t": table, "c": column},
-        )
-    ).first()
-    if has_column is None:
-        problems.append(f"column {table}.{column} is missing")
-    has_index = (
-        await db.execute(text("SELECT 1 FROM pg_indexes WHERE indexname = :i"), {"i": SCHEMA_INDEX})
-    ).first()
-    if has_index is None:
-        problems.append(f"index {SCHEMA_INDEX} is missing")
+    for table, column in REQUIRED_COLUMNS:
+        has_column = (
+            await db.execute(
+                text(
+                    "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                    "AND table_name = :t AND column_name = :c"
+                ),
+                {"t": table, "c": column},
+            )
+        ).first()
+        if has_column is None:
+            problems.append(f"column {table}.{column} is missing")
+    for index in REQUIRED_INDEXES:
+        has_index = (
+            await db.execute(text("SELECT 1 FROM pg_indexes WHERE indexname = :i"), {"i": index})
+        ).first()
+        if has_index is None:
+            problems.append(f"index {index} is missing")
     return problems
 
 

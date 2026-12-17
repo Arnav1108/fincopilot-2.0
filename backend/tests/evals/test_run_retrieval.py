@@ -5,6 +5,7 @@ embeddings are mocked as in ``test_retrieval_service.py``: every chunk gets a on
 embedding, and each golden question's query embedding points at its evidence chunks.
 """
 import argparse
+import hashlib
 import json
 import math
 import uuid
@@ -16,6 +17,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.config import settings
 from app.models.conversation import Conversation
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.user import User
@@ -122,6 +124,7 @@ async def corpus(session_factory, tmp_path):
                 db.add(DocumentChunk(
                     document_id=doc.id, user_id=user.id, conversation_id=conv.id,
                     chunk_index=c, content=content, embedding=_one_hot(_slot(d, c)),
+                    ticker=name.split("_")[0], form_type=DocumentType.filing_10k,  # as ingestion writes them
                 ))
             await db.commit()
         user_id, conv_id = user.id, conv.id
@@ -199,7 +202,7 @@ async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, sp
     assert code == 0
     out = _only_json(tmp_path)
 
-    assert out["kind"] == "retrieval" and out["schema_version"] == 1 and out["mode"] == "golden"
+    assert out["kind"] == "retrieval" and out["schema_version"] == 5 and out["mode"] == "golden"
     uuid.UUID(out["run_id"])
     assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
     summary = out["summary"]
@@ -257,18 +260,43 @@ async def test_manifest_mismatch_exits_2_before_any_openai_call(
 
 # ── test 9 (k=50 diagnostic pass) ──────────────────────────────────────────
 
-async def test_one_k5_and_one_k50_trace_call_per_answerable_question(
+async def test_one_k5_one_k10_and_one_k50_trace_call_per_answerable_question(
     session_factory, corpus, openai_mock, spy, tmp_path
 ):
+    # Spec req 72: k5 without return_trace (unchanged), k10 and k50 with it.
     await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
-    assert len(spy) == 2 * 3
+    assert len(spy) == 3 * 3
     for question in (g["question"] for g in GOLDEN[:3]):
         calls = [kw for q, kw in spy if q == question]
         k5 = [kw for kw in calls if kw.get("top_k") == 5]
+        k10 = [kw for kw in calls if kw.get("top_k") == 10]
         k50 = [kw for kw in calls if kw.get("top_k") == 50]
-        assert len(k5) == 1 and len(k50) == 1 and len(calls) == 2
+        assert len(k5) == 1 and len(k10) == 1 and len(k50) == 1 and len(calls) == 3
         assert "return_trace" not in k5[0]
+        assert k10[0]["return_trace"] is True and "doc_ids" not in k10[0]
         assert k50[0]["return_trace"] is True and "doc_ids" not in k50[0]
+
+
+async def test_k10_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    out = _only_json(tmp_path)
+    head10 = out["summary"]["headline_k10"]
+    assert set(head10) == {"hit", "mrr", "ndcg", "evidence_coverage"}
+    assert head10["hit"] == 1.0 and head10["ndcg"] == 1.0
+    for section in out["by_category"].values():
+        assert set(section["headline_k10"]) == set(head10)
+
+    q1 = {q["id"]: q for q in out["questions"]}["q001"]["k10"]
+    assert set(q1) == {"first_ranks", "hit", "mrr", "ndcg", "evidence_coverage", "returned", "timings_ms"}
+    assert q1["first_ranks"] == [1] and q1["hit"] == 1 and q1["mrr"] == 1.0
+    assert len(q1["returned"]) == 10
+    assert set(q1["returned"][0]) == {"chunk_id", "document_id", "score", "relevant_to"}
+    # Spec req 95: retrieval latency is total - embed from this call's trace.
+    assert {"embed", "total"} <= set(q1["timings_ms"])
+    assert q1["timings_ms"]["total"] >= q1["timings_ms"]["embed"] >= 0
+    printed = capsys.readouterr().out
+    assert "ndcg@10" in printed
+    assert printed.index("ndcg@10") > printed.index("doc_matched_hit@5")  # after the @5 lines (req 74)
 
 
 async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
@@ -282,7 +310,7 @@ async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_pat
     assert diag["pool_recall"] == 1.0 and diag["vector_stage_coverage"] == 1.0
     assert diag["merged_stage_coverage"] == 1.0
     assert 0.0 <= diag["fts_stage_coverage"] <= 1.0
-    # 30 chunks < candidate_k 150, so a short vector stage is not ANN truncation.
+    # 30 chunks < dense_k 150, so a short dense leg is not ANN truncation.
     assert diag["ann_truncated_count"] == 0
     assert set(out["by_category"]["narrative"]["diagnostic_k50"]) == set(diag)
 
@@ -290,23 +318,23 @@ async def test_k50_json_shape(session_factory, corpus, openai_mock, spy, tmp_pat
     assert set(q1) == {"first_ranks", "pool_recall", "stage_coverage", "ann_truncated", "counts"}
     assert q1["first_ranks"] == [1]
     assert set(q1["stage_coverage"]) == {"vector", "fts", "merged"}
-    assert q1["counts"]["vector"] == 30 and q1["counts"]["final"] == 30
+    assert q1["counts"]["vector"] == 30 and q1["counts"]["final"] == 10  # capped at RERANK_MAX (req 30)
     assert q1["counts"]["merged"] >= 30 and set(q1["counts"]) == {"vector", "fts", "merged", "final"}
     assert "(diagnostic)" in capsys.readouterr().out
 
 
-def _trace(vector, fts, merged, candidate_k):
+def _trace(vector, fts, merged, dense_k):
     def cands(ids):
         return [MagicMock(chunk_id=i) for i in ids]
 
-    return MagicMock(vector=cands(vector), fts=cands(fts), merged=cands(merged), candidate_k=candidate_k)
+    return MagicMock(vector=cands(vector), fts=cands(fts), merged=cands(merged), dense_k=dense_k)
 
 
 def test_score_k50_stage_coverage_and_ann_truncation():
     a, b, c, d = (uuid.uuid4() for _ in range(4))
     sets = [{a}, {b}]
     results = [MagicMock(chunk_id=i) for i in (c, a)]
-    trace = _trace(vector=[c, a], fts=[b], merged=[c, a], candidate_k=150)
+    trace = _trace(vector=[c, a], fts=[b], merged=[c, a], dense_k=150)
     scored = run_retrieval.score_k50(results, trace, sets, conversation_chunks=200)
     assert scored["first_ranks"] == [2, None]
     assert scored["pool_recall"] == 0.5
@@ -314,8 +342,22 @@ def test_score_k50_stage_coverage_and_ann_truncation():
     assert scored["ann_truncated"] is True  # 2 vector rows < 150 with 200 chunks available
     assert scored["counts"] == {"vector": 2, "fts": 1, "merged": 2, "final": 2}
     assert run_retrieval.score_k50(results, trace, sets, conversation_chunks=149)["ann_truncated"] is False
-    full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, candidate_k=150)
+    full = _trace(vector=[d] * 150, fts=[], merged=[d] * 150, dense_k=150)
     assert run_retrieval.score_k50(results, full, sets, conversation_chunks=500)["ann_truncated"] is False
+
+
+def test_score_k50_pool_comes_from_first_50_of_merged():
+    # Req 79: pool_recall and merged coverage read trace.merged[:50], not the final list.
+    a, b = uuid.uuid4(), uuid.uuid4()
+    filler = [uuid.uuid4() for _ in range(50)]
+    sets = [{a}, {b}]
+    results = [MagicMock(chunk_id=i) for i in filler]  # final list holds neither
+    trace = _trace(vector=filler, fts=[], merged=[a, *filler[:49], b], dense_k=150)
+    scored = run_retrieval.score_k50(results, trace, sets, conversation_chunks=60)
+    assert scored["first_ranks"] == [None, None]
+    assert scored["pool_recall"] == 0.5  # a is at pool rank 1; b is at 51, outside the first 50
+    assert scored["stage_coverage"]["merged"] == 0.5
+    assert scored["counts"]["merged"] == 50 and scored["ann_truncated"] is False
 
 
 # ── test 10a and req 49 (Markdown, --smoke) ───────────────────────────────
@@ -362,7 +404,7 @@ async def test_markdown_sections_in_order(session_factory, corpus, openai_mock, 
     md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
     headings = [line for line in md.splitlines() if line.startswith("## ")]
     assert headings == [
-        "## Config", "## Headline (top_k=5)", "## By category (top_k=5)",
+        "## Config", "## Headline (top_k=5)", "## Headline (top_k=10)", "## By category (top_k=5)",
         "## Diagnostics (top_k=50, diagnostic)", "## Questions with hit@5 = 0",
     ]
     assert "any_hit@5 (diagnostic)" in md and "doc_matched_hit@5 (diagnostic)" in md
@@ -371,6 +413,38 @@ async def test_markdown_sections_in_order(session_factory, corpus, openai_mock, 
     assert "| q003 | narrative | What supply chain risks does Nvidia describe? |" in miss_section
     assert "q001" not in miss_section
     assert not any(quote in md for quote in QUOTES.values())
+
+
+# ── --offline (spec reqs 91c, 91d) ─────────────────────────────────────────
+
+async def test_offline_run_uses_fake_embed_and_creates_no_openai_client(
+    session_factory, corpus, spy, tmp_path, capsys
+):
+    from app.services import retrieval
+
+    original = retrieval._embed_query
+    with patch("app.services.retrieval.openai.AsyncOpenAI",
+               side_effect=AssertionError("no openai client in offline mode")) as ctor:
+        code = await run_retrieval.run(_args(corpus, tmp_path, offline=True), session_factory=session_factory)
+    assert code == 0
+    ctor.assert_not_called()
+    assert retrieval._embed_query is original  # restored after the run
+    out = _only_json(tmp_path)
+    assert out["config"]["offline"] is True
+    assert len(spy) == 3 * 3
+    assert run_retrieval.OFFLINE_NOTICE in capsys.readouterr().out
+    assert run_retrieval.OFFLINE_NOTICE == "offline: fake embeddings and reranker; metrics are not meaningful"
+
+
+async def test_online_run_records_offline_false(session_factory, corpus, openai_mock, spy, tmp_path, capsys):
+    await run_retrieval.run(_args(corpus, tmp_path), session_factory=session_factory)
+    assert _only_json(tmp_path)["config"]["offline"] is False
+    assert "offline:" not in capsys.readouterr().out
+
+
+def test_offline_flag_parses():
+    assert run_retrieval.parse_args(["--offline"]).offline is True
+    assert run_retrieval.parse_args([]).offline is False
 
 
 def test_missing_golden_exits_2(tmp_path):
@@ -591,3 +665,232 @@ async def test_replay_unknown_question_or_unreadable_file_exits_2(session_factor
         with pytest.raises(SystemExit) as exc:
             await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
         assert exc.value.code == 2
+
+
+# ── --embed-cache (plan S1-7, tests X12) ───────────────────────────────────
+
+@pytest.fixture
+def embed_spy(monkeypatch):
+    """Counts calls that reach the real retrieval._embed_query (OpenAI itself is mocked)."""
+    from app.services import retrieval
+
+    calls: list[str] = []
+    original = retrieval._embed_query
+
+    async def counting(query):
+        calls.append(query)
+        return await original(query)
+
+    monkeypatch.setattr(retrieval, "_embed_query", counting)
+    return calls
+
+
+def _cache_args(corpus, tmp_path, cache, **overrides):
+    return _args(corpus, tmp_path, embed_cache=cache, **overrides)
+
+
+def _write_cache(path, **header_overrides):
+    header = {"version": 1, "embedding_model_id": settings.EMBEDDING_MODEL_ID,
+              "base_url_host": "api.openai.com", "dims": DIMS, **header_overrides}
+    dims = header["dims"]
+    path.write_text(json.dumps({"header": header, "entries": {"0" * 64: [0.0] * dims}}), encoding="utf-8")
+
+
+async def test_embed_cache_cold_then_full_hit(session_factory, corpus, openai_mock, spy, embed_spy, tmp_path):
+    cache = tmp_path / "embed-cache.json"
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory) == 0
+    questions = sorted(g["question"] for g in GOLDEN[:3])
+    assert sorted(embed_spy) == questions  # one call per unique question
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    assert set(data["entries"]) == {hashlib.sha256(q.encode()).hexdigest() for q in questions}
+    cold = _only_json(tmp_path)["config"]["embed_cache"]
+    assert cold == {"path": cache.as_posix(), "hits": 6, "misses": 3, "source_host": "api.openai.com"}
+
+    for f in (tmp_path / "results").glob("retrieval-*"):
+        f.unlink()
+    embed_spy.clear()
+    spy.clear()
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory) == 0
+    assert embed_spy == []  # a full-hit run makes no embedding call
+    warm = _only_json(tmp_path)["config"]["embed_cache"]
+    assert warm["misses"] == 0 and warm["hits"] == len(spy) == 9
+
+
+@pytest.mark.parametrize("header, raw", [
+    ({"embedding_model_id": "other-model"}, None),
+    ({"base_url_host": "models.example.ai"}, None),
+    ({"dims": 3}, None),
+    (None, "{not json"),
+    (None, json.dumps({"header": {"version": 1}, "entries": {}})),
+])
+async def test_embed_cache_mismatch_or_corrupt_exits_2_before_any_call(
+    session_factory, corpus, openai_mock, spy, embed_spy, tmp_path, header, raw
+):
+    cache = tmp_path / "embed-cache.json"
+    if raw is None:
+        _write_cache(cache, **header)
+    else:
+        cache.write_text(raw, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory)
+    assert exc.value.code == 2
+    assert embed_spy == [] and spy == []
+    openai_mock.assert_not_called()
+
+
+async def test_embed_cache_with_offline_exits_2(session_factory, corpus, spy, tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(_cache_args(corpus, tmp_path, tmp_path / "c.json", offline=True),
+                                session_factory=session_factory)
+    assert exc.value.code == 2 and spy == []
+
+
+async def test_embed_cache_in_replay_mode(
+    session_factory, corpus, openai_mock, spy, embed_spy, replay_vectors, tmp_path
+):
+    cache = tmp_path / "embed-cache.json"
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [_rq(APPLE_Q)]},
+        {"id": "q002", "retrieval_queries": [_rq(APPLE_Q), _rq(MSFT_Q)]},
+    ])
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache, replay=replay),
+                                   session_factory=session_factory) == 0
+    assert sorted(embed_spy) == sorted([APPLE_Q, MSFT_Q])
+    assert _only_json(tmp_path)["config"]["embed_cache"]["hits"] == 1
+    for f in (tmp_path / "results").glob("retrieval-*"):
+        f.unlink()
+    embed_spy.clear()
+    assert await run_retrieval.run(_cache_args(corpus, tmp_path, cache, replay=replay),
+                                   session_factory=session_factory) == 0
+    assert embed_spy == []
+
+
+async def test_embed_cache_file_holds_no_question_text_or_key(
+    session_factory, corpus, openai_mock, spy, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "embedding-key-sentinel-123")
+    cache = tmp_path / "embed-cache.json"
+    await run_retrieval.run(_cache_args(corpus, tmp_path, cache), session_factory=session_factory)
+    text = cache.read_text(encoding="utf-8")
+    assert not any(g["question"] in text for g in GOLDEN)
+    assert "embedding-key-sentinel-123" not in text and settings.OPENAI_API_KEY not in text
+
+
+def test_embed_cache_flag_parses():
+    assert run_retrieval.parse_args(["--embed-cache", "evals/results/embed-cache.json"]).embed_cache == Path(
+        "evals/results/embed-cache.json")
+    assert run_retrieval.parse_args([]).embed_cache is None
+
+
+async def test_replay_passes_captured_ticker_and_doc_type_not_fiscal_year(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
+):
+    # Spec req 84: filters normalised as the tool does (reqs 56-57); fiscal_year ignored.
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [
+            _rq(APPLE_Q, ticker=" aapl ", doc_type="annual", fiscal_year=2024),
+            _rq(APPLE_Q, ticker="MSFT", doc_type="8-K"),
+            _rq(APPLE_Q),
+        ]},
+    ])
+    code = await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory)
+    assert code == 0
+    kwargs = [kw for _, kw in spy]
+    assert kwargs[0]["ticker"] == "AAPL" and kwargs[0]["form_type"] == DocumentType.filing_10k
+    assert kwargs[1]["ticker"] == "MSFT" and "form_type" not in kwargs[1]
+    assert "ticker" not in kwargs[2] and "form_type" not in kwargs[2]
+    assert not any("fiscal_year" in kw for kw in kwargs)
+    pairs = {q["id"]: q for q in _only_json(tmp_path)["questions"]}["q001"]["queries"]
+    assert [p["filters_applied"] for p in pairs] == [
+        {"ticker": "AAPL", "form_type": "10-K"}, {"ticker": "MSFT", "form_type": None},
+        {"ticker": None, "form_type": None},
+    ]
+    assert pairs[0]["k5"]["hit"] == 1 and pairs[1]["k5"]["hit"] == 0  # the MSFT filter excludes the AAPL quote
+
+
+def test_written_output_redacts_key_shaped_error_text(tmp_path, monkeypatch):
+    # Spec req 82: a vendor key inside any stored error text never reaches the file.
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "pa-SENTINEL-voyage-key-123")
+    monkeypatch.setattr(settings, "COHERE_API_KEY", "co-SENTINEL-cohere-key-456")
+    path = tmp_path / "out.json"
+    run_retrieval.write_json(path, {"questions": [
+        {"id": "q1", "error": "RerankHTTPError: 401 for key pa-SENTINEL-voyage-key-123"},
+        {"id": "q2", "rerank": {"error": "co-SENTINEL-cohere-key-456 rejected"}},
+    ]})
+    text = path.read_text(encoding="utf-8")
+    assert "SENTINEL" not in text and text.count("<redacted>") == 2
+
+
+# ── S7-1: --include-unanswerable (spec reqs 85, 86, 88) ────────────────────
+
+@pytest.fixture
+def overlap_reranker(monkeypatch):
+    """Voyage rerank-3 through the fake 'overlap' transport, so rerank scores exist."""
+    from app.services import retrieval
+    from app.services.rerankers.client import reset_breakers
+    from evals.fakes import fake_rerank_transport
+
+    for name, value in (("RERANK_PROVIDER", "voyage"), ("RERANK_MODEL", "rerank-3"),
+                        ("VOYAGE_API_KEY", "dummy-voyage")):
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(retrieval, "_rerank_transport", fake_rerank_transport("overlap"))
+    reset_breakers()
+    yield
+    reset_breakers()
+
+
+async def test_include_unanswerable_adds_the_diagnostic_and_k10_rerank_scores(
+    session_factory, corpus, openai_mock, spy, tmp_path, overlap_reranker
+):
+    code = await run_retrieval.run(_args(corpus, tmp_path, include_unanswerable=True), session_factory=session_factory)
+    assert code == 0
+    out = _only_json(tmp_path)
+    assert out["schema_version"] == 5 and out["include_unanswerable"] is True
+    # One call per unanswerable question, top_k=RERANK_MAX with a trace (req 85).
+    assert [kw for q, kw in spy if q == GOLDEN[3]["question"]] == [
+        {"top_k": settings.RERANK_MAX, "return_trace": True, "_positional": ()}]
+    (entry,) = out["unanswerable_diagnostic"]
+    assert (entry["id"], entry["category"], entry["rerank_mode"], entry["error"]) == (
+        "q004", GOLDEN[3]["category"], "applied", None)
+    assert entry["final_count"] == len(entry["rerank_scores"]) == settings.RERANK_MAX
+    top1 = max(s["score"] for s in entry["rerank_scores"])
+    assert out["summary"]["unanswerable_top1_score_mean"] == pytest.approx(top1)
+    assert out["skipped_unanswerable"] == {"count": 1, "ids": ["q004"]}
+    for q in out["questions"]:  # req 86
+        k10 = q["k10"]
+        assert k10["rerank_mode"] == "applied" and len(k10["rerank_scores"]) == 10
+        relevant = {r["chunk_id"] for r in k10["returned"] if r["relevant_to"]}
+        expected = max((s["score"] for s in k10["rerank_scores"] if s["chunk_id"] in relevant), default=None)
+        assert k10["best_relevant_rerank_score"] == expected
+    assert GOLDEN[3]["question"] not in json.dumps(out)  # ids and scores only
+    md = next((tmp_path / "results").glob("retrieval-*.md")).read_text(encoding="utf-8")
+    assert "## Unanswerable diagnostic" in md
+
+
+async def test_include_unanswerable_leaves_the_headline_sections_unchanged(
+    session_factory, corpus, openai_mock, spy, tmp_path, overlap_reranker
+):
+    await run_retrieval.run(_args(corpus, tmp_path / "off"), session_factory=session_factory)
+    await run_retrieval.run(_args(corpus, tmp_path / "on", include_unanswerable=True), session_factory=session_factory)
+    off, on = _only_json(tmp_path / "off"), _only_json(tmp_path / "on")
+    for key in ("headline_k5", "headline_k10", "diagnostic_k50", "n_answerable", "n_errors", "complete"):
+        assert on["summary"][key] == off["summary"][key]
+    assert on["by_category"] == off["by_category"]
+    assert on["skipped_unanswerable"] == off["skipped_unanswerable"]
+    assert off["include_unanswerable"] is False and "unanswerable_diagnostic" not in off
+    assert "unanswerable_top1_score_mean" not in off["summary"]
+    assert all("rerank_scores" not in q["k10"] for q in off["questions"])
+
+
+async def test_include_unanswerable_with_replay_exits_2(session_factory, corpus, spy, tmp_path):
+    args = _args(corpus, tmp_path, include_unanswerable=True, replay=tmp_path / "answers.json")
+    with pytest.raises(SystemExit) as exc:
+        await run_retrieval.run(args, session_factory=session_factory)
+    assert exc.value.code == 2 and spy == []
+
+
+def test_include_unanswerable_flag_parses():
+    assert run_retrieval.parse_args([]).include_unanswerable is False
+    assert run_retrieval.parse_args(["--include-unanswerable"]).include_unanswerable is True

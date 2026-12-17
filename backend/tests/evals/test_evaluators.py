@@ -137,6 +137,43 @@ def test_count_non_matches():
     assert figure_match("In 2025 headcount grew.", [_fig(2_025_000, "count")], True) == 0
 
 
+# ── Precision guard for implicit scales (plan amendment A25, tests X9) ─────
+
+@pytest.mark.parametrize("text,sig", [("1,653", 4), ("4.7", 2), ("4,000", 4), ("0.05", 1), ("4", 1), ("$391,035", 6)])
+def test_extract_significant_digits(text, sig):
+    (num,) = extract_numbers(text)
+    assert num.sig_digits == sig
+
+
+def test_extract_parenthetical_scale_word():
+    (num,) = extract_numbers("Production averaged 4.7 (millions of oil-equivalent barrels daily)")
+    assert num.has_scale_word and num.value == pytest.approx(4.7e6)
+    (num,) = extract_numbers("Total net sales: $391,035 (in millions)")
+    assert num.has_scale_word and num.value == pytest.approx(391_035e6)
+    (num,) = extract_numbers("Margin was 4% (millions of users)")  # a percentage is never scaled
+    assert num.percent and not num.has_scale_word and num.value == pytest.approx(4)
+    (num,) = extract_numbers("4.7 (m)")  # abbreviations in parentheses are not scale words
+    assert not num.has_scale_word
+
+
+def test_low_precision_bare_number_gets_no_implicit_scale():
+    # Before A25 the x1e6 candidate accepted 3.5M-4.5M for "4".
+    assert figure_match("There were 4 of them.", [_fig(4_000_000, "count")], True) == 0
+    assert figure_match("There were 4 of them.", [_fig(4_000_000, "usd")], True) == 0
+    assert figure_match("There were 4 of them.", [_fig(4, "count")], True) == 1
+    assert figure_match("There were 4 million of them.", [_fig(4_000_000, "count")], True) == 1
+
+
+def test_dollar_sign_makes_low_precision_number_eligible():
+    assert figure_match("Revenue was $4.7 in the billions table.", [_fig(4_700_000_000, "usd")], True) == 1
+    assert figure_match("Revenue was $4 in the billions table.", [_fig(4_000_000_000, "usd")], True) == 1
+
+
+def test_percent_is_never_implicitly_scaled():
+    assert figure_match("Growth was 4%.", [_fig(4.0, "pct")], True) == 1
+    assert figure_match("Growth was 4%.", [_fig(4_000, "count")], True) == 0
+
+
 def test_tolerance_uses_shown_decimals():
     # 0.5 * 10^-1 * 1e9 = 5e7 dominates 0.005 * |v| for small v.
     assert figure_match("about $1.2 billion", [_fig(1_249_000_000, "usd")], True) == 1

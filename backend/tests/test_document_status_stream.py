@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import redis
+from app.models.conversation import Conversation
 from app.models.document import Document, DocumentStatus, DocumentType
 from app.models.user import User
 
@@ -119,7 +120,7 @@ class TestPublishStatus:
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)), \
              patch("app.tasks.ingestion._redis_client") as mock_redis:
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", "pdf", str(uuid.uuid4())])
 
         calls = mock_redis.publish.call_args_list
         processing_calls = [c for c in calls if json.loads(c.args[1]).get("status") == "processing"]
@@ -139,7 +140,7 @@ class TestPublishStatus:
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader(page_text)), \
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)), \
              patch("app.tasks.ingestion._redis_client") as mock_redis:
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", "pdf", str(uuid.uuid4())])
 
         calls = mock_redis.publish.call_args_list
         ready_calls = [c for c in calls if json.loads(c.args[1]).get("status") == "ready"]
@@ -158,7 +159,7 @@ class TestPublishStatus:
         with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
              patch("app.tasks.ingestion.pypdf.PdfReader", return_value=self._mock_reader("")), \
              patch("app.tasks.ingestion._redis_client") as mock_redis:
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", "pdf", str(uuid.uuid4())])
 
         calls = mock_redis.publish.call_args_list
         failed_calls = [c for c in calls if json.loads(c.args[1]).get("status") == "failed"]
@@ -178,7 +179,7 @@ class TestPublishStatus:
              patch("app.tasks.ingestion.openai.OpenAI", self._mock_openai([0.1] * 1536)), \
              patch("app.tasks.ingestion._redis_client") as mock_redis:
             mock_redis.publish.side_effect = redis.ConnectionError("refused")
-            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf"])
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", "pdf", str(uuid.uuid4())])
 
         assert mock_doc.status == DocumentStatus.ready
 
@@ -194,8 +195,14 @@ class TestStreamDocumentStatus:
         chunk_count: int | None = None,
         error_message: str | None = None,
     ) -> Document:
+        # documents.conversation_id is a NOT NULL FK to conversations.id.
+        conv = Conversation(user_id=user.id)
+        db.add(conv)
+        await db.commit()
+        await db.refresh(conv)
         doc = Document(
             user_id=user.id,
+            conversation_id=conv.id,
             filename="test.pdf",
             doc_type=DocumentType.other,
             status=status,

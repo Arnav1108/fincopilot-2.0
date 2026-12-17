@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +56,18 @@ def fail(message: str, code: int = EXIT_CONFIG) -> NoReturn:
     """Print ``message`` to stderr and exit with ``code``."""
     print(f"error: {message}", file=sys.stderr)
     sys.exit(code)
+
+
+def check_rerank_config() -> None:
+    """Spec req 25: after ``bootstrap()``, exit 2 with the message on an invalid
+    reranker config."""
+    from app.config import settings
+    from app.services.rerankers import RerankConfigError, validate_rerank_config
+
+    try:
+        validate_rerank_config(settings)
+    except RerankConfigError as exc:
+        fail(str(exc))
 
 
 def bootstrap(*, ls_project: str | None = None, no_trace: bool = False) -> None:
@@ -172,13 +185,31 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
 
 # ── Config snapshot (spec reqs 74-79) ──────────────────────────────────────
 
-EMBEDDING_MODEL = "text-embedding-3-small"  # hard-coded in retrieval.py and ingestion.py
+DEFAULT_EMBEDDING_HOST = "api.openai.com"
+
+
+def embedding_base_url_host(base_url: str) -> str:
+    """The host of ``EMBEDDING_BASE_URL`` only, never the full URL (it could carry a
+    path or credentials); the SDK default host when it is empty (plan S1-6)."""
+    if not base_url:
+        return DEFAULT_EMBEDDING_HOST
+    parts = urlsplit(base_url if "//" in base_url else f"//{base_url}")
+    return parts.hostname or DEFAULT_EMBEDDING_HOST
+
 REDACTED = "<redacted>"
 
 # Settings recorded verbatim (spec req 75).
 RECORDED_SETTINGS = (
     "HYBRID_SEARCH_ALPHA",
-    "RERANK_ENABLED",
+    "FUSION",  # spec req 81 (S3)
+    "FTS_MODE",
+    # spec req 81 (S5); RERANK_MODEL is recorded resolved, in config_snapshot
+    "RERANK_PROVIDER",
+    "RERANK_CANDIDATES",
+    "RERANK_MAX",
+    "RERANK_MIN",
+    "RERANK_FLOOR",
+    "RERANK_TIMEOUT_S",
     "ROUTER_MODEL",
     "PLANNER_MODEL",
     "TOOL_SELECTOR_MODEL",
@@ -208,13 +239,17 @@ SECRET_SETTINGS = (
     "TAVILY_API_KEY",
     "BRAVE_SEARCH_API_KEY",
     "SERPER_API_KEY",
+    "EMBEDDING_API_KEY",
+    "VOYAGE_API_KEY",  # spec req 82 (S5)
+    "COHERE_API_KEY",
 )
 
 HNSW_INDEX_NAMES = ("ix_document_chunks_embedding_hnsw", "ix_document_chunks_embedding")
 
-# Constant unit query vector for the EXPLAIN statements (spec req 77).
+# Constant unit query vector for the EXPLAIN statement (spec reqs 77, 80).
 _EXPLAIN_QUERY_VECTOR = [1.0] + [0.0] * 1535
-_EXPLAIN_LIMITS = {"top_k_5": 5, "top_k_50": 50}
+# Plan A9: the dense leg of run_retrieval's top_k=10 call is the one explained.
+_EXPLAIN_TOP_K = 10
 # The 1536-float literal is replaced in the stored plan text; it carries no information.
 _VECTOR_LITERAL_RE = re.compile(r"'\[[-0-9.,e ]{100,}\]'")
 
@@ -300,38 +335,50 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def vector_statement(user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int):
-    """The vector-stage statement of ``retrieval.py:110-126``, rebuilt for EXPLAIN.
+def dense_leg_limit(top_k: int = _EXPLAIN_TOP_K) -> int:
+    """The dense leg's LIMIT for a ``top_k`` call under the current ``FUSION``."""
+    from app.config import settings
+    from app.services.retrieval import DENSE_K, LINEAR_POOL_MULTIPLIER
 
-    Same select list, join, filters (no ``doc_ids``), order and ``LIMIT top_k * 3``,
-    with the constant unit query vector. Keep in sync with ``RetrievalService.retrieve``.
-    """
-    from sqlalchemy import select
+    return top_k * LINEAR_POOL_MULTIPLIER if settings.FUSION == "linear" else DENSE_K
 
-    from app.models.document import Document, DocumentChunk
-    from app.services.retrieval import _RERANK_CANDIDATE_MULTIPLIER
 
-    distance_expr = DocumentChunk.embedding.cosine_distance(_EXPLAIN_QUERY_VECTOR).label("distance")
-    conditions = [
-        DocumentChunk.user_id == user_id,
-        DocumentChunk.conversation_id == conversation_id,
-        DocumentChunk.embedding.is_not(None),
-    ]
-    return (
-        select(DocumentChunk, Document, distance_expr)
-        .join(Document, DocumentChunk.document_id == Document.id)
-        .where(*conditions)
-        .order_by(distance_expr)
-        .limit(top_k * _RERANK_CANDIDATE_MULTIPLIER)
+def dense_leg_statement(user_id: uuid.UUID, conversation_id: uuid.UUID):
+    """``retrieval.dense_leg_statement`` itself (spec req 80: one source), with the
+    constant unit query vector and the limit of the top_k=10 call (plan A9)."""
+    from app.services import retrieval
+
+    return retrieval.dense_leg_statement(
+        user_id, conversation_id, _EXPLAIN_QUERY_VECTOR, limit=dense_leg_limit()
     )
 
 
-async def _explain(db: "AsyncSession", user_id: uuid.UUID, conversation_id: uuid.UUID, top_k: int) -> str:
-    stmt = vector_statement(user_id, conversation_id, top_k)
+def ef_search_applied() -> int:
+    """The ``hnsw.ef_search`` the prelude applies for the explained call (spec req 28)."""
+    from app.services.retrieval import HNSW_EF_SEARCH
+
+    return max(HNSW_EF_SEARCH, dense_leg_limit())
+
+
+async def _explain(db: "AsyncSession", user_id: uuid.UUID, conversation_id: uuid.UUID) -> str:
+    """EXPLAIN (never ANALYZE) the dense leg after the prelude's ``set_config`` calls,
+    in a savepoint that is rolled back, so the session keeps its own settings."""
+    from app.services import retrieval
+
+    iterative = await retrieval._iterative_scan_available(db)
     conn = await db.connection()
-    sql = str(stmt.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
-    result = await conn.exec_driver_sql("EXPLAIN " + sql)
-    plan = "\n".join(str(row[0]) for row in result.all())
+    sql = str(dense_leg_statement(user_id, conversation_id).compile(
+        dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+    ))
+    savepoint = await db.begin_nested()
+    try:
+        await db.execute(retrieval._prelude_statement(
+            user_id, conversation_id, ef_search=ef_search_applied(), iterative_scan=iterative
+        ))
+        result = await conn.exec_driver_sql("EXPLAIN " + sql)
+        plan = "\n".join(str(row[0]) for row in result.all())
+    finally:
+        await savepoint.rollback()
     return _VECTOR_LITERAL_RE.sub("'<unit query vector>'", plan)
 
 
@@ -383,26 +430,50 @@ async def config_snapshot(
         "langsmith_version": _package_version("langsmith"),
     }
     snapshot.update({name: getattr(settings, name) for name in RECORDED_SETTINGS})
-    snapshot["embedding_model"] = EMBEDDING_MODEL
+    snapshot["embedding_model"] = settings.EMBEDDING_MODEL_ID
+    snapshot["embedding_base_url_host"] = embedding_base_url_host(settings.EMBEDDING_BASE_URL)
+    snapshot["EMBEDDING_BATCH_SIZE"] = settings.EMBEDDING_BATCH_SIZE
     for key in ("model", "judge_model"):
         if key in args:
             snapshot[key] = args[key]
     snapshot["smoke"] = bool(args.get("smoke", False))
+    snapshot["offline"] = bool(args.get("offline", False))  # spec reqs 81 (S1), 91d
     if runner == "answers":
         snapshot["live_tools"] = bool(args.get("live_tools", False))
         snapshot["stubbed_tools"] = sorted(args.get("stubbed_tools") or [])
         snapshot["not_registered"] = sorted(args.get("not_registered") or [])
 
     # EXPLAIN first: it loads the vector library in this session, so the SHOW below
-    # sees pgvector's hnsw.ef_search setting.
+    # sees pgvector's hnsw.ef_search setting (the session default: the prelude's
+    # set_config ran in a rolled-back savepoint).
+    from app.services import retrieval
+
+    dense_leg = await _explain(db, user_id, conversation_id)
     snapshot["explain"] = {
-        key: await _explain(db, user_id, conversation_id, top_k)
-        for key, top_k in _EXPLAIN_LIMITS.items()
+        "dense_leg": dense_leg,
+        "uses_hnsw": any(name in dense_leg for name in HNSW_INDEX_NAMES),
     }
-    snapshot["explain"]["uses_hnsw"] = any(
-        name in snapshot["explain"][key] for key in _EXPLAIN_LIMITS for name in HNSW_INDEX_NAMES
-    )
     snapshot["hnsw_ef_search"] = await _scalar_or_error(db, "SHOW hnsw.ef_search")
+    # Spec req 81 (S3).
+    snapshot["retrieval_version"] = "v2"
+    snapshot["linear_pool_multiplier"] = retrieval.LINEAR_POOL_MULTIPLIER
+    snapshot["dense_k"] = retrieval.DENSE_K
+    snapshot["fts_k"] = retrieval.FTS_K
+    snapshot["rrf_k"] = retrieval.RRF_K
+    snapshot["hnsw_ef_search_applied"] = ef_search_applied()
+    snapshot["hnsw_iterative_scan"] = (
+        "strict_order" if await retrieval._iterative_scan_available(db) else "unavailable"
+    )
+    from app.services.fts_terms import STOPLIST_SHA256
+
+    snapshot["fts_stoplist_sha256"] = STOPLIST_SHA256  # plan A4: null in S3, filled in S4-2
+    # Spec req 81 (S5): the effective model and whether the instruction is sent.
+    from app.services.rerankers import RERANK_INSTRUCTION_SHA256, get_reranker
+    from app.services.rerankers.registry import effective_model
+
+    snapshot["RERANK_MODEL"] = effective_model(settings)
+    snapshot["rerank_instruction_sha256"] = RERANK_INSTRUCTION_SHA256
+    snapshot["rerank_supports_instruction"] = bool(get_reranker(settings).supports_instruction)
     snapshot["pgvector_version"] = await _scalar_or_error(
         db, "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
     )

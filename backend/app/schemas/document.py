@@ -44,6 +44,10 @@ class ChunkResult(BaseModel):
     metadata: dict | None
     document_filename: str | None = None
     document_type: str | None = None
+    # Retrieval v2 (req 61): set with FUSION=rrf / an applied reranker, else None.
+    rrf_rank: int | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
 
 
 class RetrieveDebugResponse(BaseModel):
