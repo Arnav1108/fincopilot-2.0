@@ -85,6 +85,21 @@ class Settings(BaseSettings):
     EMBEDDING_API_KEY: str = ""  # empty: OPENAI_API_KEY
     EMBEDDING_MODEL_ID: str = "text-embedding-3-small"
     EMBEDDING_BATCH_SIZE: int = 200
+    # Ingestion v2 (docs/specs/ingestion-v2.md reqs 4-7, decisions Q1, Q3, Q13; plan
+    # S2-1). Ingestion-time settings; the defaults reproduce today (v1 chunker).
+    CHUNKER: Literal["v1", "v2"] = "v1"
+    CHUNK_TEXT_TARGET_TOKENS: int = 600
+    CHUNK_MAX_TOKENS: int = 800
+    TABLE_MAX_TOKENS: int = 3000
+    EMBEDDING_BATCH_MAX_TOKENS: int = 0  # 0: batch by count only (v1); v2 uses 60,000
+    EMBEDDING_INPUT_MAX_TOKENS: int = 8000  # one v2 embedding input (header + content)
+    RETAIN_UPLOADS: bool = True  # keep raw upload bytes in document_sources (Q1)
+    RETAIN_UPLOADS_MAX_BYTES: int = 50_000_000  # larger uploads are not retained
+    # Query-time (reqs 42-45, decisions Q3, Q4, Q10). Defaults reproduce Phase 1.
+    RERANK_WITH_HEADER: bool = False
+    FISCAL_FILTER: Literal["off", "lenient", "strict"] = "off"
+    RERANK_DOC_MAX_TOKENS: int = 1500  # cl100k tokens per rerank document; 0 = no cap
+    SYNTH_CHUNK_LABEL: Literal["filename", "header"] = "filename"
 
     def embedding_client_kwargs(self) -> dict[str, str]:
         """Constructor kwargs for the embedding ``OpenAI``/``AsyncOpenAI`` client."""
@@ -115,6 +130,29 @@ class Settings(BaseSettings):
                 )
         if problems:
             raise ValueError("; ".join(problems))
+        return self
+
+    @model_validator(mode="after")
+    def check_ingestion_sizes(self):
+        """Plan S2-1: chunk and embedding sizes must be consistent, or settings fail to load."""
+        problems = []
+        for name in ("CHUNK_TEXT_TARGET_TOKENS", "CHUNK_MAX_TOKENS", "TABLE_MAX_TOKENS",
+                     "EMBEDDING_BATCH_MAX_TOKENS", "EMBEDDING_INPUT_MAX_TOKENS",
+                     "RETAIN_UPLOADS_MAX_BYTES", "RERANK_DOC_MAX_TOKENS"):
+            if getattr(self, name) < 0:
+                problems.append(f"{name} must be >= 0")
+        if self.CHUNK_MAX_TOKENS < 100:
+            problems.append("CHUNK_MAX_TOKENS must be >= 100")
+        if self.CHUNK_TEXT_TARGET_TOKENS > self.CHUNK_MAX_TOKENS:
+            problems.append("CHUNK_TEXT_TARGET_TOKENS must be <= CHUNK_MAX_TOKENS")
+        if self.TABLE_MAX_TOKENS < self.CHUNK_MAX_TOKENS:
+            problems.append("TABLE_MAX_TOKENS must be >= CHUNK_MAX_TOKENS")
+        if self.EMBEDDING_INPUT_MAX_TOKENS < self.TABLE_MAX_TOKENS:
+            problems.append(
+                "EMBEDDING_INPUT_MAX_TOKENS must be >= TABLE_MAX_TOKENS (a table chunk plus its header must embed)"
+            )
+        if problems:
+            raise ValueError("invalid ingestion settings: " + "; ".join(problems))
         return self
 
     model_config = {"env_file": ".env", "extra": "ignore"}
