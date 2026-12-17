@@ -314,6 +314,9 @@ def ingest_document(
                 embedding=all_embeddings[i],
                 ticker=chunk_ticker,
                 form_type=doc.doc_type,
+                # 0013 (ingestion v2 req 36): v1 writes its version and type explicitly.
+                chunker_version=1,
+                chunk_type="text",
                 chunk_metadata={
                     "page_numbers": c["page_numbers"],
                     "chunk_index": c["chunk_index"],

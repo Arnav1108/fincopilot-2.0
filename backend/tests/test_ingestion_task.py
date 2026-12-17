@@ -12,6 +12,7 @@ from celery.exceptions import Retry
 
 from app.models.document import DocumentStatus, DocumentType
 from app.tasks.ingestion import _build_chunks, _parse_html, ingest_document
+from tests._sync_db import delete_user, make_document, sync_session_factory
 from tests.fixtures import _record_ingestion_v1 as _record
 
 # ingest_document(document_id, file_path, file_type, conversation_id)
@@ -272,3 +273,62 @@ class TestIngestDocument:
         chunks = mock_db.add_all.call_args.args[0]
         assert chunks and mock_doc.status == DocumentStatus.ready
         assert {(c.ticker, c.form_type) for c in chunks} == {(chunk_ticker, DocumentType.filing_10q)}
+
+
+# ── Integration: real test database (create_all schema), embeddings faked ──────
+
+def _fake_embedding_client() -> MagicMock:
+    client = MagicMock()
+    client.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+        data=[MagicMock(embedding=[0.01] * 1536) for _ in input]
+    )
+    return client
+
+
+def _ingest_real(session_factory, doc_id, conv_id, kind, path, client=None, **kwargs):
+    """Run the task against the test database (never settings.DATABASE_URL)."""
+    client = client or _fake_embedding_client()
+    with patch("app.tasks.ingestion._SessionLocal", session_factory), \
+         patch("app.tasks.ingestion.openai.OpenAI", return_value=client), \
+         patch("app.tasks.ingestion.time.sleep"):
+        ingest_document.apply(args=[str(doc_id), str(path), kind, str(conv_id)], kwargs=kwargs)
+    return client
+
+
+def _stored_chunks(session_factory, doc_id):
+    from sqlalchemy import select
+
+    from app.models.document import DocumentChunk
+
+    with session_factory() as s:
+        return s.execute(
+            select(DocumentChunk).where(DocumentChunk.document_id == doc_id).order_by(DocumentChunk.chunk_index)
+        ).scalars().all()
+
+
+class TestIngestIntegration:
+    def test_ingest_v1_default_writes_defaults(self, tmp_path):
+        # Plan S1-2 (reqs 4, 35, 36): with the defaults, chunks read version 1, type
+        # text, NULL elsewhere; content and count equal the parity fixture.
+        from app.models.document import Document
+
+        expected = json.loads(_record.FIXTURE_PATH.read_text(encoding="utf-8"))["html"]["chunks"]
+        with sync_session_factory() as sf:
+            user_id, conv_id, doc_id = make_document(sf)
+            try:
+                path = tmp_path / "doc.html"
+                path.write_bytes(_record.synthetic_html())
+                _ingest_real(sf, doc_id, conv_id, "html", path)
+                rows = _stored_chunks(sf, doc_id)
+                with sf() as s:
+                    doc = s.get(Document, doc_id)
+                assert doc.status == DocumentStatus.ready and doc.chunk_count == len(expected)
+                assert (doc.chunker_version, doc.fiscal_year, doc.fiscal_period, doc.period_end) == (1, None, None, None)
+                assert [r.content for r in rows] == [c["content"] for c in expected]
+                assert [r.chunk_metadata["page_numbers"] for r in rows] == [c["page_numbers"] for c in expected]
+                assert {
+                    (r.chunker_version, r.chunk_type, r.section, r.fiscal_year, r.fiscal_period, r.context_header)
+                    for r in rows
+                } == {(1, "text", None, None, None, None)}
+            finally:
+                delete_user(sf, user_id)

@@ -239,8 +239,18 @@ SCHEMA_INDEX = "ix_document_chunks_embedding_hnsw"
 # Migration 0012 (retrieval v2 reqs 65-67, plan S2-2): the chunk filter columns and index.
 FILTER_COLUMNS = (("document_chunks", "ticker"), ("document_chunks", "form_type"))
 FILTER_INDEX = "ix_document_chunks_conv_ticker_form"
-REQUIRED_COLUMNS = (SCHEMA_COLUMN, *FILTER_COLUMNS)
-REQUIRED_INDEXES = (SCHEMA_INDEX, FILTER_INDEX)
+# Migration 0013 (ingestion v2 reqs 30-31, 49; plan S1-2): chunker, section, fiscal and
+# header columns, the fiscal index and the retained-upload table.
+CHUNKER_COLUMNS = (
+    *(("document_chunks", c) for c in (
+        "chunker_version", "chunk_type", "section", "fiscal_year", "fiscal_period", "context_header",
+    )),
+    *(("documents", c) for c in ("fiscal_year", "fiscal_period", "period_end", "chunker_version")),
+)
+FISCAL_INDEX = "ix_document_chunks_conv_fiscal"
+REQUIRED_COLUMNS = (SCHEMA_COLUMN, *FILTER_COLUMNS, *CHUNKER_COLUMNS)
+REQUIRED_INDEXES = (SCHEMA_INDEX, FILTER_INDEX, FISCAL_INDEX)
+REQUIRED_TABLES = ("document_sources",)
 
 
 def database_name(url: str) -> str | None:
@@ -265,12 +275,24 @@ def check_environment() -> None:
 
 
 async def schema_problems(db: Any) -> list[str]:
-    """What is missing for the schema to be at head (spec req 21; retrieval v2 plan S2-2):
-    the ``content_tsv``, ``ticker`` and ``form_type`` columns, the HNSW index and the
-    0012 filter index."""
+    """What is missing for the schema to be at head (spec req 21; retrieval v2 plan S2-2;
+    ingestion v2 req 49): the ``content_tsv``, ``ticker`` and ``form_type`` columns, the
+    HNSW index, the 0012 filter index, and the 0013 columns, index and table."""
     from sqlalchemy import text
 
     problems: list[str] = []
+    for table in REQUIRED_TABLES:
+        has_table = (
+            await db.execute(
+                text(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() "
+                    "AND table_name = :t"
+                ),
+                {"t": table},
+            )
+        ).first()
+        if has_table is None:
+            problems.append(f"table {table} is missing")
     for table, column in REQUIRED_COLUMNS:
         has_column = (
             await db.execute(

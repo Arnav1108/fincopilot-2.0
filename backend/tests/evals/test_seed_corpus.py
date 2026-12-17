@@ -415,6 +415,27 @@ async def test_schema_problems_reports_missing_filter_index(db):
         await db.commit()
 
 
+async def test_schema_problems_reports_each_missing_0013_element(db):
+    # Ingestion v2 plan S1-2 (req 49): every 0013 column, the fiscal index and the
+    # document_sources table are required. The DDL runs in one transaction that is
+    # rolled back, so the shared test schema is never left changed.
+    from sqlalchemy import text
+
+    try:
+        await db.execute(text("DROP TABLE document_sources"))
+        await db.execute(text(f"DROP INDEX {seed_corpus.FISCAL_INDEX}"))
+        for table, column in seed_corpus.CHUNKER_COLUMNS:
+            await db.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+        problems = await seed_corpus.schema_problems(db)
+    finally:
+        await db.rollback()
+    expected = {f"column {t}.{c} is missing" for t, c in seed_corpus.CHUNKER_COLUMNS}
+    expected |= {f"index {seed_corpus.FISCAL_INDEX} is missing", "table document_sources is missing"}
+    assert len(seed_corpus.CHUNKER_COLUMNS) == 10
+    assert set(problems) == expected | {f"index {seed_corpus.SCHEMA_INDEX} is missing"}
+    assert await seed_corpus.schema_problems(db) == [f"index {seed_corpus.SCHEMA_INDEX} is missing"]
+
+
 @pytest.mark.parametrize("column, ddl", [
     ("ticker", "ALTER TABLE document_chunks ADD COLUMN ticker text"),
     ("form_type", "ALTER TABLE document_chunks ADD COLUMN form_type document_type"),
