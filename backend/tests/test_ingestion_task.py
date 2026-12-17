@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import uuid
@@ -10,7 +11,8 @@ import tiktoken
 from celery.exceptions import Retry
 
 from app.models.document import DocumentStatus, DocumentType
-from app.tasks.ingestion import _build_chunks, ingest_document
+from app.tasks.ingestion import _build_chunks, _parse_html, ingest_document
+from tests.fixtures import _record_ingestion_v1 as _record
 
 # ingest_document(document_id, file_path, file_type, conversation_id)
 _FILE_TYPE = "pdf"
@@ -54,6 +56,33 @@ class TestChunking:
     def test_short_text_rejected(self):
         # Empty text → 0 tokens → while loop never runs → []
         assert _build_chunks("", [(0, "")]) == []
+
+
+# ── v1 parity (ingestion-v2 plan S0-1, spec req 3) ────────────────────────────
+
+class TestV1Parity:
+    @pytest.mark.parametrize("kind", ["html", "pdf"])
+    def test_v1_output_unchanged(self, kind):
+        # The fixture was recorded on the unmodified v1 code; with default settings
+        # the stored content, page_numbers and embedding batches must stay identical.
+        expected = json.loads(_record.FIXTURE_PATH.read_text(encoding="utf-8"))
+        assert expected["embedding_batch_size"] == _record.EMBEDDING_BATCH_SIZE
+        got = _record.capture_v1(kind)
+        assert got["embedding_inputs_equal_content"] is True
+        assert len(got["chunks"]) == len(expected[kind]["chunks"])
+        assert got["chunks"] == expected[kind]["chunks"]
+        assert got["embedding_batches"] == expected[kind]["embedding_batches"]
+
+    def test_v1_still_duplicates_nested_text(self, tmp_path):
+        # F5 is preserved in v1 (D-P2-1): the marker <p> sits inside four <div>s, and
+        # find_all emits it once for itself and once per ancestor: 5 copies.
+        path = tmp_path / "nested.html"
+        path.write_bytes(_record.synthetic_html())
+        (_, text), = _parse_html(str(path))
+        assert text.count(_record.NESTED_MARKER) == 5
+        fixture = json.loads(_record.FIXTURE_PATH.read_text(encoding="utf-8"))
+        joined = " ".join(c["content"] for c in fixture["html"]["chunks"])
+        assert joined.count(_record.NESTED_MARKER) >= 5
 
 
 # ── Ingestion task unit tests ─────────────────────────────────────────────────
