@@ -20,6 +20,7 @@ from typing import Literal
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
 from app.ingestion.v2.constants import SHORT_BLOCK_MAX_CHARS
+from app.ingestion.v2.facts import FiscalFacts, extract_facts
 
 BLOCK_TAGS = frozenset({
     "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table",
@@ -45,7 +46,7 @@ class Block:
 @dataclass
 class ParsedDocument:
     blocks: list[Block]
-    facts: dict = field(default_factory=dict)
+    facts: FiscalFacts = field(default_factory=FiscalFacts)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -241,8 +242,9 @@ class _Walker:
 
 def parse_html(raw: bytes) -> ParsedDocument:
     soup = BeautifulSoup(decode(raw), "html.parser")
+    facts = extract_facts(soup)  # before drop_hidden: the year/period focus live in ix:header
     drop_hidden(soup)
     root = soup.body or soup
     walker = _Walker()
     walker.walk(root)
-    return ParsedDocument(blocks=walker.blocks)
+    return ParsedDocument(blocks=walker.blocks, facts=facts)
