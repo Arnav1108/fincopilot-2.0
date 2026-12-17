@@ -219,6 +219,25 @@ def _build_chunks(full_text: str, pages: list[tuple[int, str]]) -> list[dict]:
     return chunks
 
 
+# ── Chunker dispatch (ingestion v2 reqs 8, 9; D-P2-6) ─────────────────────────
+
+V2_FILE_TYPES = frozenset({"html", "pdf"})
+
+
+def resolve_chunker_version(requested: int | None) -> int:
+    """The requested chunker version, or the CHUNKER setting when None; 1 or 2 only."""
+    if requested is None:
+        return 2 if settings.CHUNKER == "v2" else 1
+    if type(requested) is not int or requested not in (1, 2):  # rejects bool, float, str
+        raise ValueError(f"chunker_version must be 1 or 2, got {requested!r}")
+    return requested
+
+
+def select_chunker(file_type: str, version: int) -> int:
+    """v2 only for HTML and PDF; DOCX, CSV and TXT always use (and record) v1."""
+    return 2 if version == 2 and file_type.lower() in V2_FILE_TYPES else 1
+
+
 # ── Task ──────────────────────────────────────────────────────────────────────
 
 @celery_app.task(bind=True, max_retries=3, name="app.tasks.ingestion.ingest_document")
@@ -228,6 +247,7 @@ def ingest_document(
     file_path: str,
     file_type: str,
     conversation_id: str,
+    chunker_version: int | None = None,
 ) -> None:
     log = structlog.get_logger(__name__).bind(
         document_id=document_id, file_type=file_type
@@ -241,6 +261,11 @@ def ingest_document(
     should_delete = True
 
     try:
+        # 0. Which chunker (an invalid request fails the document below, like any error)
+        chunker = select_chunker(file_type, resolve_chunker_version(chunker_version))
+        if chunker == 2:
+            raise NotImplementedError("chunker v2 is not wired yet (ingestion-v2 plan S6-3)")
+
         # 1. Fetch document and set processing
         doc = db.get(Document, uuid.UUID(document_id))
         doc.status = DocumentStatus.processing

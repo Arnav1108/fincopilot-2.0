@@ -332,3 +332,90 @@ class TestIngestIntegration:
                 } == {(1, "text", None, None, None, None)}
             finally:
                 delete_user(sf, user_id)
+
+# ── Dispatcher and ChunkerConfig (plan S2-2; reqs 8, 9) ───────────────────────
+
+class TestChunkerDispatch:
+    @pytest.mark.parametrize("file_type, requested, chosen", [
+        ("html", 1, 1), ("html", 2, 2), ("HTML", 2, 2), ("pdf", 1, 1), ("pdf", 2, 2),
+        ("docx", 2, 1), ("csv", 2, 1), ("txt", 2, 1), ("docx", 1, 1), ("txt", 1, 1),
+    ])
+    def test_select_chunker(self, file_type, requested, chosen):
+        from app.tasks.ingestion import select_chunker
+
+        assert select_chunker(file_type, requested) == chosen
+
+    def test_resolve_uses_setting_when_none(self, monkeypatch):
+        from app.config import settings
+        from app.tasks.ingestion import resolve_chunker_version
+
+        assert resolve_chunker_version(None) == 1  # default CHUNKER=v1
+        monkeypatch.setattr(settings, "CHUNKER", "v2")
+        assert resolve_chunker_version(None) == 2
+        assert resolve_chunker_version(1) == 1  # an explicit value beats the setting
+
+    @pytest.mark.parametrize("bad", [0, 3, "2", True, 2.0])
+    def test_resolve_rejects_invalid(self, bad):
+        from app.tasks.ingestion import resolve_chunker_version
+
+        with pytest.raises(ValueError, match="chunker_version must be 1 or 2"):
+            resolve_chunker_version(bad)
+
+    def test_signature_default_unchanged(self):
+        import inspect
+
+        params = inspect.signature(ingest_document.run).parameters
+        assert list(params)[:4] == ["document_id", "file_path", "file_type", "conversation_id"]
+        assert params["chunker_version"].default is None
+
+    def test_invalid_version_fails_document(self):
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = TestIngestDocument._mock_db(doc_id)
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db):
+            ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", "pdf", _CONVERSATION_ID, 7])
+        mock_db.add_all.assert_not_called()
+        assert mock_doc.status == DocumentStatus.failed
+        assert "chunker_version must be 1 or 2" in mock_doc.error_message
+
+    def test_txt_under_v2_uses_v1(self, tmp_path):
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = TestIngestDocument._mock_db(doc_id)
+        path = tmp_path / "notes.txt"
+        path.write_text("The quick brown fox jumps over the lazy dog. " * 20, encoding="utf-8")
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion.openai.OpenAI", TestIngestDocument._mock_openai([0.1] * 1536)):
+            ingest_document.apply(args=[doc_id, str(path), "txt", _CONVERSATION_ID, 2])
+        chunks = mock_db.add_all.call_args.args[0]
+        assert mock_doc.status == DocumentStatus.ready
+        assert {(c.chunker_version, c.chunk_type) for c in chunks} == {(1, "text")}
+
+
+class TestChunkerConfig:
+    def test_from_settings_defaults_equal_constants(self):
+        from app.ingestion.v2 import constants
+        from app.ingestion.v2.config import ChunkerConfig
+
+        cfg = ChunkerConfig.from_settings()
+        assert cfg == ChunkerConfig()
+        assert cfg.as_dict() == {
+            "text_target": constants.TEXT_TARGET_TOKENS, "chunk_max": constants.CHUNK_MAX_TOKENS,
+            "table_max": constants.TABLE_MAX_TOKENS, "embed_input_max": constants.EMBED_INPUT_MAX_TOKENS,
+        }
+        assert (constants.HEADER_FORMAT_VERSION, constants.HEADER_MAX_CHARS, constants.MIN_CHUNK_TOKENS) == (1, 200, 20)
+
+    def test_from_settings_reads_overrides(self, monkeypatch):
+        from app.config import settings
+        from app.ingestion.v2.config import ChunkerConfig
+
+        monkeypatch.setattr(settings, "TABLE_MAX_TOKENS", 2000)
+        assert ChunkerConfig.from_settings().table_max == 2000
+
+    @pytest.mark.parametrize("kwargs", [
+        {"text_target": 900}, {"chunk_max": 50, "text_target": 40}, {"table_max": 700},
+        {"embed_input_max": 2000}, {"text_target": 0},
+    ])
+    def test_invalid_config_rejected(self, kwargs):
+        from app.ingestion.v2.config import ChunkerConfig
+
+        with pytest.raises(ValueError):
+            ChunkerConfig(**kwargs)
