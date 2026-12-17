@@ -19,6 +19,8 @@ from typing import Literal
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
+from app.ingestion.v2.constants import SHORT_BLOCK_MAX_CHARS
+
 BLOCK_TAGS = frozenset({
     "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table",
     "ul", "ol", "dl", "dt", "dd", "blockquote", "section", "article", "center", "pre", "hr",
@@ -81,6 +83,104 @@ def _has_block_descendant(tag: Tag) -> bool:
     return tag.find(BLOCK_TAGS) is not None
 
 
+# ── Tables (reqs 14-17) ────────────────────────────────────────────────────────
+# The serialisation contract keeps golden quotes valid: the table's strings are
+# emitted exactly once, in document order (v1's order), with " | " between cells and
+# "\n" between rows; nothing is added, dropped or reordered, so
+# normalise(serialised) == normalise(table.get_text(" ", strip=True)).
+
+_PREFIX_FILLER = re.compile(r"^[$€£¥(]+$")  # attaches to the following cell
+_SUFFIX_FILLER = re.compile(r"^[%)]+$")  # attaches to the preceding cell ("%", ")", ")%")
+_DIGIT = re.compile(r"\d")
+_HEADING_LIKE = re.compile(r"^\s*(part\s+(i{1,3}|iv)\b|item\s+\d{1,2}[a-c]?\b)", re.IGNORECASE)
+
+
+def _owner(node, table: Tag) -> tuple[Tag | None, Tag | None]:
+    """The outermost row and cell of *table* that contain *node* (nested tables fold into their cell)."""
+    row = cell = None
+    parent = node.parent
+    while parent is not None and parent is not table:
+        if parent.name in ("td", "th"):
+            cell = parent
+        elif parent.name == "tr":
+            row = parent
+        parent = parent.parent
+    return row, cell
+
+
+def table_rows(table: Tag) -> tuple[list[list[str]], list[bool]]:
+    """Rows of cell texts in document order, and per row whether it is a ``<thead>``/all-``<th>`` row.
+
+    Empty cells never appear (they hold no string). A string outside every row (a
+    ``<caption>``, stray text) is a one-cell row of its own, at its position.
+    """
+    rows: list[list[list[str]]] = []
+    flags: list[bool] = []
+    row_pos: dict[int, int] = {}
+    cell_pos: dict[int, dict] = {}
+    for s in table.find_all(string=True):
+        if not _is_text(s) or not s.strip():
+            continue
+        row, cell = _owner(s, table)
+        if row is None:
+            rows.append([[s.strip()]])
+            flags.append(False)
+            continue
+        if id(row) not in row_pos:
+            row_pos[id(row)] = len(rows)
+            cell_pos[id(row)] = {}
+            rows.append([])
+            cells = row.find_all(["td", "th"], recursive=False)
+            flags.append(row.find_parent("thead") is not None or bool(cells) and all(c.name == "th" for c in cells))
+        r = rows[row_pos[id(row)]]
+        key = id(cell) if cell is not None else ("loose", id(s))
+        if key not in cell_pos[id(row)]:
+            cell_pos[id(row)][key] = len(r)
+            r.append([])
+        r[cell_pos[id(row)][key]].append(s.strip())
+    return [[collapse(" ".join(c)) for c in r] for r in rows], flags
+
+
+def is_layout_table(rows: list[list[str]]) -> bool:
+    """Req 17: one row, one non-empty column, or fewer than 4 non-empty cells in total."""
+    return len(rows) <= 1 or all(len(r) <= 1 for r in rows) or sum(len(r) for r in rows) < 4
+
+
+def merge_fillers(cells: list[str]) -> list[str]:
+    """Req 14: a ``$``/``(`` cell joins the next cell, a ``%``/``)`` cell the previous one (order kept)."""
+    out: list[str] = []
+    pending: list[str] = []
+    for c in cells:
+        if _PREFIX_FILLER.match(c):
+            pending.append(c)
+        elif _SUFFIX_FILLER.match(c) and out and not pending:
+            out[-1] = f"{out[-1]} {c}"
+        else:
+            out.append(" ".join([*pending, c]))
+            pending = []
+    if pending:
+        if out:
+            out[-1] = " ".join([out[-1], *pending])
+        else:
+            out.append(" ".join(pending))
+    return out
+
+
+def serialise_rows(rows) -> str:
+    return "\n".join(" | ".join(r) for r in rows)
+
+
+def count_header_rows(rows: list[list[str]], flags: list[bool]) -> int:
+    """Req 15: leading ``<thead>``/``<th>`` rows; else row 0 when it is all non-numeric and row 1 numeric."""
+    n = 0
+    while n < len(flags) and flags[n]:
+        n += 1
+    if n == 0 and len(rows) >= 2:
+        if not any(_DIGIT.search(c) for c in rows[0]) and any(_DIGIT.search(c) for c in rows[1]):
+            n = 1
+    return n
+
+
 class _Walker:
     def __init__(self) -> None:
         self.blocks: list[Block] = []
@@ -92,9 +192,27 @@ class _Walker:
             self.blocks.append(Block(kind="text", text=text, tag=tag, in_table=in_table))
 
     def table_block(self, table: Tag) -> None:
-        text = collapse(" ".join(_strings(table)))
-        if text:
-            self.blocks.append(Block(kind="table", text=text, tag="table"))
+        rows, header_flags = table_rows(table)
+        if not rows:
+            return
+        if is_layout_table(rows):
+            # Req 17: emitted as text, flagged so section detection can tell (req 20).
+            self.text_block([table], tag="table", in_table=True)
+            return
+        merged = tuple(tuple(merge_fillers(r)) for r in rows)
+        self.blocks.append(Block(
+            kind="table", text=serialise_rows(merged), tag="table", rows=merged,
+            header_rows=count_header_rows(rows, header_flags), title=self._title(),
+        ))
+
+    def _title(self) -> str | None:
+        """Req 16: the immediately preceding short text block, unless it looks like a heading."""
+        if not self.blocks:
+            return None
+        prev = self.blocks[-1]
+        if prev.kind != "text" or prev.in_table or len(prev.text) > SHORT_BLOCK_MAX_CHARS:
+            return None
+        return None if _HEADING_LIKE.match(prev.text) else prev.text
 
     def walk(self, node: Tag) -> None:
         run: list = []
