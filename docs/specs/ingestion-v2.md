@@ -437,3 +437,22 @@ Purpose: a more reliable comparison, especially for cross_company (8 questions t
 - **Q15. Labelling rule on non-v1 sets.** If v2 chunking puts two evidence items of one question into one chunk (possible only for questions with two items from one document, none in golden v1), is that a golden-set problem to re-label, or acceptable for a non-v1 manifest (`validate` would exempt the labelling rule there)?
 - **Q16. Comparison tolerance.** With the query cache, runs are close to deterministic (`baseline.md` reports a run-to-run |Δ| of 0.000), so "lowest of 3 above highest of 3" and the range-based category guard reduce to single comparisons with zero tolerance. Fix a tolerance, or use a per-question win/loss table, before any run?
 - **Q13. Embedding limits.** The per-input and per-request limits of the embedding endpoints are recalled, not verified. Who confirms them at S6, and against which endpoint (OpenAI or GitHub Models)?
+
+## Decisions 2026-12-18
+Answers to the open questions. Where a decision changes an earlier requirement, the decision wins and `ingestion-v2-plan.md` "Spec amendments" lists the change.
+- **Q1.** Existing uploads stay at v1. Raw bytes of new uploads are retained from now on (`RETAIN_UPLOADS`, default on, with a size cap), stored as bytea in Postgres for now; object storage is a later hosting decision. Users are never asked to re-upload.
+- **Q2.** Fiscal facts come from inline XBRL only; NULL when absent. Arnav hand-confirms fiscal year and period for the 10 `corpus.json` filings as a deferred task before the final session.
+- **Q3.** The sizes are configurable starting values, not tuned before measurement. `RERANK_DOC_MAX_TOKENS` (default 1500) is added; truncation is logged.
+- **Q4.** Header placement as specified. `SYNTH_CHUNK_LABEL=filename|header` (default `filename`) is added; it is the only agent-side change and sits behind the flag. No third seed by default.
+- **Q5.** PDF tables are text only.
+- **Q6.** On any exception the document is set to `failed` with an error message and the failure is logged. Only retryable errors (429, 5xx, timeouts, connection errors) are re-raised for Celery retry; 400, 401 and 404 fail the document at once. Each path has a test.
+- **Q7.** G-GROW is a separate later step, not in this plan. `v1.jsonl` stays authoritative for adoption.
+- **Q8.** v2 applies to new documents first. Production re-ingestion happens only after the final session shows v2 winning, as a one-off CLI job outside the worker.
+- **Q9.** Closed. The reference is q001 at rank 38 of 50 on the full corpus (`baseline.md`).
+- **Q10.** `lenient`. The planner advertising `fiscal_year` is Phase 3.
+- **Q11.** Keep 0-based `page_numbers`, add 1-based `page`.
+- **Q12.** The default `chunker_version` is 1.
+- **Q13.** Endpoint limits are confirmed at the final session's budget step. Defaults are conservative and configurable.
+- **Q14.** Replace-on-rerun applies to v1 as well, as an unflagged bug fix. v1 chunk content stays byte-identical (parity fixture).
+- **Q15.** Two evidence items in one chunk are acceptable for non-v1 manifests.
+- **Q16.** Adopt v2 if mean nDCG@10 improves by 0.02 or more, per-question wins are at least losses, and no category falls by more than 0.05. The category clause applies only to categories with at least 12 questions (figure_text, figure_table, narrative); the others are reported per question as information only, and p95 latency is printed only. Three runs per arm only where a hosted reranker adds variance; otherwise one.
