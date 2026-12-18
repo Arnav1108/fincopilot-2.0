@@ -5,7 +5,9 @@ reads the cached filings as local files (no database, embedding or network) and 
 per filing: the table invariant (req 14), ``normalise(v2 table) == normalise(v1's
 table.get_text(" ", strip=True))``, on every visible top-level table, and that the
 parser's table blocks are exactly those tables; the hidden content v2 drops (req 12);
-the dei facts (req 18) against ``corpus.json`` and, for fiscal year and period,
+the sections (reqs 19-22: count against the proposed sanity range, keys, duplicate and
+fallback warnings; the range is unverified and reported, not enforced); the dei facts
+(req 18) against ``corpus.json`` and, for fiscal year and period,
 ``fiscal_confirmed.json`` (``{"<document>": {"fiscal_year": 2027, "fiscal_period": "Q1"}}``,
 else "unconfirmed"). ``--golden`` feeds the S5-4 quote check. Exit 1 on an invariant
 failure; 2 on a missing input, a SHA-256 that differs from ``corpus.json`` or a malformed
@@ -23,14 +25,26 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import tiktoken
 from bs4 import BeautifulSoup
 
 from app.ingestion.v2 import html_blocks
 from app.ingestion.v2.facts import FACT_NAMES, extract_facts
+from app.ingestion.v2.sections import detect_sections, find_headings
 from evals.common import EXIT_FAILURE, EXIT_OK, fail
 from evals.metrics import normalise
 
 GOLDEN = Path("evals/golden")
+SECTION_RANGE = {"10-K": (8, 25), "10-Q": (4, 12)}  # proposed, unverified: reported only (plan S4-3)
+
+
+def section_report(blocks, form: str, count_tokens) -> dict[str, Any]:
+    warnings: list[str] = []
+    keys = [s.key for s in detect_sections(blocks, count_tokens=count_tokens, warnings=warnings) if s.key]
+    low, high = SECTION_RANGE.get(form, (0, 10**6))
+    failed = "section_detection_failed" in warnings
+    return {"count": len(keys), "keys": keys, "warnings": warnings, "in_range": low <= len(keys) <= high,
+            "range": f"{low}-{high}", "candidates": [h.text for h in find_headings(blocks)[:5]] if failed else []}
 
 
 def load_corpus(corpus: Path, cache: Path) -> list[tuple[dict[str, Any], Path]]:
@@ -119,9 +133,13 @@ def fact_report(soup: BeautifulSoup, facts, entry: dict[str, Any], confirmed: di
     return absent, unparsable, mismatches, fiscal
 
 
-def check_filing(entry: dict[str, Any], path: Path, confirmed: dict[str, Any] | None) -> dict[str, Any]:
+def check_filing(entry: dict[str, Any], path: Path, confirmed: dict[str, Any] | None,
+                 count_tokens=None) -> dict[str, Any]:
     raw = path.read_bytes()
-    blocks = Counter(b.text for b in html_blocks.parse_html(raw).blocks if b.kind == "table")
+    parsed = html_blocks.parse_html(raw).blocks
+    blocks = Counter(b.text for b in parsed if b.kind == "table")
+    sections = section_report(parsed, entry["form"], count_tokens)
+    del parsed
     soup = BeautifulSoup(html_blocks.decode(raw), "html.parser")
     facts = extract_facts(soup)
     absent, unparsable, mismatches, fiscal = fact_report(soup, facts, entry, confirmed)
@@ -134,9 +152,10 @@ def check_filing(entry: dict[str, Any], path: Path, confirmed: dict[str, Any] | 
     failures = [f"table {t['index']} ({t['rows']} rows): {t['diff']}" for t in tables if not t["ok"]]
     if Counter(data) != blocks:
         failures.append(f"parser table blocks ({sum(blocks.values())}) differ from the checked tables ({len(data)})")
-    return {"document": entry["document"], "facts": facts, "hidden": hidden, "tables": tables,
+    return {"document": entry["document"], "facts": facts, "hidden": hidden, "tables": tables, "sections": sections,
             "failures": failures, "absent": absent, "unparsable": unparsable,
-            "mismatches": mismatches, "fiscal": fiscal}
+            "mismatches": mismatches, "fiscal": fiscal, "section_warnings": sections["warnings"],
+            "out_of_range": [] if sections["in_range"] else [f"{sections['count']} not in {sections['range']}"]}
 
 
 def print_filing(r: dict[str, Any], *, per_table: bool) -> None:
@@ -149,6 +168,13 @@ def print_filing(r: dict[str, Any], *, per_table: bool) -> None:
           f"hidden in tables {h['hidden_in_tables']}")
     print(f"  facts: type={f.document_type} period_end={f.period_end} fiscal_year={f.fiscal_year} "
           f"fiscal_period={f.fiscal_period} symbol={f.trading_symbol}; fiscal {r['fiscal']}")
+    s = r["sections"]
+    print(f"  sections: {s['count']} ({'in' if s['in_range'] else 'OUTSIDE'} proposed range {s['range']}): "
+          f"{', '.join(s['keys']) or '-'}")
+    for w in s["warnings"]:
+        print(f"    warning {w}")
+    if s["candidates"]:
+        print(f"    first heading candidates: {s['candidates']}")
     for x in t if per_table else ():
         print(f"    table {x['index']:>4} rows {x['rows']:>4} {'layout' if x['layout'] else 'data  '} "
               f"{'ok' if x['ok'] else 'FAIL'}")
@@ -170,11 +196,14 @@ def main(argv: list[str] | None = None) -> int:
     filings = load_corpus(args.corpus, args.cache)
     confirmed = load_confirmed(args.confirmed)
     results = []
+    enc = tiktoken.get_encoding("cl100k_base")  # ingestion's counter; read from the local cache
+    count = lambda text: len(enc.encode(text, disallowed_special=()))  # noqa: E731
     for entry, path in filings:
-        results.append(check_filing(entry, path, confirmed.get(entry["document"])))
+        results.append(check_filing(entry, path, confirmed.get(entry["document"]), count))
         print_filing(results[-1], per_table=args.tables)
     for title, key in (("invariant failures", "failures"), ("fact mismatches", "mismatches"),
-                       ("absent dei names", "absent"), ("unparsable dei values", "unparsable")):
+                       ("absent dei names", "absent"), ("unparsable dei values", "unparsable"),
+                       ("section warnings", "section_warnings"), ("sections outside range", "out_of_range")):
         items = [f"{r['document']}: {x}" for r in results for x in r[key]]
         print(f"{title}: {len(items)}")
         for item in items:
