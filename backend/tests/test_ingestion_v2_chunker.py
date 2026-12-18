@@ -1,7 +1,11 @@
 """v2 chunker (ingestion-v2 spec reqs 23-29; plan S5-1, S5-2, S5-3). Pure, offline."""
 from pathlib import Path
 
-from app.ingestion.v2.chunker import DocMeta, chunk_v2, split_block
+import re
+
+from app.ingestion.v2.chunker import (
+    DocMeta, chunk_v2, format_header, header_format_sha256, split_block, split_table,
+)
 from app.ingestion.v2.config import ChunkerConfig
 from app.ingestion.v2.html_blocks import Block, ParsedDocument, parse_html
 from app.ingestion.v2.sections import Section
@@ -80,15 +84,16 @@ def test_tiny_chunks_merge_into_the_previous_chunk_of_the_section():
     drafts = run(blocks, [Section("k", "t", 0, 3)])
     assert len(drafts) == 2 and drafts[1].content.endswith("Short closing note.")
     first_tiny = run([T("Tiny note."), T(para(55, "a"))], [Section("k", "t", 0, 2)])
-    assert [words(d.content) for d in first_tiny] == [57]  # packed together: under the target
+    assert [words(d.content) for d in first_tiny] == [2, 55]  # a first tiny chunk has no previous to join
 
 
 def test_size_counts_the_header():
+    title = " ".join(["Title"] * 25)  # header: EXMP | 10-K | FY2026 | 25 words = 31 words, + "\n"
     blocks = [T(para(20, f"p{i}x")) for i in range(5)]
-    drafts = run(blocks, [Section("k", "t", 0, 5)], header_tokens=30)
-    assert len(drafts) == 5 and all(words(d.content) + 30 + 1 <= 60 for d in drafts)  # target 60 - header - "\n"
-    big = run([T(para(300, "s"))], [Section("k", "t", 0, 1)], header_tokens=30)
-    assert all(words(d.content) + 31 <= 100 for d in big)
+    drafts = run(blocks, [Section("k", title, 0, 5)])
+    assert len(drafts) == 5 and all(words(d.context_header) + 1 + words(d.content) <= 60 for d in drafts)
+    big = run([T(para(300, "s"))], [Section("k", title, 0, 1)])
+    assert all(words(d.context_header) + 1 + words(d.content) <= 100 for d in big)
 
 
 def test_a_table_is_its_own_chunk_and_never_merged_with_text():
@@ -96,3 +101,49 @@ def test_a_table_is_its_own_chunk_and_never_merged_with_text():
     drafts = run([T(para(10, "a")), table, T(para(10, "b"))], [Section("k", "t", 0, 3)])
     assert [(d.chunk_type, d.table_title) for d in drafts] == [("text", None), ("table", "Results"), ("text", None)]
     assert drafts[1].content == table.text
+
+
+# ── S5-2: tables and the header ────────────────────────────────────────────────
+
+def table(n_rows: int, header: bool = True, width: int = 4) -> Block:
+    rows = ([("Line item", "2026", "2025", "2024")] if header else []) + [
+        tuple(f"r{i}c{j}" for j in range(width)) for i in range(n_rows)]
+    return Block(kind="table", text="\n".join(" | ".join(r) for r in rows), rows=tuple(rows),
+                 header_rows=1 if header else 0, title="Results")
+
+
+def test_an_under_cap_table_is_one_chunk_with_a_table_header():
+    drafts = run([table(5)], [Section("part2_item8", "Item 8. Financial Statements", 0, 1)])
+    assert len(drafts) == 1 and drafts[0].table_part is None and drafts[0].content == table(5).text
+    assert drafts[0].context_header == "EXMP | 10-K | FY2026 | Item 8. Financial Statements | Table: Results"
+
+
+def test_an_oversize_table_splits_at_rows_repeating_the_header_rows():
+    big = table(60)  # 7 words a row, 61 rows
+    parsed = ParsedDocument(blocks=[big])
+    drafts = chunk_v2(parsed, META, count_tokens=words, config=CFG, sections=[Section("k", "t", 0, 1)])
+    assert len(drafts) > 1 and "table_split" in parsed.warnings
+    assert [d.table_part for d in drafts] == [f"{i}/{len(drafts)}" for i in range(1, len(drafts) + 1)]
+    assert all(words(d.context_header) + 1 + words(d.content) <= 300 for d in drafts)
+    assert all(d.content.split("\n")[0] == "Line item | 2026 | 2025 | 2024" for d in drafts)
+    body = [line for d in drafts for line in d.content.split("\n")[1:]]
+    assert body == big.text.split("\n")[1:]  # every row once, in order, never cut
+
+
+def test_a_row_above_the_cap_splits_at_cells():
+    wide = table(1, header=False, width=400)
+    warnings: list[str] = []
+    parts = split_table(wide, 100, words, warnings)
+    assert len(parts) > 1 and all(words(p) <= 100 for p in parts) and "table_row_split" in warnings
+    assert " | ".join(parts) == wide.text
+
+
+def test_format_header_cases():
+    assert format_header(META, "Item 1A. Risk Factors") == "EXMP | 10-K | FY2026 | Item 1A. Risk Factors"
+    q = DocMeta("MSFT", "10-Q", 2027, "Q1")
+    assert format_header(q, "Item 2. MD&A", "Revenue") == "MSFT | 10-Q | Q1 FY2027 | Item 2. MD&A | Table: Revenue"
+    assert format_header(DocMeta("NVDA", "10-Q", 2027, None), None) == "NVDA | 10-Q"  # fiscal unknown: omitted
+    assert format_header(DocMeta(), None) is None
+    assert len(format_header(META, "x" * 400)) == 200
+    assert re.fullmatch(r"[0-9a-f]{64}", header_format_sha256())
+    assert header_format_sha256() == "a2cbbc7ea818c3187c20ee393bafabbefb1f921abdf81189f61e077b0027ef17"  # pinned: a format change must bump the version

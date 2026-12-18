@@ -9,17 +9,33 @@ section and never holds a table. A chunk under 20 tokens merges into the previou
 of its section when the result still fits. Size accounting (req 26) counts the header:
 ``header + "\\n" + content`` stays within ``chunk_max``.
 
-Interpretation: a "heading" for attachment is a Part/Item heading or a short text block
-(at most 120 characters) that does not end in sentence punctuation, i.e. a sub-heading.
+Tables (req 24): one table block is one ``chunk_type="table"`` chunk when it fits
+``config.table_max``; above that it is split at row boundaries into parts that each
+start with the table's header rows (``table_part`` "i/n", warning ``table_split``); a
+single row above the cap is split at cell boundaries (warning ``table_row_split``).
+
+Context header (req 28, ``HEADER_FORMAT_VERSION`` 1): ``ticker | form | fiscal |
+section_title`` plus `` | Table: title`` for tables, absent parts omitted, at most 200
+characters. It goes into ``ChunkDraft.context_header``; ingestion embeds
+``header + "\\n" + content`` (S6-3); ``content`` never holds it.
+
+Interpretations: a "heading" for attachment is a Part/Item heading or a short text
+block (at most 120 characters) that does not end in sentence punctuation, i.e. a
+sub-heading. The fiscal part needs the fiscal year (``FY2026``, ``Q1 FY2027``); a year
+without a period is omitted, not guessed as annual. The header is counted against table
+parts too (so ``header + table`` always fits ``table_max`` and the embedding limit). A
+header over 200 characters is cut at 200. Header rows are not repeated when they take
+more than half a part's budget.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Sequence
 
 from app.ingestion.v2.config import ChunkerConfig
-from app.ingestion.v2.constants import MIN_CHUNK_TOKENS
+from app.ingestion.v2.constants import HEADER_FORMAT_VERSION, HEADER_MAX_CHARS, MIN_CHUNK_TOKENS
 from app.ingestion.v2.html_blocks import Block, ParsedDocument
 from app.ingestion.v2.sections import Section, classify, detect_sections
 
@@ -137,33 +153,110 @@ def merge_tiny(chunks: list[str], maximum: int, count: CountTokens) -> list[str]
     return out
 
 
-def _budget(limit: int, header_tokens: int) -> int:
-    return limit - (header_tokens + 1 if header_tokens else 0)
+# ── Context header (req 28) ────────────────────────────────────────────────────
+
+def fiscal_label(year: int | None, period: str | None) -> str | None:
+    if year is None or period is None:
+        return None
+    return f"FY{year}" if period == "FY" else f"{period} FY{year}"
+
+
+def format_header(meta: DocMeta, section_title: str | None, table_title: str | None = None) -> str | None:
+    parts = [meta.ticker, meta.form_type, fiscal_label(meta.fiscal_year, meta.fiscal_period), section_title]
+    if table_title:
+        parts.append(f"Table: {table_title}")
+    header = " | ".join(" ".join(p.split()) for p in parts if p and p.strip())
+    return header[:HEADER_MAX_CHARS].rstrip() or None
+
+
+HEADER_EXAMPLES = (  # fixed inputs for the snapshot's header_format_sha256 (req 28)
+    (DocMeta("AAPL", "10-K", 2026, "FY"), "Item 1A. Risk Factors", None),
+    (DocMeta("MSFT", "10-Q", 2027, "Q1"), "Item 2. Management's Discussion and Analysis", "Revenue by segment"),
+    (DocMeta("NVDA", "10-Q", None, None), None, None),
+    (DocMeta(None, None, 2026, None), "x" * 300, "t"),
+)
+
+
+def header_format_sha256() -> str:
+    """SHA-256 of the headers of ``HEADER_EXAMPLES``; changes whenever the format does."""
+    text = "\n".join(str(format_header(*args)) for args in HEADER_EXAMPLES)
+    return hashlib.sha256(f"v{HEADER_FORMAT_VERSION}\n{text}".encode()).hexdigest()
+
+
+# ── Tables (req 24) ────────────────────────────────────────────────────────────
+
+def _row(cells: Sequence[str]) -> str:
+    return " | ".join(cells)
+
+
+def split_table(block: Block, budget: int, count: CountTokens, warnings: list[str]) -> list[str]:
+    """The table's serialised text, whole when it fits *budget*, else row-boundary parts."""
+    if count(block.text) <= budget or not block.rows:
+        return [block.text]
+    head = [_row(r) for r in block.rows[:block.header_rows]]
+    if head and count("\n".join(head)) > budget // 2:
+        head = []
+    room = budget - (count("\n".join(head) + "\n") if head else 0)
+    body: list[str] = []
+    for r in block.rows[block.header_rows:]:
+        line = _row(r)
+        if count(line) <= room:
+            body.append(line)
+        else:  # one row above the cap: split at cell boundaries
+            warnings.append("table_row_split")
+            pieces, cur = [], []
+            for cell in r:
+                if cur and count(_row([*cur, cell])) > room:
+                    pieces.append(_row(cur))
+                    cur = []
+                cur.append(cell)
+            body.extend([*pieces, _row(cur)] if cur else pieces)
+    parts, cur = [], []
+    for line in body:
+        if cur and count("\n".join([*head, *cur, line])) > budget:
+            parts.append("\n".join([*head, *cur]))
+            cur = []
+        cur.append(line)
+    if cur:
+        parts.append("\n".join([*head, *cur]))
+    warnings.append("table_split")
+    return parts
+
+
+# ── chunk_v2 ───────────────────────────────────────────────────────────────────
+
+def _tokens(header: str | None, count: CountTokens) -> int:
+    return count(header) + 1 if header else 0  # the header and its "\n"
 
 
 def chunk_v2(parsed: ParsedDocument, doc_meta: DocMeta, *, count_tokens: CountTokens,
-             config: ChunkerConfig | None = None, sections: Sequence[Section] | None = None,
-             header_tokens: int = 0) -> list[ChunkDraft]:
-    """Chunk drafts in document order. *sections* defaults to ``detect_sections`` (its
-    warnings go to ``parsed.warnings``); *header_tokens* is the header length counted
-    against every text chunk (S5-2 computes it from the header)."""
+             config: ChunkerConfig | None = None, sections: Sequence[Section] | None = None) -> list[ChunkDraft]:
+    """Chunk drafts in document order. *sections* defaults to ``detect_sections``; its
+    warnings and the table warnings go to ``parsed.warnings``."""
     config = config or ChunkerConfig()
     blocks = parsed.blocks
     if sections is None:
         sections = detect_sections(blocks, form=doc_meta.form_type, count_tokens=count_tokens,
                                    warnings=parsed.warnings)
-    target, maximum = _budget(config.text_target, header_tokens), _budget(config.chunk_max, header_tokens)
     drafts: list[ChunkDraft] = []
     for s in sections:
         meta = {"section": s.key, "section_title": s.title, "raw_section_title": s.raw_title}
+        header = format_header(doc_meta, s.title)
+        h = _tokens(header, count_tokens)
         run: list[tuple[str, bool]] = []
         for b in [*blocks[s.start:s.end], None]:
             if b is not None and b.kind == "text":
                 run.append((b.text, is_heading(b)))
                 continue
-            drafts.extend(ChunkDraft(content=c, chunk_type="text", **meta)
-                          for c in pack_text(run, target=target, maximum=maximum, count=count_tokens))
+            drafts.extend(ChunkDraft(content=c, chunk_type="text", context_header=header, **meta)
+                          for c in pack_text(run, target=config.text_target - h, maximum=config.chunk_max - h,
+                                             count=count_tokens))
             run = []
-            if b is not None:  # a table block: one chunk (oversize split and header: S5-2)
-                drafts.append(ChunkDraft(content=b.text, chunk_type="table", table_title=b.title, **meta))
+            if b is not None:
+                t_header = format_header(doc_meta, s.title, b.title)
+                parts = split_table(b, config.table_max - _tokens(t_header, count_tokens), count_tokens,
+                                    parsed.warnings)
+                drafts.extend(ChunkDraft(content=p, chunk_type="table", context_header=t_header, table_title=b.title,
+                                         table_part=f"{i}/{len(parts)}" if len(parts) > 1 else None, **meta)
+                              for i, p in enumerate(parts, start=1))
     return drafts
