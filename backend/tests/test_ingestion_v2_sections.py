@@ -31,6 +31,8 @@ def keys(blocks):
     ("PART II", ("part", "2")),
     ("Part IV \u2014 Exhibits", ("part", "4")),
     ("PART\u00a0I. FINANCIAL INFORMATION", ("part", "1")),
+    ("Item 1B, 1C", ("item", "1b")), ("Item 2, 3, 4", ("item", "2")), ("Item 1", ("item", "1")),
+    ("ITEM 1 BUSINESS", ("item", "1")),
 ])
 def test_heading_rule_matches(text, want):
     h = classify(T(text))
@@ -43,8 +45,9 @@ def test_heading_rule_matches(text, want):
     T("Partial results are shown in Part II."),
     T("Particulars of Item 5"),
     T("Item 7. " + "x" * 200),  # longer than 200 characters
-    T("Item 1A. Risk Factors", in_table=True),  # inside a (layout) table cell
-    Block(kind="table", text="Item 1. | Business | 3"),
+    T("Item 7A of the registrant's Annual Report on Form 10-K for 2025 ."),  # A18: a sentence fragment
+    T("Item 7 of this report"),
+    Block(kind="table", text="Item 1. | Business | 3"),  # data-table rows are never headings
 ])
 def test_not_a_heading(block):
     assert classify(block) is None
@@ -138,7 +141,7 @@ def test_short_items_after_a_substantive_section_are_not_a_toc():
                                       "part1_item4", "part2_item5"]
 
 
-def test_duplicate_heading_later_one_with_100_tokens_wins():
+def test_duplicate_cross_reference_without_100_tokens_loses_to_the_later_heading():
     blocks = [T("Item 1. Business"), T(BODY), T("Item 7. MD&A"), T("short cross-reference"), T("Item 2. Props"),
               T(BODY), T("Item 7. MD&A"), T(BODY)]
     got, warnings = detect(blocks)
@@ -146,7 +149,7 @@ def test_duplicate_heading_later_one_with_100_tokens_wins():
     assert warnings == ["section_heading_duplicate:part1_item7"]
 
 
-def test_duplicate_heading_without_100_tokens_keeps_the_first():
+def test_duplicate_page_header_after_the_heading_is_dropped():
     blocks = [T("Item 1. Business"), T(BODY), T("Item 2. Props"), T(BODY), T("Item 7. MD&A"), T(BODY),
               T("Item 7. MD&A"), T("page header only")]
     got, warnings = detect(blocks)
@@ -166,5 +169,48 @@ def test_fewer_than_3_sections_is_one_unsectioned_run(blocks):
 def test_count_tokens_is_used_for_following_tokens():
     blocks = [T("Item 1. Business"), T("x"), T("Item 2. Props"), T("y"), T("Item 7. A"), T("z"),
               T("Item 7. A"), T("w")]
-    got = detect_sections(blocks, count_tokens=lambda s: 500)  # every block "long": the later 7 wins
-    assert [(s.key, s.start) for s in got] == [("part1_item1", 0), ("part1_item2", 2), ("part1_item7", 6)]
+    assert [(s.key, s.start) for s in detect_sections(blocks)] == [  # words: neither 7 has 100: the first wins
+        ("part1_item1", 0), ("part1_item2", 2), ("part1_item7", 4)]
+    got = detect_sections(blocks, count_tokens=lambda s: 500)  # every block "long": still the first 7 (A16)
+    assert [(s.key, s.start) for s in got] == [("part1_item1", 0), ("part1_item2", 2), ("part1_item7", 4)]
+    got = detect_sections(blocks[:4] + [T("Item 7. A"), T("z"), T("Item 7. A"), T(BODY)])
+    assert [(s.key, s.start) for s in got][-1] == ("part1_item7", 6)  # only the later one has 100 tokens
+
+
+# ── S4-2b (plan A15-A18, 2026-12-19) ────────────────────────────────────────────
+
+def test_a15_headings_in_layout_tables_count():
+    blocks = [T("Cover"), T("PART I"), T("ITEM 1. BUSINESS", in_table=True), T(BODY),
+              T("ITEM 1A. RISK FACTORS", in_table=True), T(BODY), T("ITEM 2. PROPERTIES", in_table=True), T(BODY)]
+    got, warnings = detect(blocks)
+    assert [k for k, _, _ in got] == [None, "part1_item1", "part1_item1a", "part1_item2"] and warnings == []
+
+
+def test_a16_running_page_headers_keep_the_first_heading():
+    page = lambda item: [T("PART I"), T(item), T(BODY)]  # noqa: E731
+    blocks = [T("Cover"), *page("Item 1"), *page("Item 1"), *page("Item 1"),
+              *page("Item 1A"), *page("Item 1A"), *page("Item 2")]
+    got, warnings = detect(blocks)
+    assert got == [(None, 0, 1), ("part1_item1", 1, 10), ("part1_item1a", 10, 16), ("part1_item2", 16, 19)]
+    assert warnings == ["section_heading_duplicate:part1_item1", "section_heading_duplicate:part1_item1a"]
+
+
+def test_a16_toc_of_layout_tables_whose_last_line_precedes_cover_text_gives_no_heading():
+    toc = [T(f"Item {n}. Title {n}", in_table=True) for n in ("1", "1A", "2", "7", "15", "16")]
+    body = [T("PART I"), T("Item 1. Business"), T(BODY), T("Item 1A. Risk"), T(BODY), T("Item 16. Summary"), T(BODY)]
+    got, _ = detect([T("Cover"), *toc, T(BODY), *body])  # forward-looking statements after the contents
+    assert got == [(None, 0, 8), ("part1_item1", 8, 11), ("part1_item1a", 11, 13), ("part1_item16", 13, 15)]
+
+
+def test_a17_a_part_page_header_with_body_after_it_does_not_attach():
+    blocks = [T("Item 1. Business"), T(BODY), T("Part I"), T(BODY), T("Item 1A. Risk"), T(BODY),
+              T("PART II"), T("Item 5. Market"), T(BODY)]
+    got, _ = detect(blocks)
+    assert got == [("part1_item1", 0, 4), ("part1_item1a", 4, 6), ("part2_item5", 6, 9)]
+
+
+def test_a18_a_sentence_fragment_is_no_heading():
+    blocks = [T("Item 3. Market Risk"), T(BODY), T("Item 7A of the registrant's Annual Report."), T(BODY),
+              T("Item 4. Controls"), T(BODY), T("Item 5. Other"), T(BODY)]
+    got, _ = detect(blocks)
+    assert [k for k, _, _ in got] == ["part1_item3", "part1_item4", "part1_item5"]
