@@ -40,11 +40,16 @@ SECTION_RANGE = {"10-K": (8, 25), "10-Q": (4, 12)}  # proposed, unverified: repo
 
 def section_report(blocks, form: str, count_tokens) -> dict[str, Any]:
     warnings: list[str] = []
-    keys = [s.key for s in detect_sections(blocks, count_tokens=count_tokens, warnings=warnings) if s.key]
+    count = count_tokens or (lambda t: len(t.split()))
+    sections = detect_sections(blocks, form=form, count_tokens=count, warnings=warnings)
+    keys = [s.key for s in sections if s.key]
+    tokens = [count(b.text) for b in blocks]
+    unsectioned = sum(sum(tokens[s.start:s.end]) for s in sections if s.key is None) / max(sum(tokens), 1)
     low, high = SECTION_RANGE.get(form, (0, 10**6))
     failed = "section_detection_failed" in warnings
     return {"count": len(keys), "keys": keys, "warnings": warnings, "in_range": low <= len(keys) <= high,
-            "range": f"{low}-{high}", "candidates": [h.text for h in find_headings(blocks)[:5]] if failed else []}
+            "range": f"{low}-{high}", "unsectioned": unsectioned,
+            "candidates": [h.text for h in find_headings(blocks)[:5]] if failed else []}
 
 
 def load_corpus(corpus: Path, cache: Path) -> list[tuple[dict[str, Any], Path]]:
@@ -169,7 +174,8 @@ def print_filing(r: dict[str, Any], *, per_table: bool) -> None:
     print(f"  facts: type={f.document_type} period_end={f.period_end} fiscal_year={f.fiscal_year} "
           f"fiscal_period={f.fiscal_period} symbol={f.trading_symbol}; fiscal {r['fiscal']}")
     s = r["sections"]
-    print(f"  sections: {s['count']} ({'in' if s['in_range'] else 'OUTSIDE'} proposed range {s['range']}): "
+    print(f"  sections: {s['count']} ({'in' if s['in_range'] else 'OUTSIDE'} proposed range {s['range']}; "
+          f"unsectioned {s['unsectioned']:.1%} of tokens): "
           f"{', '.join(s['keys']) or '-'}")
     for w in s["warnings"]:
         print(f"    warning {w}")

@@ -26,6 +26,11 @@ on every page), WARNING ``section_heading_duplicate``; fewer than 3 Item section
 one unsectioned run, WARNING ``section_detection_failed``. The cluster ends before the
 first line that repeats a Part or Item it already listed (the body restarting), so a
 short first body Item is not swallowed.
+
+With ``form`` (plan A19, A20): a 10-K item's part comes from its number, overriding
+detected Part lines; 10-Q keeps detected parts. A standard 10-K/10-Q item's
+``Section.title`` is the official SEC title (``sec_items``) and ``raw_title`` keeps the
+extracted heading; other items keep the raw heading as their title.
 """
 from __future__ import annotations
 
@@ -35,6 +40,7 @@ from typing import Callable, Sequence
 
 from app.ingestion.v2.constants import SHORT_BLOCK_MAX_CHARS
 from app.ingestion.v2.html_blocks import Block
+from app.ingestion.v2.sec_items import canonical_title, form_family, ten_k_part
 
 PART_RE = re.compile(r"^PART\s+(I{1,3}|IV)\b", re.IGNORECASE)
 # The id must not run on into a lower-case word (A18); (?-i:...) keeps that check case-sensitive.
@@ -50,9 +56,10 @@ PART_ATTACH_MAX_TOKENS = 20  # A17: a Part line joins the next Item only across 
 @dataclass(frozen=True)
 class Section:
     key: str | None  # part{N}_item{ID}; None before the first heading or when unsectioned
-    title: str | None  # the Item heading's text
+    title: str | None  # the official item title when standard (A20), else the heading's text
     start: int  # first block index (a preceding Part heading included)
     end: int  # one past the last block index
+    raw_title: str | None = None  # the extracted heading text (metadata raw_section_title)
 
 
 @dataclass(frozen=True)
@@ -91,39 +98,46 @@ def find_headings(blocks: Sequence[Block]) -> list[Heading]:
     return [h for i, b in enumerate(blocks) if (h := classify(b, i)) is not None]
 
 
-def keyed(headings: Sequence[Heading]) -> list[tuple[Heading, str | None]]:
-    """Each heading with its section key (None for a Part heading); Part I until a Part heading."""
-    part, out = "1", []
+def keyed(headings: Sequence[Heading], form: str | None = None) -> list[tuple[Heading, str | None]]:
+    """Each heading with its section key (None for a Part heading); Part I until a Part heading.
+
+    For a 10-K the part of a standard item comes from its number (A19).
+    """
+    part, out, ten_k = "1", [], form_family(form) == "10-K"
     for h in headings:
         if h.kind == "part":
             part = h.value
-        out.append((h, None if h.kind == "part" else f"part{part}_item{h.value}"))
+            out.append((h, None))
+        else:
+            out.append((h, f"part{(ten_k and ten_k_part(h.value)) or part}_item{h.value}"))
     return out
 
 
-def build_sections(n_blocks: int, headings: Sequence[Heading], prefix: list[int] | None = None) -> list[Section]:
+def build_sections(n_blocks: int, headings: Sequence[Heading], prefix: list[int] | None = None,
+                   form: str | None = None) -> list[Section]:
     """Turn ordered headings into contiguous runs over ``n_blocks`` blocks.
 
     *prefix* holds token prefix sums (``prefix[i]`` = tokens before block i); without it
     every Part line counts as directly followed by its Item.
     """
-    opens: list[tuple[int, str, str]] = []  # (start index, key, title)
+    opens: list[tuple[int, str, Heading]] = []  # (start index, key, heading)
     pending_part: int | None = None  # index of a Part heading not yet followed by an Item
-    for h, key in keyed(headings):
+    for h, key in keyed(headings, form):
         if key is None:
             pending_part = h.index  # a Part with no Item of its own stays where it was
             continue
         gap = 0 if prefix is None or pending_part is None else prefix[h.index] - prefix[pending_part + 1]
         attach = pending_part is not None and gap <= PART_ATTACH_MAX_TOKENS
-        opens.append((pending_part if attach else h.index, key, h.text))
+        opens.append((pending_part if attach else h.index, key, h))
         pending_part = None
     sections: list[Section] = []
     first = opens[0][0] if opens else n_blocks
     if first > 0:
         sections.append(Section(None, None, 0, first))
-    for i, (start, key, title) in enumerate(opens):
+    family = form_family(form)
+    for i, (start, key, h) in enumerate(opens):
         end = opens[i + 1][0] if i + 1 < len(opens) else n_blocks
-        sections.append(Section(key, title, start, end))
+        sections.append(Section(key, canonical_title(family, key, h.value) or h.text, start, end, h.text))
     return sections
 
 
@@ -184,9 +198,9 @@ def toc_end(blocks: Sequence[Block], prefix: list[int]) -> int:
     return -1
 
 def drop_duplicates(headings: list[Heading], prefix: list[int], n_blocks: int,
-                    warnings: list[str]) -> list[Heading]:
+                    warnings: list[str], form: str | None = None) -> list[Heading]:
     """Req 21 (A16): of an Item key found twice, the first one with >= 100 following tokens wins, else the first."""
-    pairs = keyed(headings)
+    pairs = keyed(headings, form)
     following = {id(h): prefix[pairs[k + 1][0].index if k + 1 < len(pairs) else n_blocks] - prefix[h.index + 1]
                  for k, (h, _) in enumerate(pairs)}
     by_key: dict[str, list[Heading]] = {}
@@ -206,7 +220,8 @@ def _words(text: str) -> int:
     return len(text.split())
 
 
-def detect_sections(blocks: Sequence[Block], *, count_tokens: Callable[[str], int] | None = None,
+def detect_sections(blocks: Sequence[Block], *, form: str | None = None,
+                    count_tokens: Callable[[str], int] | None = None,
                     warnings: list[str] | None = None) -> list[Section]:
     """Sections of *blocks* (reqs 19-22). Warning event names are appended to *warnings*.
 
@@ -220,7 +235,8 @@ def detect_sections(blocks: Sequence[Block], *, count_tokens: Callable[[str], in
         prefix.append(prefix[-1] + count(b.text))
     last_toc = toc_end(blocks, prefix)
     headings = [h for h in find_headings(blocks) if h.index > last_toc]
-    sections = build_sections(len(blocks), drop_duplicates(headings, prefix, len(blocks), warnings), prefix)
+    kept = drop_duplicates(headings, prefix, len(blocks), warnings, form)
+    sections = build_sections(len(blocks), kept, prefix, form)
     if blocks and sum(s.key is not None for s in sections) < MIN_SECTIONS:
         warnings.append("section_detection_failed")
         return [Section(None, None, 0, len(blocks))]

@@ -214,3 +214,28 @@ def test_a18_a_sentence_fragment_is_no_heading():
               T("Item 4. Controls"), T(BODY), T("Item 5. Other"), T(BODY)]
     got, _ = detect(blocks)
     assert [k for k, _, _ in got] == ["part1_item3", "part1_item4", "part1_item5"]
+
+# ── S4-2c (plan A19, A20) ──────────────────────────────────────────────────────
+
+def test_a19_10k_part_comes_from_the_item_number_and_10q_keeps_detected_parts():
+    blocks = [T("Part I"), T("Item 1. Business"), T(BODY), T("Part I"), T("Item 5. Market"), T(BODY),
+              T("Part I"), T("Item 10. Directors"), T(BODY), T("Part IV"), T("Item 15. Exhibits"), T(BODY),
+              T("Item 17. Extra"), T(BODY)]
+    k = [s.key for s in detect_sections(blocks, form="10-K") if s.key]
+    assert k == ["part1_item1", "part2_item5", "part3_item10", "part4_item15", "part4_item17"]  # 17: detected part
+    q = [s.key for s in detect_sections(blocks, form="10-Q") if s.key]
+    assert q == ["part1_item1", "part1_item5", "part1_item10", "part4_item15", "part4_item17"]
+    assert [s.key for s in detect_sections(blocks, form="10-K/A") if s.key] == k
+
+
+def test_a20_official_titles_and_raw_titles():
+    blocks = [T("ITEM 1. B USINESS"), T(BODY), T("Item 1A"), T(BODY), T("Item 17. Something Else"), T(BODY)]
+    got = [s for s in detect_sections(blocks, form="10-K") if s.key]
+    assert [(s.title, s.raw_title) for s in got] == [
+        ("Item 1. Business", "ITEM 1. B USINESS"), ("Item 1A. Risk Factors", "Item 1A"),
+        ("Item 17. Something Else", "Item 17. Something Else")]  # unknown item: the raw title
+    q = [T("PART I"), T("Item 2. MD&A"), T(BODY), T("PART II"), T("Item 1A."), T(BODY), T("Item 6"), T(BODY)]
+    assert [s.title for s in detect_sections(q, form="10-Q") if s.key] == [
+        "Item 2. Management's Discussion and Analysis of Financial Condition and Results of Operations",
+        "Item 1A. Risk Factors", "Item 6. Exhibits"]
+    assert [s.title for s in detect_sections(q) if s.key] == ["Item 2. MD&A", "Item 1A.", "Item 6"]  # no form

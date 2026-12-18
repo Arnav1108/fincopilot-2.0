@@ -1,6 +1,7 @@
 """check_chunker version 0 (ingestion-v2 spec req 52; plan S3-4). Offline: local files only, no DB."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -114,9 +115,10 @@ def test_hidden_stats_counts_what_drop_hidden_removes():
 def test_section_report_on_the_fixtures(corpus, capsys):
     assert _run(corpus[0]) == 0
     out = capsys.readouterr().out
-    assert ("sections: 10 (in proposed range 8-25): part1_item1, part1_item1a, part1_item2, part1_item3, "
-            "part2_item5, part2_item7, part2_item7a, part2_item8, part3_item10, part4_item15\n") in out
-    assert "sections: 8 (in proposed range 4-12): part1_item1, " in out
+    assert re.search(r"sections: 10 \(in proposed range 8-25; unsectioned \d+\.\d% of tokens\): part1_item1, "
+                     r"part1_item1a, part1_item2, part1_item3, part2_item5, part2_item7, part2_item7a, part2_item8, "
+                     r"part3_item10, part4_item15\n", out)
+    assert re.search(r"sections: 8 \(in proposed range 4-12; unsectioned \d+\.\d% of tokens\): part1_item1, ", out)
     assert "section warnings: 0\nsections outside range: 0\n" in out
 
 
@@ -126,4 +128,5 @@ def test_section_detection_failure_lists_the_first_5_candidates_and_is_not_an_ex
     r = check_chunker.section_report(blocks, "10-K", None)
     assert r["count"] == 0 and not r["in_range"] and r["warnings"] == ["section_detection_failed"]
     assert r["candidates"] == ["PART I", "PART II", "PART III", "Item 1. A", "PART IV"]
+    assert r["unsectioned"] == 1.0
     assert check_chunker.section_report(blocks, "8-K", None)["in_range"]  # no proposed range: not flagged
