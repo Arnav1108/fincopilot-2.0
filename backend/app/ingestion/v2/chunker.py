@@ -14,6 +14,11 @@ Tables (req 24): one table block is one ``chunk_type="table"`` chunk when it fit
 start with the table's header rows (``table_part`` "i/n", warning ``table_split``); a
 single row above the cap is split at cell boundaries (warning ``table_row_split``).
 
+Pages (req 27, Q11): a chunk's ``page_numbers`` is the sorted set of its blocks' 0-based
+pages and ``page`` the first one, 1-based; a chunk may span pages. HTML blocks have no
+page: ``page_numbers`` is ``[0]`` as in v1 and ``page`` is None. PDF (``pdf_blocks``)
+has no table chunks (Q5).
+
 Context header (req 28, ``HEADER_FORMAT_VERSION`` 1): ``ticker | form | fiscal |
 section_title`` plus `` | Table: title`` for tables, absent parts omitted, at most 200
 characters. It goes into ``ChunkDraft.context_header``; ingestion embeds
@@ -103,55 +108,63 @@ def split_block(text: str, budget: int, count: CountTokens) -> list[str]:
     return pieces
 
 
-def pack_text(items: Sequence[tuple[str, bool]], *, target: int, maximum: int, count: CountTokens) -> list[str]:
-    """Pack ``(text, is_heading)`` items of one section run into chunk contents (req 25)."""
-    chunks: list[str] = []
-    cur: list[tuple[str, bool]] = []
+Item = tuple[str, bool, "int | None"]  # (text, is_heading, 0-based page or None)
+Packed = tuple[str, tuple[int, ...]]  # (content, sorted 0-based pages of its blocks)
+
+
+def _pages(items) -> tuple[int, ...]:
+    return tuple(sorted({p for *_, p in items if p is not None}))
+
+
+def pack_text(items: Sequence[Item], *, target: int, maximum: int, count: CountTokens) -> list[Packed]:
+    """Pack the text items of one section run into chunk contents with their pages (req 25, 27)."""
+    chunks: list[Packed] = []
+    cur: list[Item] = []
 
     def joined(items_) -> str:
-        return JOINER.join(t for t, _ in items_)
+        return JOINER.join(t for t, *_ in items_)
 
     def flush(carry_headings: bool) -> None:
         nonlocal cur
-        carry: list[tuple[str, bool]] = []
+        carry: list[Item] = []
         while carry_headings and cur and cur[-1][1]:
             carry.insert(0, cur.pop())
         if cur:
-            chunks.append(joined(cur))
+            chunks.append((joined(cur), _pages(cur)))
         cur = carry
 
-    for text, heading in items:
-        if count(joined([*cur, (text, heading)])) <= target:
-            cur.append((text, heading))
+    for item in items:
+        if count(joined([*cur, item])) <= target:
+            cur.append(item)
             continue
-        if any(not h for _, h in cur):
+        if any(not h for _, h, _ in cur):
             flush(carry_headings=True)
-        if count(joined([*cur, (text, heading)])) <= maximum:
-            cur.append((text, heading))
+        if count(joined([*cur, item])) <= maximum:
+            cur.append(item)
             continue
         prefix = joined(cur)
         room = maximum - (count(prefix + JOINER) if prefix else 0)
         if prefix and room < MIN_CHUNK_TOKENS:
             flush(carry_headings=False)
             prefix, room = "", maximum
-        pieces = split_block(text, room, count)
-        chunks.append(f"{prefix}{JOINER}{pieces[0]}" if prefix else pieces[0])
+        pieces = split_block(item[0], room, count)
+        pages = _pages([*cur, item])
+        chunks.append((f"{prefix}{JOINER}{pieces[0]}" if prefix else pieces[0], pages))
         rest = split_block(" ".join(pieces[1:]), maximum, count) if len(pieces) > 1 else []
-        chunks.extend(rest)
+        chunks.extend((r, _pages([item])) for r in rest)
         cur = []
     flush(carry_headings=False)
     return merge_tiny(chunks, maximum, count)
 
 
-def merge_tiny(chunks: list[str], maximum: int, count: CountTokens) -> list[str]:
-    out: list[str] = []
-    for c in chunks:
-        if out and count(c) < MIN_CHUNK_TOKENS and count(out[-1] + JOINER + c) <= maximum:
-            out[-1] = out[-1] + JOINER + c
+def merge_tiny(chunks: list[Packed], maximum: int, count: CountTokens) -> list[Packed]:
+    out: list[Packed] = []
+    for content, pages in chunks:
+        if out and count(content) < MIN_CHUNK_TOKENS and count(out[-1][0] + JOINER + content) <= maximum:
+            out[-1] = (out[-1][0] + JOINER + content, tuple(sorted({*out[-1][1], *pages})))
         else:
-            out.append(c)
+            out.append((content, pages))
     return out
-
 
 # ── Context header (req 28) ────────────────────────────────────────────────────
 
@@ -243,14 +256,16 @@ def chunk_v2(parsed: ParsedDocument, doc_meta: DocMeta, *, count_tokens: CountTo
         meta = {"section": s.key, "section_title": s.title, "raw_section_title": s.raw_title}
         header = format_header(doc_meta, s.title)
         h = _tokens(header, count_tokens)
-        run: list[tuple[str, bool]] = []
+        run: list[Item] = []
         for b in [*blocks[s.start:s.end], None]:
             if b is not None and b.kind == "text":
-                run.append((b.text, is_heading(b)))
+                run.append((b.text, is_heading(b), b.page))
                 continue
-            drafts.extend(ChunkDraft(content=c, chunk_type="text", context_header=header, **meta)
-                          for c in pack_text(run, target=config.text_target - h, maximum=config.chunk_max - h,
-                                             count=count_tokens))
+            for content, pages in pack_text(run, target=config.text_target - h, maximum=config.chunk_max - h,
+                                             count=count_tokens):
+                drafts.append(ChunkDraft(content=content, chunk_type="text", context_header=header,
+                                         page_numbers=list(pages) or [0], page=pages[0] + 1 if pages else None,
+                                         **meta))
             run = []
             if b is not None:
                 t_header = format_header(doc_meta, s.title, b.title)

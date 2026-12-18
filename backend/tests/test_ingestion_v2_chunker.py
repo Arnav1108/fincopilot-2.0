@@ -8,6 +8,7 @@ from app.ingestion.v2.chunker import (
 )
 from app.ingestion.v2.config import ChunkerConfig
 from app.ingestion.v2.html_blocks import Block, ParsedDocument, parse_html
+from app.ingestion.v2.pdf_blocks import pdf_blocks
 from app.ingestion.v2.sections import Section
 from evals.metrics import normalise
 
@@ -147,3 +148,21 @@ def test_format_header_cases():
     assert len(format_header(META, "x" * 400)) == 200
     assert re.fullmatch(r"[0-9a-f]{64}", header_format_sha256())
     assert header_format_sha256() == "a2cbbc7ea818c3187c20ee393bafabbefb1f921abdf81189f61e077b0027ef17"  # pinned: a format change must bump the version
+
+# ── S5-3: PDF pages ────────────────────────────────────────────────────────────
+
+def test_pdf_blocks_are_paragraphs_tagged_with_their_page_and_blank_pages_are_skipped():
+    parsed = pdf_blocks([(0, "First  para\nwraps.\n\nSecond para."), (1, "  \n "), (2, None), (3, "Third para.")])
+    assert [(b.text, b.page, b.kind) for b in parsed.blocks] == [
+        ("First para wraps.", 0, "text"), ("Second para.", 0, "text"), ("Third para.", 3, "text")]
+
+
+def test_pdf_chunks_list_every_page_they_span_and_keep_page_numbers():
+    pages = [(0, para(20, "a")), (1, para(20, "b")), (2, ""), (3, para(30, "c")), (4, para(300, "d"))]
+    parsed = pdf_blocks(pages)
+    drafts = chunk_v2(parsed, DocMeta(ticker="EXMP"), count_tokens=words, config=CFG,
+                      sections=[Section(None, None, 0, len(parsed.blocks))])
+    assert (drafts[0].page_numbers, drafts[0].page) == ([0, 1], 1)  # one chunk across pages 0 and 1
+    assert (drafts[1].page_numbers, drafts[1].page) == ([3], 4)  # page 2 was blank; numbering holds
+    assert all(d.page_numbers == [4] and d.page == 5 for d in drafts[2:]) and len(drafts) > 3  # split block
+    assert {d.chunk_type for d in drafts} == {"text"}  # PDF has no table chunks (Q5)
