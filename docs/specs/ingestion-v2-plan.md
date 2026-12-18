@@ -526,6 +526,19 @@ Tests not in the spec's testing plan:
 
 ---
 
+## Amendments 2026-12-19 (decision after S4-3)
+S4-3 on the cached filings found XOM 10-K `section_detection_failed`, MSFT running page headers defeating req 21's duplicate rule, JPM 10-K page-header Parts and an "Item 7A of the registrant's…" fragment (commit `c8991ef`). Arnav chose option B plus two fixes. New step **S4-2b** before S5 (`sections.py`, new `app/ingestion/v2/sec_items.py`, `check_chunker.py`, tests); **split point:** fixes 5–6 and the S4-3 re-run into **S4-2c**.
+- **A15 (req 20 amended).** Headings are rejected only inside data tables; a layout-table text block (`in_table`) may be a heading.
+- **A16 (req 21 amended).** Of an Item key found more than once after the table of contents, the **first** occurrence with at least 100 following tokens wins, else the first occurrence. A table-of-contents line followed by at least 100 tokens ends the cluster **inclusively** (so a table of contents built from layout tables whose last line precedes cover text yields no false heading).
+- **A17 (S4-1 interpretation revised).** A Part line attaches to the next Item only when at most 20 tokens lie between them; otherwise it opens nothing and stays in the run before it.
+- **A18 (req 20 pattern amended).** An Item match is rejected when the Item id is followed by a lower-case word ("Item 7A of the registrant's…").
+- **A19 (10-K keys).** For 10-K only, the part comes from the item number (Items 1–4 Part I, 5–9C Part II, 10–14 Part III, 15–16 Part IV), overriding detected Part lines. 10-Q keeps detected parts.
+- **A20 (req 28, 36 amended).** For standard 10-K and 10-Q items, `section_title` (and so the context header) is the official SEC item title from a lookup keyed by form and item (`Item 1A. Risk Factors`); the raw extracted heading is kept as `raw_section_title` in chunk metadata (S6-3 writes it). Unknown items keep the raw title. The titles are written from the Form 10-K and 10-Q item lists without a live check (D12) and are recorded as unverified.
+- **Known limits (accepted, not fixed):** JPM 10-Q is almost wholly unsectioned (its body has no Item 1/2 headings); JPM 10-K Item 15 and XOM 10-K Item 16 absorb the financial section that follows the Items in those filings' layouts.
+- **Check after S4-2c.** `check_chunker` reports the unsectioned token share per filing; the S4-3 report is re-run and the before/after table goes in the S4-2c commit body. Work stops only if a filing still has more than 20 % unsectioned tokens for a reason other than the known limits.
+
+---
+
 ## Appendix A: text of the "Decisions 2026-12-18" section (added to `docs/specs/ingestion-v2.md` at Setup)
 
 > ## Decisions 2026-12-18
