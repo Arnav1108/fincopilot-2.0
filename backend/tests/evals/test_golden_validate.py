@@ -352,6 +352,36 @@ async def test_labelling_rule_one_chunk_holding_every_quote_fails(session_factor
     assert "relevant to every evidence item; list only that passage" in capsys.readouterr().out
 
 
+def _as_chunker(corpus, version):
+    path = corpus["manifest_path"]
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "chunker_version": version}),
+                    encoding="utf-8")
+
+
+# Ingestion v2 plan S7-4c (req 53, Q15): on a chunker_version=2 manifest the labelling rule is a warning.
+async def test_labelling_rule_is_a_warning_on_a_v2_manifest(session_factory, corpus, tmp_path, capsys):
+    _as_chunker(corpus, 2)
+    lines = _with(XC, evidence=[_ev(AAPL_K, OTHER_QUOTE), _ev(MSFT_K, QUOTE_2)])
+    assert await _run(session_factory, corpus, tmp_path, lines) == 0
+    out = capsys.readouterr().out
+    assert "WARN q0" in out and "relevant to every evidence item; list only that passage" in out
+    assert "FAIL" not in out and "60 questions valid" in out
+
+
+async def test_relevance_rule_still_fails_on_a_v2_manifest_and_v1_still_fails_labelling(
+    session_factory, corpus, tmp_path, capsys
+):
+    _as_chunker(corpus, 2)
+    missing = _with(NARR, evidence=[_ev(AAPL_K, "This sentence appears nowhere in the seeded fixture corpus")])
+    assert await _run(session_factory, corpus, tmp_path, missing) == 1
+    assert f"FAIL q025 evidence[0]: answer_quote matches no chunk of {AAPL_K}" in capsys.readouterr().out
+    _as_chunker(corpus, 1)  # an explicit version 1 behaves like a manifest without the key
+    lines = _with(XC, evidence=[_ev(AAPL_K, OTHER_QUOTE), _ev(MSFT_K, QUOTE_2)])
+    assert await _run(session_factory, corpus, tmp_path, lines) == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "WARN" not in out
+
+
 async def test_labelling_rule_quotes_in_different_chunks_pass(session_factory, corpus, tmp_path):
     lines = _with(XC, evidence=[_ev(AAPL_K, QUOTE), _ev(MSFT_K, QUOTE_2)])
     assert await _run(session_factory, corpus, tmp_path, lines) == 0

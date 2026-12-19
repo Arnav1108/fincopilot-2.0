@@ -299,13 +299,15 @@ class MatchCount:
 
 
 def check_corpus(
-    questions: list[GoldenQuestion], manifest_documents: dict[str, Any], chunks: list[Chunk]
+    questions: list[GoldenQuestion], manifest_documents: dict[str, Any], chunks: list[Chunk],
+    *, warnings: list[Problem] | None = None,
 ) -> tuple[list[Problem], list[MatchCount]]:
     """Corpus match (req 30) and the labelling rule (req 27a), plus per-item match counts.
 
     An item must be relevant (req 34) to at least one chunk of its own labelled document.
     A question with 2 or more items fails when one chunk is relevant to every item: a
-    single passage answers it, so evidence must list only that passage.
+    single passage answers it, so evidence must list only that passage. When ``warnings``
+    is given, labelling-rule hits go there instead (a v2 corpus; ingestion v2 req 53, Q15).
     """
     problems: list[Problem] = []
     counts: list[MatchCount] = []
@@ -324,7 +326,7 @@ def check_corpus(
         if len(relevant) >= 2:
             shared = set.intersection(*relevant)
             if shared:
-                problems.append(Problem(
+                (problems if warnings is None else warnings).append(Problem(
                     q.id,
                     f"one chunk ({sorted(shared, key=str)[0]}) is relevant to every evidence item; "
                     "list only that passage (labelling rule 27a)",
@@ -396,9 +398,15 @@ async def run(args: argparse.Namespace, *, session_factory: Any) -> int:
         problems += check_cross_period_mix(questions)  # plan A10 applies to the full set only
     async with session_factory() as db:
         chunks = await load_chunks(db, uuid.UUID(str(manifest["conversation_id"])))
-    corpus_problems, counts = check_corpus(questions, manifest["documents"], chunks)
+    # Golden v1 was labelled on v1 chunks: on a v2 corpus (larger table chunks) the labelling
+    # rule is reported as a warning only (ingestion v2 req 53, Q15). The relevance rule stays.
+    warnings: list[Problem] | None = [] if manifest.get("chunker_version", 1) == 2 else None
+    corpus_problems, counts = check_corpus(questions, manifest["documents"], chunks, warnings=warnings)
     problems += corpus_problems
     print_match_counts(counts)
+    for warning in warnings or []:
+        print(f"WARN {warning}")
+        log.warning("validator_warning", id=warning.id, evidence_index=warning.evidence_index, reason=warning.reason)
     if problems:
         report(problems)
         print(f"{len(problems)} problem(s) in {args.golden}")
