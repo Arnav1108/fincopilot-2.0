@@ -321,6 +321,24 @@ async def test_verify_manifest_document_in_other_conversation(db, test_user):
     assert any("not in the manifest user/conversation" in e for e in errors)
 
 
+async def test_verify_manifest_flags_chunks_of_the_wrong_chunker_version(db, test_user):
+    # Ingestion v2 plan S7-4a (req 50): one message per document with chunks of another version.
+    from sqlalchemy import update
+
+    _, docs, manifest = await _seed_corpus(db, test_user)
+    assert "chunker_version" not in manifest and await common.verify_manifest(db, manifest) == []  # defaults to 1
+    doc = docs["DOC1_10-K_2024-09-28.htm"]
+    await db.execute(update(DocumentChunk).where(DocumentChunk.document_id == doc.id, DocumentChunk.chunk_index == 1)
+                     .values(chunker_version=2))
+    await db.commit()
+    assert await common.verify_manifest(db, manifest) == [
+        "DOC1_10-K_2024-09-28.htm: 1 chunks have chunker_version 2, manifest says 1"]
+    errors = await common.verify_manifest(db, {**manifest, "chunker_version": 2})
+    assert sorted(errors) == [  # ordered by document id in the query; sorted here by name
+        "DOC0_10-K_2024-09-28.htm: 2 chunks have chunker_version 1, manifest says 2",
+        "DOC1_10-K_2024-09-28.htm: 1 chunks have chunker_version 1, manifest says 2"]
+
+
 async def test_verify_manifest_empty_or_invalid(db):
     assert await common.verify_manifest(db, _manifest(documents={}, chunk_counts={})) == [
         "manifest lists no documents"

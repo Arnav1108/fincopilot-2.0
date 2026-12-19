@@ -129,7 +129,9 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
     missing, or DB does not match it"). Per manifest document it checks that the
     row exists in the manifest's user and conversation, has status ``ready``, has
     ``chunk_count`` equal to the manifest's count, and has exactly that many chunk
-    rows in the manifest conversation.
+    rows in the manifest conversation. Every chunk of the manifest conversation must
+    also carry the manifest's ``chunker_version`` (1 when the manifest predates it;
+    ingestion v2 req 50): one message per document with chunks of another version.
     """
     from sqlalchemy import func, select
 
@@ -180,6 +182,19 @@ async def verify_manifest(db: "AsyncSession", manifest: dict[str, Any]) -> list[
         actual = actual_counts.get(doc_id, 0)
         if actual != expected:
             errors.append(f"{name}: {actual} chunk rows in the conversation, manifest says {expected}")
+
+    version = manifest.get("chunker_version", 1)
+    wrong = await db.execute(
+        select(DocumentChunk.document_id, DocumentChunk.chunker_version, func.count())
+        .where(DocumentChunk.conversation_id == conversation_id, DocumentChunk.user_id == user_id,
+               DocumentChunk.chunker_version != version)
+        .group_by(DocumentChunk.document_id, DocumentChunk.chunker_version)
+        .order_by(DocumentChunk.document_id, DocumentChunk.chunker_version)
+    )
+    names = {doc_id: name for name, doc_id in doc_ids.items()}
+    for doc_id, found_version, n in wrong.all():
+        errors.append(f"{names.get(doc_id, doc_id)}: {n} chunks have chunker_version {found_version}, "
+                      f"manifest says {version}")
     return errors
 
 

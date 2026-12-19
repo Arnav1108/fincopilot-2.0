@@ -17,6 +17,7 @@ from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.user import User
 
 from evals import seed_corpus
+from evals.common import verify_manifest
 from evals.seed_corpus import EdgarClient
 from tests._db import TEST_DATABASE_URL
 
@@ -708,10 +709,12 @@ class FakeIngest:
     def __init__(self, behaviour="ok", fail_on=1, n_chunks=3):
         self.behaviour, self.fail_on, self.n_chunks = behaviour, fail_on, n_chunks
         self.calls: list[tuple] = []
+        self.versions: list[int | None] = []
         self.seen_files: list[bytes] = []
 
-    def __call__(self, document_id, file_path, file_type, conversation_id):
+    def __call__(self, document_id, file_path, file_type, conversation_id, chunker_version=None):
         self.calls.append((document_id, file_path, file_type, conversation_id))
+        self.versions.append(chunker_version)
         self.seen_files.append(Path(file_path).read_bytes())
         index = len(self.calls) - 1
         engine = create_engine(SYNC_TEST_URL)
@@ -728,6 +731,7 @@ class FakeIngest:
                     id=uuid.uuid4(), document_id=uuid.UUID(document_id), user_id=doc.user_id,
                     conversation_id=uuid.UUID(conversation_id) if not (bad and self.behaviour == "stray")
                     else uuid.UUID(self.stray_conversation), chunk_index=c, content=f"chunk {c}",
+                    chunker_version=chunker_version or 1,
                 ))
             count = self.n_chunks + 1 if bad and self.behaviour == "count" else self.n_chunks
             conn.execute(text("UPDATE documents SET status='ready', chunk_count=:n WHERE id=:i"),
@@ -761,9 +765,11 @@ async def test_seed_happy_path_manifest_and_rows(session_factory, seed_inputs, c
     # Test 18: manifest matches req 19 and equals the file on disk.
     assert list(manifest) == [
         "version", "corpus_sha256", "clerk_user_id", "user_id", "conversation_id",
-        "seeded_at", "documents", "chunk_counts",
+        "seeded_at", "documents", "chunk_counts", "chunker_version", "chunker_config",
     ]
     assert manifest["version"] == 1
+    assert manifest["chunker_version"] == 1 and manifest["chunker_config"] == {"window_tokens": 800, "overlap_tokens": 100}
+    assert fake.versions == [1, 1, 1]  # passed explicitly, never left to the CHUNKER setting
     assert manifest["corpus_sha256"] == seed_corpus.sha256_bytes(corpus.read_bytes())
     assert manifest["clerk_user_id"] == clerk_id
     datetime.strptime(manifest["seeded_at"], "%Y-%m-%dT%H:%M:%SZ")
@@ -1088,7 +1094,8 @@ def test_smoke_flag_is_parsed_and_independent():
 @pytest.fixture
 async def clean_eval_users(session_factory):
     """The fixed eval clerk ids exist only in the test DB here; remove them around each test."""
-    ids = (seed_corpus.EVAL_CLERK_USER_ID, seed_corpus.SMOKE_CLERK_USER_ID)
+    ids = (seed_corpus.EVAL_CLERK_USER_ID, seed_corpus.SMOKE_CLERK_USER_ID,
+           seed_corpus.V2_CLERK_USER_ID, seed_corpus.SMOKE_V2_CLERK_USER_ID)
     for cid in ids:
         await seed_corpus.delete_eval_user(session_factory, cid)
     yield
@@ -1096,16 +1103,17 @@ async def clean_eval_users(session_factory):
         await seed_corpus.delete_eval_user(session_factory, cid)
 
 
-async def _seed_target(session_factory, entries, tmp_path, corpus, smoke):
+async def _seed_target(session_factory, entries, tmp_path, corpus, smoke, chunker="v1"):
     chosen = seed_corpus.select_entries(entries, smoke)
     files = {}
     for e in chosen:
         path = tmp_path / f"{e['document']}.src"
         path.write_bytes(b"x")
         files[e["document"]] = path
-    target = seed_corpus.seed_target(smoke)
+    target = seed_corpus.seed_target(smoke, chunker)
     target["manifest_path"] = tmp_path / target["manifest_path"].name
-    return await seed_corpus.seed_documents(session_factory, chosen, files, corpus_path=corpus, **target), target
+    return await seed_corpus.seed_documents(session_factory, chosen, files, corpus_path=corpus,
+                                            chunker_version=seed_corpus.CHUNKERS[chunker], **target), target
 
 
 async def test_smoke_seed_ingests_one_filing_into_its_own_user(
@@ -1154,3 +1162,58 @@ async def test_smoke_and_full_resets_never_touch_each_other(
         session_factory, real, reset=True, **{k: v for k, v in full_target.items() if k != "conversation_title"}) is True
     assert await counts(full["user_id"]) == (0, 0)
     assert await counts(smoke2["user_id"]) == (1, 3)
+
+
+# ── seed --chunker (ingestion v2 plan S7-4a; reqs 48, 50) ─────────────────────
+
+def test_v2_seed_targets_and_flag():
+    assert seed_corpus.seed_target(False, "v2") == {
+        "clerk_user_id": "eval:rag-golden-v1-chunker-v2", "conversation_title": "RAG eval corpus v1 (chunker v2)",
+        "manifest_path": Path("evals/golden/manifest.v2.json")}
+    assert seed_corpus.seed_target(True, "v2")["manifest_path"] == Path("evals/golden/manifest.smoke.v2.json")
+    assert seed_corpus.seed_target(True, "v2")["clerk_user_id"] != seed_corpus.SMOKE_CLERK_USER_ID
+    parser = seed_corpus.build_parser()
+    assert parser.parse_args(["seed"]).chunker == "v1" and parser.parse_args(["seed", "--chunker", "v2"]).chunker == "v2"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["seed", "--chunker", "v3"])
+
+
+async def test_v2_seed_never_touches_the_v1_user_conversation_or_manifest(
+    session_factory, fake_ingest, tmp_path, clean_eval_users
+):
+    from app.ingestion.v2.config import ChunkerConfig
+
+    fake = fake_ingest()
+    real = seed_corpus.load_corpus(REAL_CORPUS)
+    v1, v1_target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=False)
+    v1_bytes = v1_target["manifest_path"].read_bytes()
+    v2, v2_target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=False, chunker="v2")
+    assert fake.versions == [1] * 10 + [2] * 10
+    assert v2_target["manifest_path"].name == "manifest.v2.json" and v1_target["manifest_path"].read_bytes() == v1_bytes
+    assert v2["clerk_user_id"] == "eval:rag-golden-v1-chunker-v2" and v2["user_id"] != v1["user_id"]
+    assert v2["conversation_id"] != v1["conversation_id"]
+    assert (v2["chunker_version"], v2["chunker_config"]) == (2, ChunkerConfig.from_settings().as_dict())
+    async with session_factory() as db:
+        assert await verify_manifest(db, v1) == [] and await verify_manifest(db, v2) == []
+        assert await verify_manifest(db, {**v2, "chunker_version": 1})  # each corpus has only its own version
+
+    # --chunker v2 --reset removes only the v2 user and manifest.
+    assert await seed_corpus.prepare_seed(
+        session_factory, real, reset=True, chunker_version=2,
+        **{k: v for k, v in v2_target.items() if k != "conversation_title"}) is True
+    assert not v2_target["manifest_path"].exists() and v1_target["manifest_path"].read_bytes() == v1_bytes
+    async with session_factory() as db:
+        assert await verify_manifest(db, v1) == []
+        assert (await db.execute(select(User).where(User.clerk_user_id == seed_corpus.V2_CLERK_USER_ID))).first() is None
+
+
+async def test_rerun_of_a_complete_v2_seed_is_a_no_op_and_a_v1_manifest_is_not_complete_for_v2(
+    session_factory, fake_ingest, tmp_path, clean_eval_users
+):
+    fake_ingest()
+    real = seed_corpus.load_corpus(REAL_CORPUS)
+    _, target = await _seed_target(session_factory, real, tmp_path, REAL_CORPUS, smoke=False, chunker="v2")
+    args = {k: v for k, v in target.items() if k != "conversation_title"}
+    assert await seed_corpus.prepare_seed(session_factory, real, reset=False, chunker_version=2, **args) is False
+    assert not await seed_corpus.is_fully_seeded(session_factory, target["clerk_user_id"], target["manifest_path"],
+                                                 real, chunker_version=1)
