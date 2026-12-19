@@ -235,7 +235,7 @@ async def test_offline_smoke_run_is_written_and_rejected_only_as_offline(
     assert config["offline"] is True and config["smoke"] is True
     assert (config["FUSION"], config["FTS_MODE"], config["RERANK_PROVIDER"]) == (fusion, fts_mode, provider)
     assert config["RERANK_MODEL"] == VENDOR_MODELS.get(provider, "")
-    assert out["schema_version"] == 5
+    assert out["schema_version"] == 6
     summary = out["summary"]
     assert summary["n_answerable"] == 3 and summary["n_errors"] == 0 and summary["complete"] is True
     assert out["skipped_unanswerable"] == {"count": 1, "ids": ["e004"]}

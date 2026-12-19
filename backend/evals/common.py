@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import re
@@ -241,6 +242,59 @@ RECORDED_SETTINGS = (
         for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE")
     ),
 )
+
+# Ingestion v2 settings (spec req 51; plan S7-4b). Recorded in retrieval snapshots only:
+# the answers snapshot, and so run_answers.SCHEMA_VERSION 2, are unchanged (plan "Schema versions").
+CHUNKER_SETTINGS = (
+    "CHUNKER", "RERANK_WITH_HEADER", "FISCAL_FILTER", "RERANK_DOC_MAX_TOKENS", "SYNTH_CHUNK_LABEL",
+    "EMBEDDING_BATCH_MAX_TOKENS", "EMBEDDING_INPUT_MAX_TOKENS",
+)
+
+
+def nearest_rank(ordered: list[int], pct: float) -> int | None:
+    """The nearest-rank percentile of an ascending list, or None when it is empty."""
+    if not ordered:
+        return None
+    return ordered[max(1, math.ceil(pct / 100 * len(ordered))) - 1]
+
+
+async def chunker_snapshot(db: "AsyncSession", manifest: dict[str, Any], conversation_id: uuid.UUID) -> dict[str, Any]:
+    """The chunker keys of a retrieval snapshot (spec req 51).
+
+    ``chunker_config`` is read from the manifest, never from the environment: it is the
+    configuration the corpus was built with (null for a manifest that predates it).
+    ``chunker_versions_in_scope`` counts the conversation's chunks per version (JSON keys
+    are strings). Corpus stats count cl100k tokens of each chunk's stored ``content``.
+    """
+    import tiktoken
+    from sqlalchemy import func, select
+
+    from app.config import settings
+    from app.ingestion.v2.chunker import header_format_sha256
+    from app.models.document import DocumentChunk
+
+    out: dict[str, Any] = {name: getattr(settings, name) for name in CHUNKER_SETTINGS}
+    in_conversation = DocumentChunk.conversation_id == conversation_id
+    versions = await db.execute(
+        select(DocumentChunk.chunker_version, func.count()).where(in_conversation)
+        .group_by(DocumentChunk.chunker_version).order_by(DocumentChunk.chunker_version)
+    )
+    out["chunker_versions_in_scope"] = {str(version): n for version, n in versions.all()}
+    out["chunker_config"] = manifest.get("chunker_config")
+    out["header_format_sha256"] = header_format_sha256()
+    rows = (await db.execute(select(DocumentChunk.content, DocumentChunk.chunk_type).where(in_conversation))).all()
+    enc = tiktoken.get_encoding("cl100k_base")
+    tokens = sorted(len(enc.encode(content, disallowed_special=())) for content, _ in rows)
+    n = len(tokens)
+    out["corpus_stats"] = {
+        "chunks": n,
+        "tokens_mean": round(sum(tokens) / n, 1) if n else None,
+        "tokens_p95": nearest_rank(tokens, 95),
+        "tokens_max": tokens[-1] if n else None,
+        "table_chunk_share": round(sum(1 for _, kind in rows if kind == "table") / n, 4) if n else None,
+    }
+    return out
+
 
 # Settings whose values must never appear in any eval output (spec reqs 7, 79).
 SECRET_SETTINGS = (
@@ -504,6 +558,8 @@ async def config_snapshot(
             .where(DocumentChunk.conversation_id == conversation_id)
         )
     ).scalar_one()
+    if runner == "retrieval":
+        snapshot.update(await chunker_snapshot(db, manifest, conversation_id))
 
     snapshot["golden_sha256"] = file_sha256(golden_path)
     snapshot["golden_question_count"] = _golden_question_count(golden_path)

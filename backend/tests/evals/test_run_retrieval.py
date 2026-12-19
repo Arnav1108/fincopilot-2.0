@@ -202,7 +202,7 @@ async def test_golden_run_k5_json_shape(session_factory, corpus, openai_mock, sp
     assert code == 0
     out = _only_json(tmp_path)
 
-    assert out["kind"] == "retrieval" and out["schema_version"] == 5 and out["mode"] == "golden"
+    assert out["kind"] == "retrieval" and out["schema_version"] == 6 and out["mode"] == "golden"
     uuid.UUID(out["run_id"])
     assert out["config"]["runner"] == "retrieval" and out["config"]["smoke"] is False
     summary = out["summary"]
@@ -865,7 +865,7 @@ async def test_include_unanswerable_adds_the_diagnostic_and_k10_rerank_scores(
     code = await run_retrieval.run(_args(corpus, tmp_path, include_unanswerable=True), session_factory=session_factory)
     assert code == 0
     out = _only_json(tmp_path)
-    assert out["schema_version"] == 5 and out["include_unanswerable"] is True
+    assert out["schema_version"] == 6 and out["include_unanswerable"] is True
     # One call per unanswerable question, top_k=RERANK_MAX with a trace (req 85).
     assert [kw for q, kw in spy if q == GOLDEN[3]["question"]] == [
         {"top_k": settings.RERANK_MAX, "return_trace": True, "_positional": ()}]
