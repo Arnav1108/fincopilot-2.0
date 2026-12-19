@@ -11,7 +11,8 @@ import asyncio
 import json
 import os
 import uuid
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -337,3 +338,104 @@ async def test_unanswerable_diagnostic_feeds_calibrate_floor(session_factory, sy
     assert calibrate_floor.main(["--retrieval", str(path)]) == 0
     report = path.with_name(f"{path.stem}-floor.md")
     assert "Proposed RERANK_FLOOR = " in report.read_text(encoding="utf-8")
+
+
+# ── Ingestion v2 plan S7-5 (req 54): a v1 and a v2 corpus seeded through seed_corpus ──
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+SEED_FILINGS = [  # (corpus.json entry without sha256, fixture file)
+    ({"ticker": "EXMP", "cik": 9999001, "form": "10-K", "accession": "0009999001-26-000001",
+      "period_of_report": "2026-09-26", "filing_date": "2026-11-01", "primary_document": "exmp-10k.htm",
+      "document": "EXMP_10-K_2026-09-26.htm"}, "sec_like_10k.html"),
+    ({"ticker": "EXMP", "cik": 9999001, "form": "10-Q", "accession": "0009999001-27-000002",
+      "period_of_report": "2026-12-26", "filing_date": "2027-02-01", "primary_document": "exmp-10q.htm",
+      "document": "EXMP_10-Q_2026-12-26.htm"}, "sec_like_10q.html"),
+]
+SEED_QUOTES = (
+    "Statement 0 notes that revenue expenditure currency backlog licensing amortization commodity payables",
+    "Statement 5000 notes that payables liquidity demand outlook hardware taxation dividend lease margin",
+)
+SEED_GOLDEN = [
+    {"id": f"s00{i + 1}", "question": f"What does statement {n} note about {topic}?", "category": "narrative",
+     "answerable": True, "evidence": [{"document": SEED_FILINGS[i][0]["document"], "answer_quote": SEED_QUOTES[i],
+                                       "answer_pages": None}],
+     "reference_answer": "...", "key_figures": []}
+    for i, (n, topic) in enumerate(((0, "revenue expenditure and currency backlog"), (5000, "payables and taxation")))
+] + [GOLDEN[3]]
+
+
+def _fake_embedding_client() -> MagicMock:
+    """The ingestion task's OpenAI client: fake_embed vectors, so offline queries rank by overlap."""
+    client = MagicMock()
+    client.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+        data=[MagicMock(embedding=fakes._fake_vector(text)) for text in input])
+    return client
+
+
+@pytest.fixture
+async def seeded_corpora(session_factory, tmp_path, monkeypatch):
+    """The two fixture filings seeded once per chunker by seed_corpus.seed_documents, which
+    runs the production ingest_document in-process (test DB, fake embeddings, no network)."""
+    from evals import seed_corpus
+    from tests._sync_db import sync_session_factory
+
+    entries, files = [], {}
+    for entry, name in SEED_FILINGS:
+        entries.append({**entry, "sha256": seed_corpus.sha256_bytes((FIXTURES / name).read_bytes())})
+        files[entry["document"]] = FIXTURES / name
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(json.dumps(entries), encoding="utf-8")
+    golden = tmp_path / "seed-golden.jsonl"
+    golden.write_text("".join(json.dumps(q) + "\n" for q in SEED_GOLDEN), encoding="utf-8")
+    clerk_ids, out = [], {}
+    with sync_session_factory() as sync_factory:
+        monkeypatch.setattr("app.tasks.ingestion._SessionLocal", sync_factory)
+        monkeypatch.setattr("app.tasks.ingestion.openai.OpenAI", lambda *a, **k: _fake_embedding_client())
+        monkeypatch.setattr("app.tasks.ingestion.time.sleep", lambda _s: None)
+        try:
+            for chunker in ("v1", "v2"):
+                target = seed_corpus.seed_target(False, chunker)
+                target["clerk_user_id"] += f":e2e-{uuid.uuid4()}"  # never the real eval user
+                target["manifest_path"] = tmp_path / target["manifest_path"].name
+                clerk_ids.append(target["clerk_user_id"])
+                manifest = await seed_corpus.seed_documents(
+                    session_factory, entries, files, corpus_path=corpus,
+                    chunker_version=seed_corpus.CHUNKERS[chunker], **target)
+                out[chunker] = {"manifest": manifest, "manifest_path": target["manifest_path"],
+                                "golden_path": golden, "out": tmp_path / f"results-{chunker}"}
+            yield out
+        finally:
+            async with session_factory() as db:
+                await db.execute(delete(User).where(User.clerk_user_id.in_(clerk_ids)))
+                await db.commit()
+
+
+async def test_offline_smoke_over_a_v1_and_a_v2_seeded_corpus(
+    session_factory, seeded_corpora, bootstrap_env, capsys, monkeypatch
+):
+    from app.ingestion.v2.config import ChunkerConfig
+    from evals.common import verify_manifest
+    from evals.seed_corpus import V1_CHUNKER_CONFIG
+
+    v1, v2 = seeded_corpora["v1"]["manifest"], seeded_corpora["v2"]["manifest"]
+    assert (v1["chunker_version"], v2["chunker_version"]) == (1, 2) and v1["user_id"] != v2["user_id"]
+    for chunker, version, chunker_config in (("v1", 1, V1_CHUNKER_CONFIG),
+                                             ("v2", 2, ChunkerConfig.from_settings().as_dict())):
+        corpus = seeded_corpora[chunker]
+        async with session_factory() as db:
+            assert await verify_manifest(db, corpus["manifest"]) == []
+        code, path, out, _, _ = await _smoke(corpus, session_factory, monkeypatch)
+        assert code == 0, chunker
+        config, summary = out["config"], out["summary"]
+        assert out["schema_version"] == 6 and config["offline"] is True
+        assert summary["n_answerable"] == 2 and summary["n_errors"] == 0 and summary["complete"] is True
+        n = sum(corpus["manifest"]["chunk_counts"].values())
+        assert config["chunker_versions_in_scope"] == {str(version): n} and config["corpus_stats"]["chunks"] == n
+        assert config["chunker_config"] == chunker_config
+        share = config["corpus_stats"]["table_chunk_share"]
+        assert share > 0 if chunker == "v2" else share == 0.0
+        capsys.readouterr()
+        assert check_results.main(["--retrieval-only", "--smoke", "--retrieval", str(path)]) == 1
+        fails = [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL ")]
+        assert fails == ["FAIL retrieval: config.offline is true: an offline run is never a smoke or baseline run "
+                         "(spec req 91d)"], chunker
