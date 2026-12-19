@@ -238,6 +238,34 @@ def select_chunker(file_type: str, version: int) -> int:
     return 2 if version == 2 and file_type.lower() in V2_FILE_TYPES else 1
 
 
+# ── Failure handling (ingestion v2 req 55, Q6, A4) ────────────────────────────
+
+def _is_retryable(exc: BaseException) -> bool:
+    """429, 5xx, timeouts and connection errors are retried; every other API error is not (A4)."""
+    if isinstance(exc, (openai.RateLimitError, openai.InternalServerError,
+                        openai.APITimeoutError, openai.APIConnectionError)):
+        return True
+    return isinstance(exc, openai.APIStatusError) and exc.status_code >= 500
+
+
+def _record_failure(db, document_id: str, message: str, log, **fields) -> None:
+    """Roll back, mark the document failed with *message* and log it; never raises."""
+    log.error("task_failed", error=message, **fields)
+    try:
+        db.rollback()
+        doc = db.get(Document, uuid.UUID(document_id))
+        if doc is None:
+            log.error("document_row_missing")
+            return
+        doc.status = DocumentStatus.failed
+        doc.error_message = message
+        doc.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        _publish_status(document_id, "failed", error_message=message)
+    except Exception as exc:  # the failure itself could not be stored
+        log.error("failure_not_recorded", error=str(exc))
+
+
 # ── Task ──────────────────────────────────────────────────────────────────────
 
 @celery_app.task(bind=True, max_retries=3, name="app.tasks.ingestion.ingest_document")
@@ -268,6 +296,9 @@ def ingest_document(
 
         # 1. Fetch document and set processing
         doc = db.get(Document, uuid.UUID(document_id))
+        if doc is None:
+            log.error("document_row_missing")
+            return
         doc.status = DocumentStatus.processing
         doc.updated_at = datetime.now(timezone.utc)
         db.commit()
@@ -284,6 +315,7 @@ def ingest_document(
 
         # 3. Guard: not enough extractable text
         if len(full_text.strip()) < 50:
+            log.warning("no_extractable_text", char_count=len(full_text))
             doc.status = DocumentStatus.failed
             doc.error_message = "no extractable text"
             doc.updated_at = datetime.now(timezone.utc)
@@ -309,19 +341,15 @@ def ingest_document(
                 all_embeddings.extend([e.embedding for e in response.data])
                 if i + BATCH_SIZE < len(chunk_dicts):
                     time.sleep(1)
-        except (openai.APIError, openai.RateLimitError) as exc:
-            db.rollback()
-            if self.request.retries >= self.max_retries:
-                doc = db.get(Document, uuid.UUID(document_id))
-                doc.status = DocumentStatus.failed
-                doc.error_message = str(exc)
-                doc.updated_at = datetime.now(timezone.utc)
-                db.commit()
-                _publish_status(document_id, "failed", error_message=str(exc))
-                log.error("task_failed", error=str(exc))
-                return
-            log.warning("task_failed_retrying", error=str(exc), retry_number=self.request.retries)
-            raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))
+        except openai.APIError as exc:
+            retryable = _is_retryable(exc)
+            if retryable and self.request.retries < self.max_retries:
+                db.rollback()  # the document stays processing until the retry
+                log.warning("task_failed_retrying", error=str(exc), retry_number=self.request.retries)
+                raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))
+            _record_failure(db, document_id, str(exc), log, retryable=retryable,
+                            status_code=getattr(exc, "status_code", None), retries=self.request.retries)
+            return
 
         log.info("embedding_complete")
 
@@ -375,18 +403,7 @@ def ingest_document(
         raise
 
     except Exception as exc:
-        db.rollback()
-        log.error("task_failed", error=str(exc))
-        try:
-            doc = db.get(Document, uuid.UUID(document_id))
-            if doc is not None:
-                doc.status = DocumentStatus.failed
-                doc.error_message = str(exc)
-                doc.updated_at = datetime.now(timezone.utc)
-                db.commit()
-                _publish_status(document_id, "failed", error_message=str(exc))
-        except Exception:
-            pass
+        _record_failure(db, document_id, str(exc), log)
 
     finally:
         db.close()

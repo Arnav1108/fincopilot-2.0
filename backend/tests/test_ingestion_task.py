@@ -18,6 +18,7 @@ from tests.fixtures import _record_ingestion_v1 as _record
 # ingest_document(document_id, file_path, file_type, conversation_id)
 _FILE_TYPE = "pdf"
 _CONVERSATION_ID = str(uuid.uuid4())
+_REQUEST = httpx.Request("POST", "https://api.openai.com/v1/embeddings")  # never sent
 
 
 def _make_text(n_tokens: int) -> str:
@@ -119,11 +120,9 @@ class TestIngestDocument:
 
     @staticmethod
     def _failing_openai() -> MagicMock:
-        """OpenAI client whose embeddings call raises a retryable APIError (no network)."""
+        """OpenAI client whose embeddings call raises a retryable error (A4: connection; no network)."""
         mock_client = MagicMock()
-        mock_client.embeddings.create.side_effect = openai.APIError(
-            "upstream error", request=httpx.Request("POST", "https://api.openai.com/v1/embeddings"), body=None
-        )
+        mock_client.embeddings.create.side_effect = openai.APIConnectionError(request=_REQUEST)
         return MagicMock(return_value=mock_client)
 
     @staticmethod
@@ -273,6 +272,122 @@ class TestIngestDocument:
         chunks = mock_db.add_all.call_args.args[0]
         assert chunks and mock_doc.status == DocumentStatus.ready
         assert {(c.ticker, c.form_type) for c in chunks} == {(chunk_ticker, DocumentType.filing_10q)}
+
+
+# ── Failure paths (plan S6-1; req 55 amended by Q6; A4) ───────────────────────
+
+def _status_error(cls, status: int):
+    return cls(f"status {status}", response=httpx.Response(status, request=_REQUEST), body=None)
+
+
+ERRORS = {  # name -> (exception, retryable)
+    "400": (_status_error(openai.BadRequestError, 400), False),
+    "401": (_status_error(openai.AuthenticationError, 401), False),
+    "404": (_status_error(openai.NotFoundError, 404), False),
+    "429": (_status_error(openai.RateLimitError, 429), True),
+    "500": (_status_error(openai.InternalServerError, 500), True),
+    "503": (_status_error(openai.APIStatusError, 503), True),
+    "timeout": (openai.APITimeoutError(request=_REQUEST), True),
+    "connection": (openai.APIConnectionError(request=_REQUEST), True),
+}
+
+
+class TestFailurePaths:
+    PAGE = "The quick brown fox jumps over the lazy dog. " * 7
+
+    def _run(self, *, db=None, reader=None, embed_error=None, retries=0, retry_raises=True):
+        """Run the task with mocks; returns (result, db, doc, logs, retry mock)."""
+        from structlog.testing import capture_logs
+
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = TestIngestDocument._mock_db(doc_id)
+        mock_db = db or mock_db
+        client = MagicMock()
+        client.embeddings.create.side_effect = embed_error
+        reader = reader or patch("app.tasks.ingestion.pypdf.PdfReader",
+                                 return_value=TestIngestDocument._mock_reader(self.PAGE))
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), reader, \
+             patch("app.tasks.ingestion.openai.OpenAI", return_value=client), \
+             patch.object(ingest_document, "retry", side_effect=Retry("retrying", None)) as retry, \
+             capture_logs() as logs:
+            result = ingest_document.apply(args=[doc_id, "/nonexistent/fake.pdf", _FILE_TYPE, _CONVERSATION_ID],
+                                           retries=retries)
+        return result, mock_db, mock_doc, logs, retry
+
+    @staticmethod
+    def _event(logs, name):
+        return [e for e in logs if e["event"] == name]
+
+    @pytest.mark.parametrize("name", sorted(ERRORS))
+    def test_is_retryable_pins_each_class_and_status(self, name):
+        from app.tasks.ingestion import _is_retryable
+
+        exc, retryable = ERRORS[name]
+        assert _is_retryable(exc) is retryable
+        assert _is_retryable(openai.APIError("bare", request=_REQUEST, body=None)) is False
+        assert _is_retryable(ValueError("x")) is False
+
+    @pytest.mark.parametrize("name", [n for n in sorted(ERRORS) if ERRORS[n][1]])
+    def test_retryable_error_with_retries_left_stays_processing_and_retries(self, name):
+        result, db, doc, logs, retry = self._run(embed_error=ERRORS[name][0])
+        assert result.state == "RETRY" and retry.call_count == 1
+        assert doc.status == DocumentStatus.processing and db.rollback.called
+        assert self._event(logs, "task_failed_retrying")[0]["log_level"] == "warning"
+        assert not self._event(logs, "task_failed")
+
+    @pytest.mark.parametrize("name", [n for n in sorted(ERRORS) if ERRORS[n][1]])
+    def test_retryable_error_with_retries_exhausted_fails_the_document(self, name):
+        exc = ERRORS[name][0]
+        result, db, doc, logs, retry = self._run(embed_error=exc, retries=ingest_document.max_retries)
+        assert result.state == "SUCCESS" and not retry.called  # returned, not raised
+        assert doc.status == DocumentStatus.failed and doc.error_message == str(exc)
+        (event,) = self._event(logs, "task_failed")
+        assert event["log_level"] == "error" and event["retryable"] is True
+
+    @pytest.mark.parametrize("name", [n for n in sorted(ERRORS) if not ERRORS[n][1]])
+    def test_non_retryable_api_error_fails_at_once_without_retry(self, name):
+        exc = ERRORS[name][0]
+        result, db, doc, logs, retry = self._run(embed_error=exc)
+        assert result.state == "SUCCESS" and not retry.called and db.rollback.called
+        assert doc.status == DocumentStatus.failed and doc.error_message == str(exc)
+        (event,) = self._event(logs, "task_failed")
+        assert event["log_level"] == "error" and event["retryable"] is False
+        assert event["status_code"] == int(name)
+        db.add_all.assert_not_called()
+
+    def test_no_extractable_text_warns_and_fails(self):
+        result, db, doc, logs, retry = self._run(
+            reader=patch("app.tasks.ingestion.pypdf.PdfReader", return_value=TestIngestDocument._mock_reader("")))
+        assert result.state == "SUCCESS" and doc.status == DocumentStatus.failed
+        assert doc.error_message == "no extractable text"
+        assert self._event(logs, "no_extractable_text")[0]["log_level"] == "warning"
+
+    def test_any_other_exception_rolls_back_and_fails(self):
+        result, db, doc, logs, retry = self._run(
+            reader=patch("app.tasks.ingestion.pypdf.PdfReader", side_effect=RuntimeError("corrupt pdf")))
+        assert result.state == "SUCCESS" and not retry.called and db.rollback.called
+        assert doc.status == DocumentStatus.failed and doc.error_message == "corrupt pdf"
+        (event,) = self._event(logs, "task_failed")
+        assert event["log_level"] == "error" and event["error"] == "corrupt pdf"
+
+    def test_document_row_missing_is_logged(self):
+        db = MagicMock()
+        db.get.return_value = None
+        result, db, _, logs, retry = self._run(db=db)
+        assert result.state == "SUCCESS" and not retry.called
+        (event,) = self._event(logs, "document_row_missing")
+        assert event["log_level"] == "error" and "document_id" in event
+        db.add_all.assert_not_called()
+        db.commit.assert_not_called()
+
+    def test_failure_that_cannot_be_recorded_is_logged(self):
+        db, doc = TestIngestDocument._mock_db(str(uuid.uuid4()))
+        db.get.side_effect = [doc, RuntimeError("database gone")]  # first fetch works, the failure write does not
+        result, db, _, logs, retry = self._run(
+            db=db, reader=patch("app.tasks.ingestion.pypdf.PdfReader", side_effect=RuntimeError("corrupt pdf")))
+        assert result.state == "SUCCESS"
+        (event,) = self._event(logs, "failure_not_recorded")
+        assert event["log_level"] == "error" and event["error"] == "database gone"
 
 
 # ── Integration: real test database (create_all schema), embeddings faked ──────
