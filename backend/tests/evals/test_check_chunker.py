@@ -1,4 +1,4 @@
-"""check_chunker version 0 (ingestion-v2 spec req 52; plan S3-4). Offline: local files only, no DB."""
+"""check_chunker (ingestion-v2 spec req 52; plan S3-4, S4-3, S5-4). Offline: local files only, no DB."""
 import hashlib
 import json
 import re
@@ -30,8 +30,24 @@ def corpus(tmp_path):
     return tmp_path, entries
 
 
+ROWS_QUOTE = "Americas | $ 178,353 | 4 % | $ 167,045 Greater China | 82,378"  # spans two table rows
+
+
+def golden(tmp_path, *questions: list[tuple[str, str]]) -> None:
+    """Write golden.jsonl: one question per list of (document, answer_quote) items."""
+    lines = [json.dumps({"id": f"q{n:03d}", "question": "What does the filing say here?",
+                         "category": "figure_table" if len(items) == 1 else "cross_period", "answerable": True,
+                         "evidence": [{"document": d, "answer_quote": a, "answer_pages": None} for d, a in items],
+                         "reference_answer": "x", "key_figures": []})
+             for n, items in enumerate(questions, start=1)]
+    (tmp_path / "golden.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _run(tmp_path, *extra):
+    if not (tmp_path / "golden.jsonl").exists():
+        golden(tmp_path, [(K, ROWS_QUOTE)])
     return check_chunker.main(["--chunker", "v2", "--cache", str(tmp_path / "cache"),
+                               "--golden", str(tmp_path / "golden.jsonl"),
                                "--corpus", str(tmp_path / "corpus.json"),
                                "--confirmed", str(tmp_path / "fiscal_confirmed.json"), *extra])
 
@@ -46,7 +62,7 @@ def test_fixtures_hold_the_invariant_and_report_tables_facts_and_hidden(corpus, 
     assert "invariant failures: 0\nfact mismatches: 0\nabsent dei names: 0\n" in out
     tables = [ln for ln in out.splitlines() if ln.startswith("    table ")]
     assert tables and all(ln.endswith(" ok") for ln in tables) and any(" layout " in ln for ln in tables)
-    assert any(" data " in ln for ln in tables) and out.rstrip().endswith("0 invariant failure(s)")
+    assert any(" data " in ln for ln in tables) and out.rstrip().endswith("0 invariant failure(s), 0 zero-match item(s)")
 
 
 @pytest.mark.parametrize("name, fake, expect", [
@@ -130,3 +146,45 @@ def test_section_detection_failure_lists_the_first_5_candidates_and_is_not_an_ex
     assert r["candidates"] == ["PART I", "PART II", "PART III", "Item 1. A", "PART IV"]
     assert r["unsectioned"] == 1.0
     assert check_chunker.section_report(blocks, "8-K", None)["in_range"]  # no proposed range: not flagged
+
+# ── S5-4: quote validity ──────────────────────────────────────────────────────
+
+def test_a_quote_spanning_two_table_rows_matches_under_v2_and_counts_are_printed(corpus, capsys):
+    assert _run(corpus[0]) == 0
+    out = capsys.readouterr().out
+    row = re.search(rf"^  q001\s+0\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)  {re.escape(K)}$", out, re.M)
+    assert row and int(row[3]) >= 1 and int(row[4]) >= int(row[3])  # v2 own >= 1, corpus >= own
+    assert "zero-match items (v2): 0\n" in out and "zero-match items (v1): 0\n" in out
+    assert re.search(r"v2 chunks: \d+ \(tables \d+\); max header\+text \d+ tokens", out)
+
+
+def test_a_zero_match_item_exits_1_and_is_listed(corpus, capsys):
+    golden(corpus[0], [(K, ROWS_QUOTE)], [(Q, "this sentence appears nowhere in either synthetic filing")])
+    assert _run(corpus[0]) == 1
+    out = capsys.readouterr().out
+    assert f"zero-match items (v2): 1\n  q002 evidence[0] {Q}\n" in out
+    assert out.rstrip().endswith("2 zero-match item(s)")  # v1 and v2 both miss it
+
+
+def test_a_quote_matching_only_another_document_is_a_zero_match(corpus, capsys):
+    golden(corpus[0], [(Q, "Facility number 000 revenue | Region 0 | 1,000 | (200) | 800")])  # a 10-K-only table
+    assert _run(corpus[0]) == 1
+    row = re.search(rf"^  q001\s+0\s+0\s+(\d+)\s+0\s+(\d+)  {re.escape(Q)}$", capsys.readouterr().out, re.M)
+    assert row and int(row[2]) >= 1  # found in the corpus, not in its own document
+
+
+def test_a_labelling_hit_is_a_warning_and_exits_0(corpus, capsys):
+    golden(corpus[0], [(K, "Statement 0 notes that revenue expenditure currency backlog"),
+                       (K, "Statement 1 notes that supply guidance cloud litigation")])
+    assert _run(corpus[0]) == 0
+    out = capsys.readouterr().out
+    assert re.search(rf"labelling-rule hits \(v2, warnings\): 1\n  q001: one chunk \({re.escape(K)} #\d+\) "
+                     r"is relevant to every item\n", out)
+
+
+def test_anchors_are_an_exact_prefilter():
+    quote = check_chunker.normalise("Total net sales increased 6% to $416,161 million in fiscal 2026 " * 3)
+    windows = check_chunker.quote_windows(quote)
+    pieces = check_chunker.anchors(quote)
+    assert all(any(p in w for p in pieces) for w in windows)  # every window holds an anchor
+    assert check_chunker.anchors("short quote") == ("short quote",) and check_chunker.anchors("") == ()
