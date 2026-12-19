@@ -1,0 +1,149 @@
+"""Plan S8-1: re-ingestion of one document (test database, fake embeddings)."""
+import tempfile
+import threading
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+from sqlalchemy import create_engine, select, text, update
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
+
+from app.config import settings
+from app.maintenance import reingest as R
+from app.models.document import Document, DocumentChunk, DocumentSource, DocumentStatus
+from app.tasks.ingestion import ingest_document
+from tests._db import TEST_DATABASE_NAME
+from tests._sync_db import delete_user, make_document, sync_test_db_url
+from tests.fixtures import _record_ingestion_v1 as _record
+
+SEC_10K = _record.FIXTURE_PATH.parent / "sec_like_10k.html"
+
+
+def _client(dims=1536, fail=None) -> MagicMock:
+    def create(model, input):  # noqa: A002
+        if fail is not None:
+            raise fail
+        return MagicMock(data=[MagicMock(embedding=[0.01] * dims) for _ in input])
+
+    client = MagicMock()
+    client.embeddings.create.side_effect = create
+    return client
+
+
+class Env:
+    def __init__(self, sf):
+        self.sf, self.users = sf, []
+
+    def document(self, *, source_url=None, retain=True, filename="exmp-10k.html", ingest=True):
+        """A document ingested with v1 by the real task (an upload is retained when *retain*)."""
+        user_id, conv_id, doc_id = make_document(self.sf, filename=filename, ticker=" exmp ", source_url=source_url)
+        self.users.append(user_id)
+        if ingest:
+            with tempfile.NamedTemporaryFile("wb", suffix=".html", delete=False) as fh:  # the task deletes it
+                fh.write(SEC_10K.read_bytes())
+            with patch("app.tasks.ingestion._SessionLocal", self.sf), \
+                 patch("app.tasks.ingestion.openai.OpenAI", return_value=_client()), \
+                 patch("app.tasks.ingestion.time.sleep"), patch.object(settings, "RETAIN_UPLOADS", retain):
+                ingest_document.apply(args=[str(doc_id), fh.name, "html", str(conv_id)], kwargs={"chunker_version": 1})
+        return doc_id
+
+    def reingest(self, doc_id, target=2, client=None):
+        """Only this module's openai and time are patched (other threads keep the real ones)."""
+        with patch.object(R, "openai", MagicMock(OpenAI=MagicMock(return_value=client or _client()))), \
+             patch.object(R, "time"):
+            return R.reingest_document(doc_id, target, session_factory=self.sf)
+
+    def state(self, doc_id):
+        with self.sf() as s:
+            doc = s.get(Document, doc_id)
+            rows = s.execute(select(DocumentChunk.id, DocumentChunk.content, DocumentChunk.chunker_version)
+                             .where(DocumentChunk.document_id == doc_id).order_by(DocumentChunk.chunk_index)).all()
+            return (doc.status, doc.chunk_count, doc.chunker_version, doc.fiscal_year), [tuple(r) for r in rows]
+
+
+@pytest.fixture
+def env():
+    # lock_timeout: a test that waits on a row lock fails instead of hanging the suite.
+    engine = create_engine(sync_test_db_url(), poolclass=NullPool, connect_args={"options": "-c lock_timeout=30000"})
+    assert engine.url.database == TEST_DATABASE_NAME
+    e = Env(sessionmaker(bind=engine))
+    yield e  # pytest runs the teardown below after a failed test as well
+    for user_id in e.users:
+        delete_user(e.sf, user_id)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("client", [_client(fail=RuntimeError("embedding down")), _client(dims=3)], ids=["embed", "insert"])
+def test_reingest_swap_atomic(env, client):  # a failure at the embed step, then inside the transaction
+    doc_id = env.document()
+    before = env.state(doc_id)
+    result = env.reingest(doc_id, client=client)
+    assert result.status == "failed" and result.reason
+    assert env.state(doc_id) == before and before[0][:3] == (DocumentStatus.ready, len(before[1]), 1)
+
+
+def test_reingest_idempotent(env):
+    doc_id = env.document()
+    v1_rows = env.state(doc_id)[1]
+    result = env.reingest(doc_id)
+    after = env.state(doc_id)
+    assert (result.status, result.from_version, result.to_version, result.chunk_count) == ("replaced", 1, 2, len(after[1]))
+    assert after[0][:3] == (DocumentStatus.ready, len(after[1]), 2) and {r[2] for r in after[1]} == {2}
+    again = env.reingest(doc_id)
+    assert again.status == "skipped_current" and env.state(doc_id) == after
+    back = env.reingest(doc_id, target=1)  # the rollback path: v1 again, facts cleared
+    (_, _, version, fiscal_year), rows = env.state(doc_id)
+    assert (back.status, version, fiscal_year, [r[1] for r in rows]) == ("replaced", 1, None, [r[1] for r in v1_rows])
+
+
+def test_reingest_concurrent_skips(env):
+    doc_id = env.document()
+    holder = env.sf()  # another run that holds the row lock and reaches v2 first
+    holder.execute(select(Document.id).where(Document.id == doc_id).with_for_update())
+    holder.execute(update(Document).where(Document.id == doc_id).values(chunker_version=2))
+    out = []
+    worker = threading.Thread(target=lambda: out.append(env.reingest(doc_id)))
+    waiting = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                   "AND wait_event_type = 'Lock'")
+    try:
+        worker.start()
+        for _ in range(600):  # up to 30 s for the worker to block on the row lock
+            with env.sf() as s:
+                if not worker.is_alive() or s.execute(waiting).scalar():
+                    break
+            time.sleep(0.05)
+        assert worker.is_alive(), "the re-ingestion did not wait for the lock"
+        holder.commit()
+    finally:
+        holder.close()
+        worker.join(timeout=30)
+    (result,) = out
+    assert result.status == "skipped_current" and "first" in result.reason
+    assert {r[2] for r in env.state(doc_id)[1]} == {1}  # the waiting run wrote nothing
+
+
+def test_reingest_scope_from_document(env):
+    # Also: a retained upload re-ingests from its stored bytes, which stay as they were.
+    doc_id = env.document()
+    result = env.reingest(doc_id)
+    with env.sf() as s:
+        doc = s.get(Document, doc_id)
+        scopes = set(s.execute(select(DocumentChunk.user_id, DocumentChunk.conversation_id, DocumentChunk.ticker,
+                                      DocumentChunk.form_type).where(DocumentChunk.document_id == doc_id)).all())
+        stored = s.execute(select(DocumentSource.content).where(DocumentSource.document_id == doc_id)).scalar_one()
+    assert result.status == "replaced" and scopes == {(doc.user_id, doc.conversation_id, "EXMP", doc.doc_type)}
+    assert stored == SEC_10K.read_bytes()
+
+
+@pytest.mark.parametrize("kwargs, status, reason", [
+    ({"retain": False}, "skipped_no_source", "upload predates retention; left at v1"),
+    ({"source_url": "https://example.com/exmp-10k.htm"}, "skipped_unsupported_source", "no retained upload"),
+    ({"filename": "notes.docx", "ingest": False}, "skipped_current", "already at v1"),  # v2 never covers DOCX
+])
+def test_a_skip_changes_nothing(env, kwargs, status, reason):
+    doc_id = env.document(**kwargs)
+    before = env.state(doc_id)
+    result = env.reingest(doc_id)
+    assert (result.status, result.reason) == (status, reason)
+    assert env.state(doc_id) == before

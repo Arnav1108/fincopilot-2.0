@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 from celery.exceptions import Retry
 from docx import Document as DocxDocument
 from docx.oxml.ns import qn as _oxml_qn
-from sqlalchemy import create_engine, delete
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
 
 from app.celery_app import celery_app
@@ -362,15 +362,23 @@ def _v2_chunks(parsed: ParsedDocument, doc, file_type: str, log) -> list[dict]:
 
 # ── Replace-on-rerun write (ingestion v2 req 41 amended by Q14) ───────────────
 
-def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict, source=None):
+def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict, source=None,
+                    unless_version: int | None = None):
     """Lock the document row, delete its chunks, insert *chunks*, set *doc_fields*, commit.
 
     One transaction: a failure anywhere before the commit (the caller rolls back) leaves
     the old chunks and document fields as they were. ``SELECT ... FOR UPDATE`` makes a
     concurrent rerun of the same document wait for this one. A *source* row (retained
     upload, Q1) replaces the document's previous one in the same transaction. Returns
-    the document.
+    the document; with *unless_version* (re-ingestion, plan S8-1), returns None and
+    changes nothing when the locked row already has that ``chunker_version``.
     """
+    if unless_version is not None:  # a scalar read under the lock: never a stale ORM copy
+        current = db.execute(select(Document.chunker_version).where(Document.id == document_id)
+                             .with_for_update()).scalar_one_or_none()
+        if current == unless_version:
+            db.rollback()
+            return None
     doc = db.get(Document, document_id, with_for_update=True)
     if doc is None:
         raise LookupError(f"document {document_id} disappeared before its chunks were written")
