@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 from celery.exceptions import Retry
 from docx import Document as DocxDocument
 from docx.oxml.ns import qn as _oxml_qn
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import sessionmaker
 
 from app.celery_app import celery_app
@@ -238,6 +238,27 @@ def select_chunker(file_type: str, version: int) -> int:
     return 2 if version == 2 and file_type.lower() in V2_FILE_TYPES else 1
 
 
+# ── Replace-on-rerun write (ingestion v2 req 41 amended by Q14) ───────────────
+
+def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict):
+    """Lock the document row, delete its chunks, insert *chunks*, set *doc_fields*, commit.
+
+    One transaction: a failure anywhere before the commit (the caller rolls back) leaves
+    the old chunks and document fields as they were. ``SELECT ... FOR UPDATE`` makes a
+    concurrent rerun of the same document wait for this one. Returns the document.
+    """
+    doc = db.get(Document, document_id, with_for_update=True)
+    if doc is None:
+        raise LookupError(f"document {document_id} disappeared before its chunks were written")
+    db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document_id))
+    db.add_all(chunks)
+    db.flush()
+    for name, value in doc_fields.items():
+        setattr(doc, name, value)
+    db.commit()
+    return doc
+
+
 # ── Failure handling (ingestion v2 req 55, Q6, A4) ────────────────────────────
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -380,15 +401,11 @@ def ingest_document(
             for i, c in enumerate(chunk_dicts)
         ]
 
-        # 7. Single bulk insert
-        db.add_all(chunks)
-        db.flush()
-
-        # 8. Mark document ready
-        doc.chunk_count = len(chunks)
-        doc.status = DocumentStatus.ready
-        doc.updated_at = datetime.now(timezone.utc)
-        db.commit()
+        # 7-8. Replace the document's chunks and mark it ready, in one locked transaction (Q14)
+        doc = _replace_chunks(db, doc.id, chunks, {
+            "chunk_count": len(chunks), "chunker_version": 1,
+            "status": DocumentStatus.ready, "updated_at": datetime.now(timezone.utc),
+        })
         _publish_status(document_id, "ready", chunk_count=len(chunks))
 
         elapsed = time.monotonic() - start_time

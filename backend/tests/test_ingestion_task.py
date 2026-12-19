@@ -448,6 +448,57 @@ class TestIngestIntegration:
             finally:
                 delete_user(sf, user_id)
 
+    def test_ingest_twice_replaces_v1(self, tmp_path):
+        # Plan S6-2 (Q14): a rerun replaces the chunks; content, count and embedding
+        # inputs of each run still equal the v1 parity fixture.
+        from app.models.document import Document
+
+        expected = [c["content"] for c in json.loads(_record.FIXTURE_PATH.read_text(encoding="utf-8"))["html"]["chunks"]]
+        with sync_session_factory() as sf:
+            user_id, conv_id, doc_id = make_document(sf)
+            try:
+                path = tmp_path / "doc.html"
+                for run in (1, 2):
+                    path.write_bytes(_record.synthetic_html())
+                    client = _ingest_real(sf, doc_id, conv_id, "html", path)
+                    inputs = [t for call in client.embeddings.create.call_args_list for t in call.kwargs["input"]]
+                    assert inputs == expected, f"run {run}"
+                    if run == 1:
+                        first_ids = {r.id for r in _stored_chunks(sf, doc_id)}
+                rows = _stored_chunks(sf, doc_id)
+                with sf() as s:
+                    doc = s.get(Document, doc_id)
+                assert [r.content for r in rows] == expected and [r.chunk_index for r in rows] == list(range(len(rows)))
+                assert doc.status == DocumentStatus.ready and doc.chunk_count == len(expected) == len(rows)
+                assert not first_ids & {r.id for r in rows}  # the first run's rows are gone
+            finally:
+                delete_user(sf, user_id)
+
+    def test_failed_rerun_keeps_the_old_chunks(self, tmp_path):
+        # A failure after the delete and during the insert (a 3-dimension embedding
+        # violates vector(1536)) rolls the whole replacement back.
+        from app.models.document import Document
+
+        with sync_session_factory() as sf:
+            user_id, conv_id, doc_id = make_document(sf)
+            try:
+                path = tmp_path / "doc.html"
+                path.write_bytes(_record.synthetic_html())
+                _ingest_real(sf, doc_id, conv_id, "html", path)
+                before = [(r.id, r.content) for r in _stored_chunks(sf, doc_id)]
+                bad = MagicMock()
+                bad.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+                    data=[MagicMock(embedding=[0.01] * 3) for _ in input])
+                path.write_bytes(_record.synthetic_html())
+                _ingest_real(sf, doc_id, conv_id, "html", path, client=bad)
+                with sf() as s:
+                    doc = s.get(Document, doc_id)
+                assert [(r.id, r.content) for r in _stored_chunks(sf, doc_id)] == before
+                assert doc.chunk_count == len(before) and doc.status == DocumentStatus.failed
+                assert "1536" in doc.error_message or "dimensions" in doc.error_message
+            finally:
+                delete_user(sf, user_id)
+
 # ── Dispatcher and ChunkerConfig (plan S2-2; reqs 8, 9) ───────────────────────
 
 class TestChunkerDispatch:
