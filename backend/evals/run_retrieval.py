@@ -141,6 +141,7 @@ async def call_retrieve(
     ticker: str | None = None,
     form_type: Any = None,
     return_trace: bool = False,
+    fiscal_year: int | None = None,
 ) -> Any:
     """``retrieval_service.retrieve`` in a fresh session, retried up to 3 times 2 s apart."""
     from app.services.retrieval import retrieval_service
@@ -152,6 +153,8 @@ async def call_retrieve(
         kwargs["ticker"] = ticker
     if form_type is not None:
         kwargs["form_type"] = form_type
+    if fiscal_year is not None:
+        kwargs["fiscal_year"] = fiscal_year
     if return_trace:
         kwargs["return_trace"] = True
     last: BaseException | None = None
@@ -714,13 +717,16 @@ async def run_replay(
 
     Captured ``doc_ids`` that are not manifest documents are dropped (as the executor
     does) and recorded; an empty remainder means no filter. The captured ticker and
-    doc_type are normalised as the tool does and passed to ``retrieve``; fiscal_year is
-    ignored (spec req 84). Each pair records ``filters_applied``.
+    doc_type are normalised as the tool does and passed to ``retrieve``; the captured
+    fiscal_year is passed too when ``FISCAL_FILTER`` is not off (ingestion v2 req 46,
+    amending spec req 84), and ignored otherwise. Each pair records ``filters_applied``
+    (with a ``fiscal_year`` key only when the flag is on, so default files are unchanged).
 
     A question with no captured queries (the agent never called ``document_retrieval``)
     has ``hit`` and ``any_hit`` of ``None``, is left out of their denominators, and is
     counted in ``no_queries`` instead (plan A19).
     """
+    from app.config import settings
     from app.schemas.tools.document_retrieval import normalise_doc_type, normalise_ticker
 
     manifest_ids = {str(i) for i in doc_ids.values()}
@@ -746,10 +752,15 @@ async def run_replay(
                     "dropped_doc_ids": [d for d in raw if d not in manifest_ids],
                     "filters_applied": {"ticker": ticker, "form_type": form_type.value if form_type else None},
                     "error": None, "k5": None}
+            fiscal = {}
+            if settings.FISCAL_FILTER != "off":
+                fy = captured_filters.get("fiscal_year")
+                pair["filters_applied"]["fiscal_year"] = fy
+                fiscal = {"fiscal_year": fy} if fy is not None else {}
             try:
                 results = await call_retrieve(
                     session_factory, user_id, conversation_id, captured.get("query") or "",
-                    top_k=HEADLINE_K, doc_ids=kept or None, ticker=ticker, form_type=form_type,
+                    top_k=HEADLINE_K, doc_ids=kept or None, ticker=ticker, form_type=form_type, **fiscal,
                 )
                 pair["k5"] = score_k5(results, sets, evidence_doc_ids)
             except RetrieveFailed as exc:

@@ -12,7 +12,7 @@ import langsmith.utils
 import openai
 import structlog
 from pydantic import BaseModel
-from sqlalchemy import Select, case, cast, column, false, func, literal, select, table, true
+from sqlalchemy import Select, case, cast, column, false, func, literal, or_, select, table, true
 from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -353,6 +353,8 @@ class RetrievalFilters:
     doc_ids: tuple[uuid.UUID, ...] | None = None
     ticker: str | None = None
     form_type: DocumentType | None = None
+    fiscal_year: int | None = None  # ingestion v2 req 42; set only when FISCAL_FILTER is not off
+    fiscal_mode: str = "off"  # "lenient" keeps chunks with no fiscal year; "strict" does not
 
 
 @dataclass(frozen=True)
@@ -399,6 +401,11 @@ def _scope_conditions(user_id: uuid.UUID, conversation_id: uuid.UUID, filters: R
             conditions.append(DocumentChunk.ticker == filters.ticker)
         if filters.form_type is not None:
             conditions.append(DocumentChunk.form_type == filters.form_type)
+        if filters.fiscal_year is not None and filters.fiscal_mode == "strict":
+            conditions.append(DocumentChunk.fiscal_year == filters.fiscal_year)
+        elif filters.fiscal_year is not None and filters.fiscal_mode == "lenient":
+            conditions.append(or_(DocumentChunk.fiscal_year == filters.fiscal_year,
+                                  DocumentChunk.fiscal_year.is_(None)))
     return conditions
 
 
@@ -634,6 +641,7 @@ class RetrievalService:
         *,
         ticker: str | None = None,
         form_type: DocumentType | None = None,
+        fiscal_year: int | None = None,
         return_trace: Literal[False] = False,
     ) -> list[ChunkResult]: ...
 
@@ -649,6 +657,7 @@ class RetrievalService:
         *,
         ticker: str | None = None,
         form_type: DocumentType | None = None,
+        fiscal_year: int | None = None,
         return_trace: Literal[True],
     ) -> tuple[list[ChunkResult], RetrievalTrace]: ...
 
@@ -663,6 +672,7 @@ class RetrievalService:
         *,
         ticker: str | None = None,
         form_type: DocumentType | None = None,
+        fiscal_year: int | None = None,
         return_trace: bool = False,
     ) -> list[ChunkResult] | tuple[list[ChunkResult], RetrievalTrace]:
         """Return up to ``min(top_k, RERANK_MAX)`` chunks for *query* scoped to a single
@@ -678,7 +688,9 @@ class RetrievalService:
         cross-encoder's when it is enabled and succeeds.
 
         ``doc_ids``, ``ticker`` (stripped, upper-cased) and ``form_type`` restrict both
-        legs in SQL (req 55).
+        legs in SQL (req 55). ``fiscal_year`` (ingestion v2 req 42) does too under
+        ``FISCAL_FILTER``: ``lenient`` keeps the year's chunks and those with no year,
+        ``strict`` only the year's; ``off`` ignores it and logs that.
         The Document table is always joined to populate attribution metadata on each chunk.
 
         With return_trace=True, returns (results, RetrievalTrace). The results are the
@@ -698,8 +710,12 @@ class RetrievalService:
             },
         )
         try:
+            fiscal_mode = settings.FISCAL_FILTER
+            if fiscal_year is not None and fiscal_mode == "off":
+                logger.info("document_retrieval_filter_ignored", filter="fiscal_year", reason="flag_off")
             filters = RetrievalFilters(
-                doc_ids=tuple(doc_ids) if doc_ids else None, ticker=normalise_ticker(ticker), form_type=form_type
+                doc_ids=tuple(doc_ids) if doc_ids else None, ticker=normalise_ticker(ticker), form_type=form_type,
+                fiscal_year=fiscal_year if fiscal_mode != "off" else None, fiscal_mode=fiscal_mode,
             )
             return await self._retrieve_v2(
                 db, user_id, conversation_id, query, top_k, filters, return_trace=return_trace, spans=spans
@@ -732,6 +748,7 @@ class RetrievalService:
             doc_ids_filter_count=len(filters.doc_ids) if filters.doc_ids else 0,
             ticker_filter=filters.ticker is not None,
             form_type_filter=filters.form_type is not None,
+            fiscal_year_filter=filters.fiscal_mode if filters.fiscal_year is not None else None,
         )
 
         embedding_model = settings.EMBEDDING_MODEL_ID

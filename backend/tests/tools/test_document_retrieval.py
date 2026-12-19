@@ -133,9 +133,24 @@ async def test_filters_passed_as_keywords_and_fiscal_year_ignored():
     assert "fiscal_year" not in kwargs and kwargs["doc_ids"] is None
     ignored = [e for e in logs if e["event"] == "document_retrieval_filter_ignored"]
     assert ignored == [{"event": "document_retrieval_filter_ignored", "filter": "fiscal_year",
-                        "reason": "deferred_phase2", "log_level": "info"}]
+                        "reason": "flag_off", "log_level": "info"}]  # ingestion v2 req 43
     (filters,) = [e for e in logs if e["event"] == "document_retrieval_filters"]
     assert (filters["ticker"], filters["doc_type"], filters["doc_ids"], filters["result_count"]) == (True, True, False, 0)
+
+
+@pytest.mark.parametrize("mode", ["lenient", "strict"])
+@pytest.mark.asyncio
+async def test_fiscal_year_passed_through_when_the_flag_is_on(monkeypatch, mode):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "FISCAL_FILTER", mode)
+    p_factory, p_retrieve, retrieve_mock = _patch_retrieval([])
+    with p_factory, p_retrieve, capture_logs() as logs:
+        await _TOOL(_input(fiscal_year=2026))
+        await _TOOL(_input())
+    assert retrieve_mock.call_args_list[0].kwargs["fiscal_year"] == 2026
+    assert "fiscal_year" not in retrieve_mock.call_args_list[1].kwargs  # none given: nothing passed
+    assert not [e for e in logs if e["event"] == "document_retrieval_filter_ignored"]
 
 
 @pytest.mark.asyncio

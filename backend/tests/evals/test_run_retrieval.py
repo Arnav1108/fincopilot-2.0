@@ -808,6 +808,24 @@ async def test_replay_passes_captured_ticker_and_doc_type_not_fiscal_year(
     assert pairs[0]["k5"]["hit"] == 1 and pairs[1]["k5"]["hit"] == 0  # the MSFT filter excludes the AAPL quote
 
 
+async def test_replay_passes_captured_fiscal_year_when_the_flag_is_on(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path, monkeypatch
+):
+    # Ingestion v2 req 46 (amends spec req 84): under lenient/strict the captured year is sent.
+    monkeypatch.setattr(settings, "FISCAL_FILTER", "lenient")
+    replay = _replay_file(tmp_path, [
+        {"id": "q001", "retrieval_queries": [_rq(APPLE_Q, ticker="AAPL", fiscal_year=2024), _rq(APPLE_Q)]},
+    ])
+    assert await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory) == 0
+    kwargs = [kw for _, kw in spy]
+    assert kwargs[0]["fiscal_year"] == 2024 and "fiscal_year" not in kwargs[1]
+    pairs = {q["id"]: q for q in _only_json(tmp_path)["questions"]}["q001"]["queries"]
+    assert [p["filters_applied"] for p in pairs] == [
+        {"ticker": "AAPL", "form_type": None, "fiscal_year": 2024},
+        {"ticker": None, "form_type": None, "fiscal_year": None},
+    ]
+
+
 def test_written_output_redacts_key_shaped_error_text(tmp_path, monkeypatch):
     # Spec req 82: a vendor key inside any stored error text never reaches the file.
     from app.config import settings

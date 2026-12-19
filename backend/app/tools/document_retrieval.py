@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import structlog
 
+from app.config import settings
 from app.database import AsyncSessionFactory
 from app.schemas.tools.document_retrieval import DocumentRetrievalInput, DocumentRetrievalOutput
 from app.services.retrieval import retrieval_service
@@ -23,8 +24,12 @@ class DocumentRetrievalTool(BaseTool[DocumentRetrievalInput, DocumentRetrievalOu
             top_k = TOOL_MAX_TOP_K
         if input._doc_type_ignored:
             logger.info("document_retrieval_filter_ignored", filter="doc_type", reason="unrecognised")
-        if input.fiscal_year is not None:
-            logger.info("document_retrieval_filter_ignored", filter="fiscal_year", reason="deferred_phase2")
+        # Ingestion v2 req 43: fiscal_year reaches retrieve only when FISCAL_FILTER is not off.
+        fiscal = {}
+        if input.fiscal_year is not None and settings.FISCAL_FILTER == "off":
+            logger.info("document_retrieval_filter_ignored", filter="fiscal_year", reason="flag_off")
+        elif input.fiscal_year is not None:
+            fiscal = {"fiscal_year": input.fiscal_year}
 
         # Spec req 59: the filters run in SQL on both retrieval legs.
         async with AsyncSessionFactory() as db:
@@ -37,6 +42,7 @@ class DocumentRetrievalTool(BaseTool[DocumentRetrievalInput, DocumentRetrievalOu
                 doc_ids=input.doc_ids or None,
                 ticker=input.ticker,
                 form_type=input.doc_type,
+                **fiscal,
             )
         logger.debug(
             "document_retrieval_filters",

@@ -586,3 +586,33 @@ async def test_or_all_stopword_query_is_dense_only(db: AsyncSession, test_user: 
     assert trace.fts_term_count == 0 and trace.fts == []
     assert [m.fusion_score for m in trace.merged] == pytest.approx([m.cosine for m in trace.merged])
     assert len(results) == 2
+
+
+# ── Fiscal filter (ingestion v2 plan S7-1; reqs 42, 43) ───────────────────────
+
+@pytest.mark.parametrize("mode, kept", [("off", {2026, 2025, None}), ("lenient", {2026, None}), ("strict", {2026})])
+async def test_fiscal_filter_modes(db: AsyncSession, test_user: User, monkeypatch, mode, kept):
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(settings, "FISCAL_FILTER", mode)
+    conv = await make_conversation(db, test_user.id)
+    doc = await make_document(db, test_user.id, conv.id)
+    year_of = {}
+    for i, fy in enumerate((2026, 2025, None)):
+        chunk = await make_chunk(db, doc.id, test_user.id, conv.id, f"revenue guidance for the year, part {i}",
+                                 [0.0] * 1535 + [1.0], chunk_index=i)
+        chunk.fiscal_year = fy
+        year_of[chunk.id] = fy
+    await db.commit()
+    query_emb = [0.0] * 1535 + [1.0]
+    async with _fresh_session() as rdb:
+        with patch("app.services.retrieval.openai.AsyncOpenAI", return_value=_mock_openai(query_emb)), \
+             capture_logs() as logs:
+            results, trace = await retrieval_service.retrieve(
+                rdb, test_user.id, conv.id, "revenue guidance", top_k=5, fiscal_year=2026, return_trace=True)
+    assert {year_of[r.chunk_id] for r in results} == kept
+    assert {year_of[c.chunk_id] for c in trace.vector} == kept  # dense leg filtered
+    assert {year_of[c.chunk_id] for c in trace.fts} == kept  # FTS leg filtered
+    ignored = [e for e in logs if e["event"] == "document_retrieval_filter_ignored"]
+    assert ignored == ([{"event": "document_retrieval_filter_ignored", "filter": "fiscal_year",
+                         "reason": "flag_off", "log_level": "info"}] if mode == "off" else [])
