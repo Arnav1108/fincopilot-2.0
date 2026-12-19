@@ -12,7 +12,8 @@ of its section when the result still fits. Size accounting (req 26) counts the h
 Tables (req 24): one table block is one ``chunk_type="table"`` chunk when it fits
 ``config.table_max``; above that it is split at row boundaries into parts that each
 start with the table's header rows (``table_part`` "i/n", warning ``table_split``); a
-single row above the cap is split at cell boundaries (warning ``table_row_split``).
+single row above the cap is split at cell boundaries (warning ``table_row_split``);
+``table_split`` carries ``:parts:rows``.
 
 Pages (req 27, Q11): a chunk's ``page_numbers`` is the sorted set of its blocks' 0-based
 pages and ``page`` the first one, 1-based; a chunk may span pages. HTML blocks have no
@@ -232,7 +233,7 @@ def split_table(block: Block, budget: int, count: CountTokens, warnings: list[st
         cur.append(line)
     if cur:
         parts.append("\n".join([*head, *cur]))
-    warnings.append("table_split")
+    warnings.append(f"table_split:{len(parts)}:{len(block.rows)}")  # parts and rows, for the INFO event
     return parts
 
 

@@ -123,7 +123,7 @@ def test_an_oversize_table_splits_at_rows_repeating_the_header_rows():
     big = table(60)  # 7 words a row, 61 rows
     parsed = ParsedDocument(blocks=[big])
     drafts = chunk_v2(parsed, META, count_tokens=words, config=CFG, sections=[Section("k", "t", 0, 1)])
-    assert len(drafts) > 1 and "table_split" in parsed.warnings
+    assert len(drafts) > 1 and f"table_split:{len(drafts)}:61" in parsed.warnings
     assert [d.table_part for d in drafts] == [f"{i}/{len(drafts)}" for i in range(1, len(drafts) + 1)]
     assert all(words(d.context_header) + 1 + words(d.content) <= 300 for d in drafts)
     assert all(d.content.split("\n")[0] == "Line item | 2026 | 2025 | 2024" for d in drafts)

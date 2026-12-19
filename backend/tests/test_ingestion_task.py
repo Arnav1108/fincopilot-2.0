@@ -499,6 +499,119 @@ class TestIngestIntegration:
             finally:
                 delete_user(sf, user_id)
 
+SEC_10K = _record.FIXTURE_PATH.parent / "sec_like_10k.html"
+V2_METADATA_KEYS = {"page_numbers", "chunk_index", "source_filename", "file_type", "section_title",
+                    "raw_section_title", "page", "table_title", "table_part", "chunker_version"}
+
+
+class TestIngestV2:
+    """Plan S6-3 (reqs 29, 36, 37, 39, 40) against the test database, embeddings faked."""
+
+    def setup_method(self):
+        self.users: list = []
+
+    def _ingest(self, sf, tmp_path, *, source=SEC_10K, kind="html", ticker="EXMP", client=None, runs=1):
+        from app.models.document import Document
+
+        user_id, conv_id, doc_id = make_document(sf, filename=f"doc.{kind}", ticker=ticker)
+        self.users.append(user_id)
+        for _ in range(runs):
+            path = tmp_path / f"doc.{kind}"
+            path.write_bytes(source.read_bytes())
+            client = _ingest_real(sf, doc_id, conv_id, kind, path, client=client, chunker_version=2)
+        with sf() as s:
+            doc = s.get(Document, doc_id)
+            s.expunge(doc)
+        return doc, _stored_chunks(sf, doc_id), client
+
+    def test_ingest_v2_writes_columns(self, tmp_path):
+        import datetime as dt
+
+        with sync_session_factory() as sf:
+            try:
+                doc, rows, _ = self._ingest(sf, tmp_path)
+                assert doc.status == DocumentStatus.ready and doc.chunk_count == len(rows) > 0
+                assert (doc.chunker_version, doc.fiscal_year, doc.fiscal_period, doc.period_end) == (
+                    2, 2026, "FY", dt.date(2026, 9, 26))
+                assert {(r.chunker_version, r.fiscal_year, r.fiscal_period, r.ticker) for r in rows} == {
+                    (2, 2026, "FY", "EXMP")}
+                assert {r.chunk_type for r in rows} == {"text", "table"}
+                assert {r.section for r in rows} >= {"part1_item1a", "part2_item7", "part2_item8"}
+                risk = next(r for r in rows if r.section == "part1_item1a")
+                assert risk.context_header == "EXMP | 10-K | FY2026 | Item 1A. Risk Factors"
+                assert risk.chunk_metadata["section_title"] == "Item 1A. Risk Factors"
+                assert risk.chunk_metadata["raw_section_title"].upper().startswith("ITEM 1A")
+                table = next(r for r in rows if r.chunk_type == "table" and r.chunk_metadata["table_title"])
+                assert table.context_header.endswith(f" | Table: {table.chunk_metadata['table_title']}")
+                assert all(set(r.chunk_metadata) == V2_METADATA_KEYS for r in rows)
+                assert {r.chunk_metadata["chunker_version"] for r in rows} == {2}
+                assert [r.chunk_index for r in rows] == list(range(len(rows)))
+            finally:
+                for uid in self.users:
+                    delete_user(sf, uid)
+
+    def test_embedding_input_is_header_plus_content(self, tmp_path):
+        from sqlalchemy import text
+
+        with sync_session_factory() as sf:
+            try:
+                doc, rows, client = self._ingest(sf, tmp_path)
+                inputs = [t for call in client.embeddings.create.call_args_list for t in call.kwargs["input"]]
+                assert inputs == [f"{r.context_header}\n{r.content}" for r in rows]
+                assert all(r.context_header and r.context_header not in r.content for r in rows)
+                with sf() as s:  # content_tsv is generated from content only (D-P2-2)
+                    differ = s.execute(text(
+                        "SELECT count(*) FROM document_chunks WHERE document_id = :d "
+                        "AND content_tsv IS DISTINCT FROM to_tsvector('english', content)"), {"d": doc.id}).scalar()
+                assert differ == 0
+            finally:
+                for uid in self.users:
+                    delete_user(sf, uid)
+
+    def test_ingest_twice_replaces_v2(self, tmp_path):
+        with sync_session_factory() as sf:
+            try:
+                doc, rows, _ = self._ingest(sf, tmp_path, runs=2)
+                once, once_rows, _ = self._ingest(sf, tmp_path)  # a second document, ingested once
+                assert doc.chunk_count == len(rows) == len(once_rows)
+                assert [r.content for r in rows] == [r.content for r in once_rows]
+            finally:
+                for uid in self.users:
+                    delete_user(sf, uid)
+
+    def test_docx_under_v2_writes_version_1(self, tmp_path):
+        from docx import Document as Docx
+
+        source = tmp_path / "source.docx"
+        d = Docx()
+        for i in range(30):
+            d.add_paragraph(f"Paragraph {i} about revenue, margins and liquidity in the fiscal year.")
+        d.save(source)
+        with sync_session_factory() as sf:
+            try:
+                doc, rows, _ = self._ingest(sf, tmp_path, source=source, kind="docx")
+                assert doc.status == DocumentStatus.ready and doc.chunker_version == 1
+                assert {(r.chunker_version, r.chunk_type, r.context_header) for r in rows} == {(1, "text", None)}
+            finally:
+                for uid in self.users:
+                    delete_user(sf, uid)
+
+    def test_pdf_under_v2_without_fiscal_facts(self, tmp_path):
+        page = "Revenue grew in the quarter.\n\nMargins held steady across segments. " * 20
+        reader = TestIngestDocument._mock_reader(page, n_pages=3)
+        with sync_session_factory() as sf, patch("app.tasks.ingestion.pypdf.PdfReader", return_value=reader):
+            try:
+                doc, rows, _ = self._ingest(sf, tmp_path, source=SEC_10K, kind="pdf", ticker=None)
+                assert doc.status == DocumentStatus.ready and doc.chunker_version == 2
+                assert (doc.fiscal_year, doc.fiscal_period, doc.period_end) == (None, None, None)
+                assert {(r.fiscal_year, r.fiscal_period, r.chunk_type) for r in rows} == {(None, None, "text")}
+                assert all(r.chunk_metadata["page"] == r.chunk_metadata["page_numbers"][0] + 1 for r in rows)
+                assert {r.context_header for r in rows} == {"10-K"}  # no ticker, no fiscal, no sections
+            finally:
+                for uid in self.users:
+                    delete_user(sf, uid)
+
+
 # ── Dispatcher and ChunkerConfig (plan S2-2; reqs 8, 9) ───────────────────────
 
 class TestChunkerDispatch:

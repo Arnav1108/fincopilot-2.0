@@ -19,7 +19,13 @@ from sqlalchemy.orm import sessionmaker
 
 from app.celery_app import celery_app
 from app.config import settings
-from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.ingestion.v2.chunker import DocMeta, chunk_v2
+from app.ingestion.v2.config import ChunkerConfig
+from app.ingestion.v2.facts import fact_warnings
+from app.ingestion.v2.html_blocks import ParsedDocument, parse_html
+from app.ingestion.v2.pdf_blocks import pdf_blocks
+from app.ingestion.v2.sections import detect_sections, find_headings
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 
 _SYNC_DATABASE_URL = settings.DATABASE_URL.replace(
     "postgresql+asyncpg://", "postgresql+psycopg2://"
@@ -238,6 +244,70 @@ def select_chunker(file_type: str, version: int) -> int:
     return 2 if version == 2 and file_type.lower() in V2_FILE_TYPES else 1
 
 
+# ── v2 path (ingestion v2 reqs 29, 36, 37, 40; plan S6-3) ─────────────────────
+
+def _count_tokens(text: str) -> int:
+    return len(tiktoken.get_encoding("cl100k_base").encode(text, disallowed_special=()))
+
+
+def _v2_parse(file_path: str, file_type: str) -> ParsedDocument:
+    if file_type.lower() == "pdf":
+        return pdf_blocks(_parse_pdf(file_path))
+    with open(file_path, "rb") as fh:
+        return parse_html(fh.read())
+
+
+def _doc_meta(doc, facts) -> DocMeta:
+    """Header fields: the caller's ticker and doc_type first (req 18), else the extracted facts."""
+    doc_type = getattr(doc.doc_type, "value", doc.doc_type)
+    form = doc_type if doc_type not in (None, DocumentType.other.value) else facts.document_type
+    ticker = (doc.ticker or "").strip().upper() or facts.trading_symbol
+    return DocMeta(ticker, form, facts.fiscal_year, facts.fiscal_period)
+
+
+def _log_v2_warnings(log, parsed: ParsedDocument, doc, file_type: str, headings: int) -> None:
+    for w in parsed.warnings:
+        name, _, rest = w.partition(":")
+        if name == "section_detection_failed":
+            log.warning(name, sections_found=headings)
+        elif name == "section_heading_duplicate":
+            log.warning(name, section=rest)
+        elif name == "table_split":
+            parts, _, rows = rest.partition(":")
+            log.info(name, parts=int(parts), rows=int(rows))
+        else:
+            log.info(name)
+    facts = parsed.facts
+    if file_type.lower() == "html" and (facts.fiscal_year is None or facts.fiscal_period is None):
+        log.info("fiscal_facts_missing")
+    for w in fact_warnings(facts, doc.ticker):
+        log.warning(w)
+
+
+def _v2_chunks(parsed: ParsedDocument, doc, file_type: str, log) -> list[dict]:
+    """Chunk dicts for the v2 path: content, embedding input (header + "\\n" + content), columns, metadata."""
+    meta = _doc_meta(doc, parsed.facts)
+    sections = detect_sections(parsed.blocks, form=meta.form_type, count_tokens=_count_tokens,
+                               warnings=parsed.warnings)
+    drafts = chunk_v2(parsed, meta, count_tokens=_count_tokens, config=ChunkerConfig.from_settings(),
+                      sections=sections)
+    _log_v2_warnings(log, parsed, doc, file_type, len(find_headings(parsed.blocks)))
+    facts = parsed.facts
+    chunks = [{
+        "chunk_index": i, "content": d.content, "page_numbers": d.page_numbers, "chunk_type": d.chunk_type,
+        "embed_input": f"{d.context_header}\n{d.content}" if d.context_header else d.content,
+        "columns": {"section": d.section, "fiscal_year": facts.fiscal_year, "fiscal_period": facts.fiscal_period,
+                    "context_header": d.context_header},
+        "metadata": {"section_title": d.section_title, "raw_section_title": d.raw_section_title, "page": d.page,
+                     "table_title": d.table_title, "table_part": d.table_part, "chunker_version": 2},
+    } for i, d in enumerate(drafts)]
+    log.info("chunking_complete", chunk_count=len(chunks), chunker_version=2,
+             section_count=sum(1 for s in sections if s.key),
+             table_chunk_count=sum(1 for c in chunks if c["chunk_type"] == "table"),
+             max_chunk_tokens=max((_count_tokens(c["embed_input"]) for c in chunks), default=0))
+    return chunks
+
+
 # ── Replace-on-rerun write (ingestion v2 req 41 amended by Q14) ───────────────
 
 def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict):
@@ -312,8 +382,6 @@ def ingest_document(
     try:
         # 0. Which chunker (an invalid request fails the document below, like any error)
         chunker = select_chunker(file_type, resolve_chunker_version(chunker_version))
-        if chunker == 2:
-            raise NotImplementedError("chunker v2 is not wired yet (ingestion-v2 plan S6-3)")
 
         # 1. Fetch document and set processing
         doc = db.get(Document, uuid.UUID(document_id))
@@ -325,14 +393,19 @@ def ingest_document(
         db.commit()
         _publish_status(document_id, "processing")
 
-        # 2. Parse into (page_num, text) tuples — format-aware
-        pages = _extract_pages(file_path, file_type)
-        full_text = "\n".join(text for _, text in pages)
-        log.info(
-            "extraction_complete",
-            page_count=len(pages),
-            char_count=len(full_text),
-        )
+        # 2. Parse into (page_num, text) tuples — format-aware (v2: blocks)
+        if chunker == 2:
+            parsed = _v2_parse(file_path, file_type)
+            full_text = "\n".join(b.text for b in parsed.blocks)
+            log.info("extraction_complete", block_count=len(parsed.blocks), char_count=len(full_text))
+        else:
+            pages = _extract_pages(file_path, file_type)
+            full_text = "\n".join(text for _, text in pages)
+            log.info(
+                "extraction_complete",
+                page_count=len(pages),
+                char_count=len(full_text),
+            )
 
         # 3. Guard: not enough extractable text
         if len(full_text.strip()) < 50:
@@ -344,9 +417,12 @@ def ingest_document(
             _publish_status(document_id, "failed", error_message="no extractable text")
             return
 
-        # 4. Chunk with sliding window (800 tokens, 100 overlap)
-        chunk_dicts = _build_chunks(full_text, pages)
-        log.info("chunking_complete", chunk_count=len(chunk_dicts))
+        # 4. Chunk: v1 sliding window (800 tokens, 100 overlap) or v2 blocks
+        if chunker == 2:
+            chunk_dicts = _v2_chunks(parsed, doc, file_type, log)
+        else:
+            chunk_dicts = _build_chunks(full_text, pages)
+            log.info("chunking_complete", chunk_count=len(chunk_dicts), chunker_version=1)
 
         # 5. Embed chunks in batches (EMBEDDING_BATCH_SIZE) to stay within token limits
         BATCH_SIZE = settings.EMBEDDING_BATCH_SIZE
@@ -357,7 +433,7 @@ def ingest_document(
                 batch = chunk_dicts[i:i + BATCH_SIZE]
                 response = client.embeddings.create(
                     model=settings.EMBEDDING_MODEL_ID,
-                    input=[c["content"] for c in batch],
+                    input=[c.get("embed_input", c["content"]) for c in batch],
                 )
                 all_embeddings.extend([e.embedding for e in response.data])
                 if i + BATCH_SIZE < len(chunk_dicts):
@@ -388,22 +464,30 @@ def ingest_document(
                 embedding=all_embeddings[i],
                 ticker=chunk_ticker,
                 form_type=doc.doc_type,
-                # 0013 (ingestion v2 req 36): v1 writes its version and type explicitly.
-                chunker_version=1,
-                chunk_type="text",
+                # 0013 (ingestion v2 req 36): v1 writes its version and type explicitly;
+                # v2 adds section, fiscal and header columns and metadata keys.
+                chunker_version=chunker,
+                chunk_type=c.get("chunk_type", "text"),
                 chunk_metadata={
                     "page_numbers": c["page_numbers"],
                     "chunk_index": c["chunk_index"],
                     "source_filename": doc.filename,
                     "file_type": file_type,
+                    **c.get("metadata", {}),
                 },
+                **c.get("columns", {}),
             )
             for i, c in enumerate(chunk_dicts)
         ]
+        doc_fields = {"chunker_version": chunker}
+        if chunker == 2:  # req 37: the extracted facts, in the same transaction as the chunks
+            facts = parsed.facts
+            doc_fields.update(fiscal_year=facts.fiscal_year, fiscal_period=facts.fiscal_period,
+                              period_end=facts.period_end)
 
         # 7-8. Replace the document's chunks and mark it ready, in one locked transaction (Q14)
         doc = _replace_chunks(db, doc.id, chunks, {
-            "chunk_count": len(chunks), "chunker_version": 1,
+            **doc_fields, "chunk_count": len(chunks),
             "status": DocumentStatus.ready, "updated_at": datetime.now(timezone.utc),
         })
         _publish_status(document_id, "ready", chunk_count=len(chunks))
