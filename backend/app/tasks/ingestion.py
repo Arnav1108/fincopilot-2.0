@@ -21,6 +21,7 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.ingestion.v2.chunker import DocMeta, chunk_v2
 from app.ingestion.v2.config import ChunkerConfig
+from app.ingestion.v2.constants import EMBED_BATCH_MAX_TOKENS_DEFAULT
 from app.ingestion.v2.facts import fact_warnings
 from app.ingestion.v2.html_blocks import ParsedDocument, parse_html
 from app.ingestion.v2.pdf_blocks import pdf_blocks
@@ -284,6 +285,55 @@ def _log_v2_warnings(log, parsed: ParsedDocument, doc, file_type: str, headings:
         log.warning(w)
 
 
+def _fit_prefix(text: str, budget: int) -> int:
+    """The longest prefix length of *text* (cut at a space when one exists) within *budget* tokens."""
+    lo, hi = 1, len(text)
+    while lo < hi:  # binary search on characters: the largest prefix that fits
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if _count_tokens(text[:mid]) <= budget else (lo, mid - 1)
+    space = text.rfind(" ", 0, lo + 1)
+    return lo if lo == len(text) or space <= 0 else space
+
+
+def _split_oversize(chunks: list[dict], limit: int, log) -> list[dict]:
+    """Req 26: an embedding input above *limit* tokens is split into chunks, never truncated."""
+    out: list[dict] = []
+    for c in chunks:
+        header = c["columns"]["context_header"]
+        if _count_tokens(c["embed_input"]) <= limit:
+            out.append(c)
+            continue
+        budget = limit - (_count_tokens(header) + 1 if header else 0)
+        rest, pieces = c["content"], []
+        while rest:
+            cut = _fit_prefix(rest, budget)
+            pieces.append(rest[:cut])
+            rest = rest[cut:].lstrip(" ")
+        log.warning("embedding_input_split", chunk_index=c["chunk_index"], parts=len(pieces))
+        out.extend({**c, "content": p, "embed_input": f"{header}\n{p}" if header else p} for p in pieces)
+    return [{**c, "chunk_index": i} for i, c in enumerate(out)]
+
+
+def _embedding_batches(inputs: list[str], max_tokens: int, max_count: int) -> list[list[str]]:
+    """Req 38: consecutive batches of at most *max_count* inputs and *max_tokens* cl100k tokens.
+
+    An input larger than *max_tokens* on its own goes in a batch of one.
+    """
+    batches: list[list[str]] = []
+    cur: list[str] = []
+    used = 0
+    for text in inputs:
+        n = _count_tokens(text)
+        if cur and (len(cur) >= max_count or used + n > max_tokens):
+            batches.append(cur)
+            cur, used = [], 0
+        cur.append(text)
+        used += n
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def _v2_chunks(parsed: ParsedDocument, doc, file_type: str, log) -> list[dict]:
     """Chunk dicts for the v2 path: content, embedding input (header + "\\n" + content), columns, metadata."""
     meta = _doc_meta(doc, parsed.facts)
@@ -301,6 +351,7 @@ def _v2_chunks(parsed: ParsedDocument, doc, file_type: str, log) -> list[dict]:
         "metadata": {"section_title": d.section_title, "raw_section_title": d.raw_section_title, "page": d.page,
                      "table_title": d.table_title, "table_part": d.table_part, "chunker_version": 2},
     } for i, d in enumerate(drafts)]
+    chunks = _split_oversize(chunks, settings.EMBEDDING_INPUT_MAX_TOKENS, log)
     log.info("chunking_complete", chunk_count=len(chunks), chunker_version=2,
              section_count=sum(1 for s in sections if s.key),
              table_chunk_count=sum(1 for c in chunks if c["chunk_type"] == "table"),
@@ -424,19 +475,25 @@ def ingest_document(
             chunk_dicts = _build_chunks(full_text, pages)
             log.info("chunking_complete", chunk_count=len(chunk_dicts), chunker_version=1)
 
-        # 5. Embed chunks in batches (EMBEDDING_BATCH_SIZE) to stay within token limits
+        # 5. Embed chunks in batches: v1 by EMBEDDING_BATCH_SIZE; v2 also by tokens (req 38)
         BATCH_SIZE = settings.EMBEDDING_BATCH_SIZE
+        if chunker == 2:
+            batches = _embedding_batches([c["embed_input"] for c in chunk_dicts],
+                                         settings.EMBEDDING_BATCH_MAX_TOKENS or EMBED_BATCH_MAX_TOKENS_DEFAULT,
+                                         BATCH_SIZE)
+        else:
+            batches = [[c["content"] for c in chunk_dicts[i:i + BATCH_SIZE]]
+                       for i in range(0, len(chunk_dicts), BATCH_SIZE)]
         all_embeddings = []
         client = openai.OpenAI(**settings.embedding_client_kwargs())
         try:
-            for i in range(0, len(chunk_dicts), BATCH_SIZE):
-                batch = chunk_dicts[i:i + BATCH_SIZE]
+            for n, batch in enumerate(batches):
                 response = client.embeddings.create(
                     model=settings.EMBEDDING_MODEL_ID,
-                    input=[c.get("embed_input", c["content"]) for c in batch],
+                    input=batch,
                 )
                 all_embeddings.extend([e.embedding for e in response.data])
-                if i + BATCH_SIZE < len(chunk_dicts):
+                if n + 1 < len(batches):
                     time.sleep(1)
         except openai.APIError as exc:
             retryable = _is_retryable(exc)

@@ -612,6 +612,70 @@ class TestIngestV2:
                     delete_user(sf, uid)
 
 
+class TestEmbeddingBatches:
+    """Plan S6-4 (reqs 26, 38, Q13). v1 batch boundaries: TestV1Parity (embedding_batches)."""
+
+    def test_batches_respect_token_cap(self):
+        from app.tasks.ingestion import _count_tokens, _embedding_batches
+
+        inputs = [_make_text(n) for n in (300, 900, 50, 700, 400, 1200, 10, 10, 10, 600)]
+        batches = _embedding_batches(inputs, max_tokens=1500, max_count=3)
+        assert [t for b in batches for t in b] == inputs  # order kept, nothing lost
+        assert all(len(b) <= 3 and sum(map(_count_tokens, b)) <= 1500 for b in batches)
+        assert _embedding_batches([_make_text(2000)], max_tokens=1500, max_count=3) == [[_make_text(2000)]]
+
+    def test_an_oversize_input_is_split_never_truncated(self):
+        from structlog.testing import capture_logs
+
+        from app.tasks.ingestion import _count_tokens, _split_oversize
+
+        content = " ".join(f"word{i}" for i in range(400))
+        chunk = {"chunk_index": 0, "content": content, "embed_input": f"HDR | 10-K\n{content}",
+                 "columns": {"context_header": "HDR | 10-K"}, "metadata": {}}
+        small = {**chunk, "content": "tail text", "embed_input": "HDR | 10-K\ntail text"}
+        with capture_logs() as logs:
+            out = _split_oversize([chunk, small], 120, structlog_log())
+        assert len(out) > 2 and out[-1]["content"] == "tail text"
+        assert [c["chunk_index"] for c in out] == list(range(len(out)))
+        assert all(_count_tokens(c["embed_input"]) <= 120 for c in out)
+        assert all(c["embed_input"] == f"HDR | 10-K\n{c['content']}" for c in out)
+        assert " ".join(c["content"] for c in out[:-1]) == content
+        (event,) = [e for e in logs if e["event"] == "embedding_input_split"]
+        assert event["log_level"] == "warning" and event["parts"] == len(out) - 1
+
+    @pytest.mark.parametrize("cap, used", [(0, 60_000), (25_000, 25_000)])
+    def test_v2_batch_count_uses_60000_when_the_setting_is_0(self, monkeypatch, cap, used):
+        from app.config import settings
+        from app.ingestion.v2.html_blocks import Block, ParsedDocument
+        from app.tasks.ingestion import _count_tokens
+
+        monkeypatch.setattr(settings, "EMBEDDING_BATCH_MAX_TOKENS", cap)
+        monkeypatch.setattr(settings, "EMBEDDING_BATCH_SIZE", 1000)
+        text = _make_text(999)
+        per = used // _count_tokens(f"h\n{text}")  # inputs per batch under the cap in force
+        sizes = [per] * (130 // per) + ([130 % per] if 130 % per else [])
+        chunks = [{"chunk_index": i, "content": text, "page_numbers": [0], "chunk_type": "text",
+                   "embed_input": f"h\n{text}", "columns": {"context_header": "h"}, "metadata": {}}
+                  for i in range(130)]
+        doc_id = str(uuid.uuid4())
+        mock_db, mock_doc = TestIngestDocument._mock_db(doc_id)
+        client = _fake_embedding_client()
+        with patch("app.tasks.ingestion._SessionLocal", return_value=mock_db), \
+             patch("app.tasks.ingestion._v2_parse", return_value=ParsedDocument(blocks=[Block("text", "x" * 80)])), \
+             patch("app.tasks.ingestion._v2_chunks", return_value=chunks), \
+             patch("app.tasks.ingestion.time.sleep"), \
+             patch("app.tasks.ingestion.openai.OpenAI", return_value=client):
+            ingest_document.apply(args=[doc_id, "/nonexistent/f.html", "html", _CONVERSATION_ID, 2])
+        assert [len(c.kwargs["input"]) for c in client.embeddings.create.call_args_list] == sizes
+        assert mock_doc.status == DocumentStatus.ready and mock_doc.chunk_count == 130
+
+
+def structlog_log():
+    import structlog
+
+    return structlog.get_logger("test")
+
+
 # ── Dispatcher and ChunkerConfig (plan S2-2; reqs 8, 9) ───────────────────────
 
 class TestChunkerDispatch:
