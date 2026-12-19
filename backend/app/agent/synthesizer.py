@@ -6,6 +6,7 @@ import time
 import structlog
 
 from app.agent.state import AgentState
+from app.config import settings
 from app.agent.stream_context import emit_event
 from app.services.llm_params import chat_params
 from app.services.openai_client import openai_client
@@ -80,8 +81,12 @@ def _doc_label(metadata: dict | None) -> str:
 
     Prefers doc_filename (populated by retrieval service join).
     Falls back to first 8 chars of document_id for legacy chunks.
+    With SYNTH_CHUNK_LABEL=header (ingestion v2 Q4, A5), a chunk with a context header
+    is labelled by the header alone; chunks without one keep the filename label.
     """
     m = metadata or {}
+    if settings.SYNTH_CHUNK_LABEL == "header" and m.get("context_header"):
+        return m["context_header"]
     if m.get("doc_filename"):
         return m["doc_filename"][:60]
     doc_id = m.get("document_id", "")
