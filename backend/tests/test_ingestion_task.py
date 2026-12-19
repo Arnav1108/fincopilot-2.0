@@ -670,6 +670,96 @@ class TestEmbeddingBatches:
         assert mock_doc.status == DocumentStatus.ready and mock_doc.chunk_count == 130
 
 
+class TestRetainedUploads:
+    """Plan S6-5 (Q1, A3): raw upload bytes in document_sources, same transaction as the chunks."""
+
+    def _run(self, sf, tmp_path, *, source_url=None, client=None, data=None, runs=1):
+        from structlog.testing import capture_logs
+
+        user_id, conv_id, doc_id = make_document(sf, source_url=source_url)
+        self.user_id = user_id
+        with capture_logs() as logs:
+            for _ in range(runs):
+                path = tmp_path / "doc.html"
+                path.write_bytes(data or _record.synthetic_html())
+                _ingest_real(sf, doc_id, conv_id, "html", path, client=client)
+        return doc_id, logs
+
+    @staticmethod
+    def _sources(sf, doc_id):
+        from sqlalchemy import select
+
+        from app.models.document import DocumentSource
+
+        with sf() as s:
+            return [(r.content, r.size_bytes, r.sha256) for r in s.execute(
+                select(DocumentSource).where(DocumentSource.document_id == doc_id)).scalars()]
+
+    def test_an_upload_is_retained_and_the_log_has_size_and_hash_only(self, tmp_path):
+        import hashlib
+
+        raw = _record.synthetic_html()
+        with sync_session_factory() as sf:
+            try:
+                doc_id, logs = self._run(sf, tmp_path)
+                assert self._sources(sf, doc_id) == [(raw, len(raw), hashlib.sha256(raw).hexdigest())]
+                (event,) = [e for e in logs if e["event"] == "upload_retained"]
+                assert (event["size_bytes"], event["sha256"]) == (len(raw), hashlib.sha256(raw).hexdigest())
+                assert not any(isinstance(v, bytes) or (isinstance(v, str) and len(v) > 200)
+                               for e in logs for v in e.values())
+            finally:
+                delete_user(sf, self.user_id)
+
+    @pytest.mark.parametrize("case", ["source_url", "retain_off", "over_cap"])
+    def test_not_retained(self, tmp_path, monkeypatch, case):
+        from app.config import settings
+
+        if case == "retain_off":
+            monkeypatch.setattr(settings, "RETAIN_UPLOADS", False)
+        if case == "over_cap":
+            monkeypatch.setattr(settings, "RETAIN_UPLOADS_MAX_BYTES", 100)
+        url = "https://www.sec.gov/Archives/x.htm" if case == "source_url" else None  # never fetched
+        with sync_session_factory() as sf:
+            try:
+                doc_id, logs = self._run(sf, tmp_path, source_url=url)
+                assert self._sources(sf, doc_id) == []
+                warned = [e for e in logs if e["event"] == "upload_not_retained"]
+                assert bool(warned) is (case == "over_cap")
+                assert not warned or (warned[0]["log_level"], warned[0]["max_bytes"]) == ("warning", 100)
+                assert _stored_chunks(sf, doc_id)  # ingestion proceeded
+            finally:
+                delete_user(sf, self.user_id)
+
+    def test_a_rerun_replaces_the_row_and_deleting_the_document_deletes_it(self, tmp_path):
+        from sqlalchemy import delete
+
+        from app.models.document import Document
+
+        changed = _record.synthetic_html() + b"<p>One more paragraph about the fiscal year outlook.</p>"
+        with sync_session_factory() as sf:
+            try:
+                doc_id, _ = self._run(sf, tmp_path, runs=2, data=changed)
+                (row,) = self._sources(sf, doc_id)
+                assert row[0] == changed
+                with sf() as s:
+                    s.execute(delete(Document).where(Document.id == doc_id))
+                    s.commit()
+                assert self._sources(sf, doc_id) == []  # FK ON DELETE CASCADE
+            finally:
+                delete_user(sf, self.user_id)
+
+    def test_a_failed_ingestion_leaves_no_source_row(self, tmp_path):
+        bad = MagicMock()
+        bad.embeddings.create.side_effect = lambda model, input: MagicMock(  # noqa: A006
+            data=[MagicMock(embedding=[0.01] * 3) for _ in input])  # violates vector(1536) at insert
+        with sync_session_factory() as sf:
+            try:
+                doc_id, _ = self._run(sf, tmp_path, client=bad)
+                assert self._sources(sf, doc_id) == [] and _stored_chunks(sf, doc_id) == []
+            finally:
+                delete_user(sf, self.user_id)
+
+
 def structlog_log():
     import structlog
 

@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import os
 import time
@@ -26,7 +27,7 @@ from app.ingestion.v2.facts import fact_warnings
 from app.ingestion.v2.html_blocks import ParsedDocument, parse_html
 from app.ingestion.v2.pdf_blocks import pdf_blocks
 from app.ingestion.v2.sections import detect_sections, find_headings
-from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.document import Document, DocumentChunk, DocumentSource, DocumentStatus, DocumentType
 
 _SYNC_DATABASE_URL = settings.DATABASE_URL.replace(
     "postgresql+asyncpg://", "postgresql+psycopg2://"
@@ -361,23 +362,51 @@ def _v2_chunks(parsed: ParsedDocument, doc, file_type: str, log) -> list[dict]:
 
 # ── Replace-on-rerun write (ingestion v2 req 41 amended by Q14) ───────────────
 
-def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict):
+def _replace_chunks(db, document_id: uuid.UUID, chunks: list, doc_fields: dict, source=None):
     """Lock the document row, delete its chunks, insert *chunks*, set *doc_fields*, commit.
 
     One transaction: a failure anywhere before the commit (the caller rolls back) leaves
     the old chunks and document fields as they were. ``SELECT ... FOR UPDATE`` makes a
-    concurrent rerun of the same document wait for this one. Returns the document.
+    concurrent rerun of the same document wait for this one. A *source* row (retained
+    upload, Q1) replaces the document's previous one in the same transaction. Returns
+    the document.
     """
     doc = db.get(Document, document_id, with_for_update=True)
     if doc is None:
         raise LookupError(f"document {document_id} disappeared before its chunks were written")
     db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document_id))
+    if source is not None:
+        db.execute(delete(DocumentSource).where(DocumentSource.document_id == document_id))
+        db.add(source)
     db.add_all(chunks)
     db.flush()
     for name, value in doc_fields.items():
         setattr(doc, name, value)
     db.commit()
     return doc
+
+
+def _upload_source(doc, file_path: str, log):
+    """Q1: a ``DocumentSource`` row for an upload (no ``source_url``) within the size cap, else None.
+
+    Logs the size and SHA-256, never the bytes. An unreadable file is not retained and
+    does not fail the ingestion (its chunks were already built from it).
+    """
+    if not settings.RETAIN_UPLOADS or doc.source_url:
+        return None
+    try:
+        size = os.path.getsize(file_path)
+        if size > settings.RETAIN_UPLOADS_MAX_BYTES:
+            log.warning("upload_not_retained", size_bytes=size, max_bytes=settings.RETAIN_UPLOADS_MAX_BYTES)
+            return None
+        with open(file_path, "rb") as fh:
+            content = fh.read()
+    except OSError as exc:
+        log.warning("upload_not_retained", error=str(exc))
+        return None
+    sha256 = hashlib.sha256(content).hexdigest()
+    log.info("upload_retained", size_bytes=len(content), sha256=sha256)
+    return DocumentSource(document_id=doc.id, content=content, size_bytes=len(content), sha256=sha256)
 
 
 # ── Failure handling (ingestion v2 req 55, Q6, A4) ────────────────────────────
@@ -546,7 +575,7 @@ def ingest_document(
         doc = _replace_chunks(db, doc.id, chunks, {
             **doc_fields, "chunk_count": len(chunks),
             "status": DocumentStatus.ready, "updated_at": datetime.now(timezone.utc),
-        })
+        }, source=_upload_source(doc, file_path, log))
         _publish_status(document_id, "ready", chunk_count=len(chunks))
 
         elapsed = time.monotonic() - start_time
