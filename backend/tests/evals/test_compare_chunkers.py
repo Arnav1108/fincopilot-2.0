@@ -21,7 +21,8 @@ def _file(tmp_path, name, scores, *, version="1", config=None, timings=False, **
             k10["timings_ms"] = {"embed": 10.0, "total": 10.0 + 100.0 * ndcg}
         questions.append({"id": qid, "category": cat, "error": None, "k10": k10})
     by_category = {cat: {"n": CATEGORIES.count(cat)} for cat in set(CATEGORIES)}
-    cfg = dict(explain={"dense_leg": "plan", "uses_hnsw": True}, chunker_versions_in_scope={version: 1000},
+    cfg = {key: f"value-{key}" for key in compare_chunkers.FLAG_KEYS}
+    cfg.update(explain={"dense_leg": "plan", "uses_hnsw": True}, chunker_versions_in_scope={version: 1000},
                chunker_config={"v": version}, manifest_sha256=f"m{version}", corpus_stats={"chunks": 1000})
     cfg.update(config or {})
     data = {"kind": "retrieval", "schema_version": 6, "mode": "golden", "include_unanswerable": False,
@@ -113,12 +114,49 @@ def test_latency_p95_is_printed_but_never_gates(tmp_path, capsys):
     assert code == 0 and "retrieval+rerank p95 ms (information only): A 50.0  B 55.0" in out
 
 
-def test_unreadable_or_old_files_exit_2(tmp_path, capsys):
-    s = _shift({})
-    for argv, fragment in (
-        (["--a", str(tmp_path / "missing.json"), "--b", _file(tmp_path, "b", s, version="2")], "unreadable"),
-        (["--a", _file(tmp_path, "a", s), "--b", _file(tmp_path, "b", s, schema_version=5)], "needs 6 or later"),
-    ):
-        with pytest.raises(SystemExit) as exc:
-            compare_chunkers.main(argv)
-        assert exc.value.code == 2 and fragment in capsys.readouterr().err
+@pytest.mark.parametrize("mutate, fragment", [
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2", config={"FUSION": "linear"})],
+     "flags differ from"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2",
+                                                          config={"explain": {"uses_hnsw": False}})],
+     "explain.uses_hnsw"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2", include_unanswerable=True)],
+     "include_unanswerable"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2",
+                                                          summary={"n_errors": 1, "complete": True})],
+     "n_errors is 1"),
+    (lambda tp, s: ["--a", _file(tp, "a", s, config={"chunker_versions_in_scope": {"1": 5, "2": 5}}),
+                    "--b", _file(tp, "b", s, version="2")], "exactly one chunker version"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), _file(tp, "a2", s, config={"manifest_sha256": "other"}),
+                    _file(tp, "a3", s), "--b", *[_file(tp, f"b{i}", s, version="2") for i in range(3)]],
+     "ran on another corpus"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), _file(tp, "a2", s), "--b", _file(tp, "b", s, version="2"),
+                    _file(tp, "b2", s, version="2")], "each arm needs 1 or 3 runs"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", *[_file(tp, f"b{i}", s, version="2") for i in range(3)]],
+     "the same number in both"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2", schema_version=5)],
+     "needs 6 or later"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2", partial=True)],
+     "partial or incomplete"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s[:-1], version="2",
+                                                          by_category={c: {"n": CATEGORIES[:-1].count(c)}
+                                                                       for c in set(CATEGORIES)})],
+     "answerable questions differ"),
+    (lambda tp, s: ["--a", _file(tp, "a", s), "--b", _file(tp, "b", s, version="2",
+                                                          by_category={"figure_text": {"n": 3}})],
+     "by_category."),
+    (lambda tp, s: ["--a", str(tp / "missing.json"), "--b", _file(tp, "b", s, version="2")], "unreadable"),
+])
+def test_bad_inputs_exit_2(tmp_path, capsys, mutate, fragment):
+    with pytest.raises(SystemExit) as exc:
+        compare_chunkers.main(mutate(tmp_path, _shift({})))
+    assert exc.value.code == 2
+    assert fragment in capsys.readouterr().err
+
+
+def test_corpus_keys_may_differ_between_arms_but_flags_may_not(tmp_path, capsys):
+    # The arms differ in chunker version, config, manifest and stats (the corpus) and nothing else.
+    code, _ = _run(_arms(tmp_path, _shift({}), [s + 0.05 for s in _shift({})]), capsys)
+    assert code == 0
+    assert set(compare_chunkers.CORPUS_KEYS).isdisjoint(compare_chunkers.FLAG_KEYS)
+    assert "CHUNKER" not in compare_chunkers.FLAG_KEYS

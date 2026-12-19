@@ -12,8 +12,10 @@ over its arm's runs. The rule, fixed before any run (plan S7-6):
     figure_text, figure_table and narrative with at least 12 answerable questions.
 
 cross_period, cross_company and unanswerable are printed per question as information
-only, and so is the retrieval-plus-rerank p95 (``total - embed``; A6).
-Exit 0 when the rule holds, 1 when it does not, 2 on an unreadable file.
+only, and so is the retrieval-plus-rerank p95 (``total - embed``; A6). Files whose flags
+differ, an arm whose runs differ in corpus or hold more than one chunker version, files
+with ``n_errors > 0``, partial files and different question sets are refused (exit 2).
+Exit 0 when the rule holds, 1 when it does not.
 """
 from __future__ import annotations
 
@@ -32,6 +34,20 @@ MIN_CATEGORY_N = 12
 DECIMALS = 4
 RUNS_PER_ARM = (1, 3)
 MIN_SCHEMA = 6
+# Retrieval flags that must be identical in every file of both arms (CH-3 "identical
+# flags"). Ingestion-only settings (CHUNKER, EMBEDDING_*_TOKENS) are corpus properties.
+FLAG_KEYS = (
+    "git_sha", "smoke", "offline", "golden_sha256", "golden_question_count", "corpus_sha256",
+    "embedding_model", "embedding_base_url_host", "HYBRID_SEARCH_ALPHA", "retrieval_version", "FUSION",
+    "FTS_MODE", "linear_pool_multiplier", "dense_k", "fts_k", "rrf_k", "hnsw_ef_search_applied",
+    "hnsw_iterative_scan", "fts_stoplist_sha256", "RERANK_PROVIDER", "RERANK_MODEL", "RERANK_CANDIDATES",
+    "RERANK_MAX", "RERANK_MIN", "RERANK_FLOOR", "RERANK_TIMEOUT_S", "rerank_instruction_sha256",
+    "rerank_supports_instruction", "RERANK_WITH_HEADER", "FISCAL_FILTER", "RERANK_DOC_MAX_TOKENS",
+    "header_format_sha256",
+)
+FILE_FLAG_KEYS = ("schema_version", "mode", "include_unanswerable")
+# Identical within an arm: the corpus the arm ran on.
+CORPUS_KEYS = ("chunker_versions_in_scope", "chunker_config", "manifest_sha256", "corpus_stats")
 
 
 def load_run(path: Path) -> dict[str, Any]:
@@ -44,7 +60,14 @@ def load_run(path: Path) -> dict[str, Any]:
         fail(f"{path}: not a run_retrieval result file")
     if not isinstance(data.get("schema_version"), int) or data["schema_version"] < MIN_SCHEMA:
         fail(f"{path}: schema_version {data.get('schema_version')!r}; compare_chunkers needs {MIN_SCHEMA} or later")
-    config = data.get("config") or {}
+    summary, config = data.get("summary") or {}, data.get("config") or {}
+    if summary.get("n_errors") != 0:
+        fail(f"{path}: summary.n_errors is {summary.get('n_errors')!r}; a run with errors is never compared")
+    if data.get("partial") or summary.get("complete") is not True:
+        fail(f"{path}: a partial or incomplete run is never compared")
+    scope = config.get("chunker_versions_in_scope")
+    if not isinstance(scope, dict) or len(scope) != 1:
+        fail(f"{path}: chunker_versions_in_scope is {scope!r}; exactly one chunker version is required")
     questions: dict[str, tuple[str, float]] = {}
     for q in data.get("questions") or []:
         try:
@@ -53,7 +76,40 @@ def load_run(path: Path) -> dict[str, Any]:
             fail(f"{path}: question {q.get('id') if isinstance(q, dict) else q!r} has no k10.ndcg")
     if not questions:
         fail(f"{path}: no answerable questions")
+    for category in {c for c, _ in questions.values()}:
+        n = sum(1 for c, _ in questions.values() if c == category)
+        recorded = ((data.get("by_category") or {}).get(category) or {}).get("n")
+        if recorded != n:
+            fail(f"{path}: by_category.{category}.n is {recorded!r} but questions[] holds {n}")
     return {"path": path, "data": data, "config": config, "questions": questions}
+
+
+def _flags(run: dict[str, Any]) -> dict[str, Any]:
+    flags = {key: run["config"].get(key) for key in FLAG_KEYS}
+    flags.update({key: run["data"].get(key) for key in FILE_FLAG_KEYS})
+    flags["explain.uses_hnsw"] = (run["config"].get("explain") or {}).get("uses_hnsw")  # CH-6
+    return flags
+
+
+def check_inputs(arm_a: list[dict[str, Any]], arm_b: list[dict[str, Any]]) -> None:
+    """Exit 2 unless the two arms can be compared."""
+    if len(arm_a) not in RUNS_PER_ARM or len(arm_b) not in RUNS_PER_ARM or len(arm_a) != len(arm_b):
+        fail(f"each arm needs 1 or 3 runs, the same number in both; got A={len(arm_a)}, B={len(arm_b)}")
+    runs = arm_a + arm_b
+    reference = _flags(runs[0])
+    for run in runs[1:]:
+        differing = sorted(key for key, value in _flags(run).items() if value != reference[key])
+        if differing:
+            fail(f"{run['path']}: flags differ from {runs[0]['path']}: {', '.join(differing)}")
+    for name, arm in (("A", arm_a), ("B", arm_b)):
+        for run in arm[1:]:
+            differing = [key for key in CORPUS_KEYS if run["config"].get(key) != arm[0]["config"].get(key)]
+            if differing:
+                fail(f"arm {name}: {run['path']} ran on another corpus than {arm[0]['path']}: {', '.join(differing)}")
+    ids = set(runs[0]["questions"])
+    for run in runs[1:]:
+        if set(run["questions"]) != ids:
+            fail(f"{run['path']}: its answerable questions differ from {runs[0]['path']}")
 
 
 def _mean(values: list[float]) -> float:
@@ -141,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     arm_a, arm_b = [load_run(p) for p in args.a], [load_run(p) for p in args.b]
+    check_inputs(arm_a, arm_b)
     result = evaluate(arm_a, arm_b)
     report(result, arm_a, arm_b)
     return EXIT_OK if result["holds"] else EXIT_FAILURE
