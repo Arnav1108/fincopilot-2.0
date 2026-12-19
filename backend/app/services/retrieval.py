@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import time
 import uuid
@@ -93,6 +94,8 @@ class RetrievalTrace(BaseModel):
     rerank_attempts: int
     rerank_error: RerankErrorName | None
     rerank_docs_sent: int
+    rerank_header_sent: bool = False  # ingestion v2 req 44: a header went with at least one document
+    rerank_docs_truncated: int = 0  # documents cut to RERANK_DOC_MAX_TOKENS (Q3)
     rerank_scores: list[StageCandidate]  # every score the provider returned, before the floor
     floor: float | None  # RERANK_FLOOR when it applied (applied mode only), else None
     floor_dropped: int
@@ -112,6 +115,8 @@ class RerankStep:
     attempts: int = 0
     error: RerankErrorName | None = None
     docs_sent: int = 0
+    header_sent: bool = False
+    docs_truncated: int = 0
     scores: tuple[StageCandidate, ...] = ()
     floor: float | None = None
     floor_dropped: int = 0
@@ -161,6 +166,8 @@ def _build_trace(
         rerank_attempts=rerank.attempts,
         rerank_error=rerank.error,
         rerank_docs_sent=rerank.docs_sent,
+        rerank_header_sent=rerank.header_sent,
+        rerank_docs_truncated=rerank.docs_truncated,
         rerank_scores=list(rerank.scores),
         floor=rerank.floor,
         floor_dropped=rerank.floor_dropped,
@@ -284,17 +291,27 @@ HNSW_EF_SEARCH = 100
 LINEAR_POOL_MULTIPLIER = 3
 
 def _build_chunk_result(chunk: DocumentChunk, doc: Document, score: float) -> ChunkResult:
+    stored = chunk.chunk_metadata or {}
     return ChunkResult(
         chunk_id=chunk.id,
         document_id=chunk.document_id,
         similarity_score=score,
         content=chunk.content,
         metadata={
-            **(chunk.chunk_metadata or {}),
+            **stored,
             "doc_filename": doc.filename,
             "doc_ticker": doc.ticker,
             "doc_type": doc.doc_type.value if doc.doc_type else None,
             "doc_filing_date": doc.filing_date.isoformat() if doc.filing_date else None,
+            # Ingestion v2 req 45: chunker fields, null when absent (v1 chunks).
+            "section": chunk.section,
+            "section_title": stored.get("section_title"),
+            "chunk_type": chunk.chunk_type,
+            "context_header": chunk.context_header,
+            "fiscal_year": chunk.fiscal_year,
+            "fiscal_period": chunk.fiscal_period,
+            "chunker_version": chunk.chunker_version,
+            "page": stored.get("page"),
         },
         document_filename=doc.filename,
         document_type=doc.doc_type.value if doc.doc_type else None,
@@ -875,6 +892,30 @@ class RetrievalService:
 
 
 
+def _rerank_text(chunk: ChunkResult) -> tuple[str, bool, bool]:
+    """The text the reranker sees for *chunk*, whether a header was added, whether it was cut.
+
+    With ``RERANK_WITH_HEADER`` a chunk with a header is sent as ``header + "\n" + content``
+    (ingestion v2 req 44); with ``RERANK_DOC_MAX_TOKENS > 0`` the text is cut to that many
+    cl100k tokens, head kept (Q3). The chunk itself, returned to the caller, is unchanged.
+    """
+    header = chunk.metadata.get("context_header") if settings.RERANK_WITH_HEADER else None
+    text = f"{header}\n{chunk.content}" if header else chunk.content
+    limit = settings.RERANK_DOC_MAX_TOKENS
+    if limit > 0:
+        tokens = _rerank_encoding().encode(text, disallowed_special=())
+        if len(tokens) > limit:
+            return _rerank_encoding().decode(tokens[:limit]), bool(header), True
+    return text, bool(header), False
+
+
+@functools.lru_cache(maxsize=1)
+def _rerank_encoding():
+    import tiktoken
+
+    return tiktoken.get_encoding("cl100k_base")
+
+
 async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> RerankStep:
     """Rerank the fused candidates (reqs 31, 34, 45, 50; edge cases 136, 145-149).
 
@@ -892,7 +933,11 @@ async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> Rerank
     reranker = get_reranker(settings, transport=_rerank_transport)
     docs_sent_fn = getattr(reranker, "docs_sent", None)
     docs_sent = docs_sent_fn(len(candidates)) if docs_sent_fn else len(candidates)
-    docs = [RerankDoc(c.chunk_id, c.content) for c in candidates[:docs_sent]]
+    texts = [_rerank_text(c) for c in candidates[:docs_sent]]
+    docs = [RerankDoc(c.chunk_id, text) for c, (text, _, _) in zip(candidates, texts)]
+    header_sent, truncated = any(h for _, h, _ in texts), sum(t for *_, t in texts)
+    if truncated:
+        logger.info("rerank_doc_truncated", count=truncated, max_tokens=settings.RERANK_DOC_MAX_TOKENS)
     try:
         outcome = await rerank_with_resilience(
             reranker, query, RERANK_INSTRUCTION, docs, min(settings.RERANK_MAX, docs_sent),
@@ -902,7 +947,8 @@ async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> Rerank
         if _rerank_transport is not None and hasattr(reranker, "aclose"):
             await reranker.aclose()  # an injected transport gets a fresh, uncached provider
     step = dict(provider=provider, model=model, attempts=outcome.attempts, error=outcome.error, docs_sent=docs_sent,
-                instruction_sent=bool(outcome.attempts and reranker.supports_instruction))
+                instruction_sent=bool(outcome.attempts and reranker.supports_instruction),
+                header_sent=header_sent, docs_truncated=truncated)
     if outcome.mode != "applied" or outcome.results is None:
         if outcome.mode == "fallback":
             logger.warning("rerank_fallback", provider=provider, model=model, error=outcome.error,

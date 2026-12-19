@@ -616,3 +616,93 @@ async def test_fiscal_filter_modes(db: AsyncSession, test_user: User, monkeypatc
     ignored = [e for e in logs if e["event"] == "document_retrieval_filter_ignored"]
     assert ignored == ([{"event": "document_retrieval_filter_ignored", "filter": "fiscal_year",
                          "reason": "flag_off", "log_level": "info"}] if mode == "off" else [])
+
+# ── Rerank header, rerank doc cap, v2 metadata (ingestion v2 plan S7-2; reqs 44, 45, Q3) ──
+
+def _candidate(content: str, header: str | None) -> "retrieval.ChunkResult":
+    return retrieval.ChunkResult(chunk_id=uuid.uuid4(), document_id=uuid.uuid4(), similarity_score=0.5,
+                                 content=content, metadata={"context_header": header})
+
+
+async def _rerank_sent(monkeypatch, candidates, **flags):
+    """Run _rerank with a fake provider; return (texts sent, step)."""
+    from app.services.rerankers.base import RerankResult
+    from app.services.rerankers.client import RerankOutcome
+
+    for name, value in flags.items():
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(settings, "RERANK_PROVIDER", "voyage")
+    monkeypatch.setattr(retrieval, "get_reranker", lambda *a, **k: MagicMock(supports_instruction=False,
+                                                                              spec=["supports_instruction"]))
+    monkeypatch.setattr(retrieval, "effective_model", lambda s: "fake-model")
+    sent = []
+
+    async def fake(reranker, query, instruction, docs, top_n, timeout_s):
+        sent.extend(d.text for d in docs)
+        return RerankOutcome("applied", [RerankResult(d.chunk_id, 1.0 - i / 10) for i, d in enumerate(docs)], 1)
+
+    monkeypatch.setattr(retrieval, "rerank_with_resilience", fake)
+    step = await retrieval._rerank(candidates, "query", 5)
+    return sent, step
+
+
+@pytest.mark.parametrize("with_header", [True, False])
+async def test_rerank_with_header(monkeypatch, with_header):
+    v2, v1 = _candidate("Revenue rose.", "AAPL | 10-K | FY2026 | Item 7. MD&A"), _candidate("Old chunk.", None)
+    sent, step = await _rerank_sent(monkeypatch, [v2, v1], RERANK_WITH_HEADER=with_header)
+    assert sent == (["AAPL | 10-K | FY2026 | Item 7. MD&A\nRevenue rose.", "Old chunk."] if with_header
+                    else ["Revenue rose.", "Old chunk."])
+    assert step.header_sent is with_header and step.docs_truncated == 0
+    assert [c.content for c in step.results] == ["Revenue rose.", "Old chunk."]  # content returned in full
+
+
+async def test_rerank_doc_cap_cuts_at_the_limit_and_counts(monkeypatch):
+    import tiktoken
+    from structlog.testing import capture_logs
+
+    enc = tiktoken.get_encoding("cl100k_base")
+    long, short = _candidate("word " * 60, None), _candidate("short text", None)
+    with capture_logs() as logs:
+        sent, step = await _rerank_sent(monkeypatch, [long, short], RERANK_DOC_MAX_TOKENS=10)
+    assert len(enc.encode(sent[0])) == 10 and sent[0] == enc.decode(enc.encode("word " * 60)[:10])
+    assert sent[1] == "short text" and step.docs_truncated == 1
+    assert step.results[0].content == "word " * 60  # the caller still gets the full content
+    (event,) = [e for e in logs if e["event"] == "rerank_doc_truncated"]
+    assert (event["count"], event["max_tokens"]) == (1, 10) and "word" not in str(event)
+    sent, step = await _rerank_sent(monkeypatch, [long], RERANK_DOC_MAX_TOKENS=0)  # 0: no cap
+    assert sent == ["word " * 60] and step.docs_truncated == 0
+
+
+async def test_v1_sized_chunks_are_never_truncated_at_the_default(monkeypatch):
+    import tiktoken
+
+    enc = tiktoken.get_encoding("cl100k_base")
+    content = enc.decode(enc.encode("revenue margin guidance " * 400)[:800])  # a full v1 chunk
+    assert settings.RERANK_DOC_MAX_TOKENS == 1500
+    sent, step = await _rerank_sent(monkeypatch, [_candidate(content, None)])
+    assert sent == [content] and step.docs_truncated == 0
+
+
+def test_result_metadata_keys():
+    new = {"section", "section_title", "chunk_type", "context_header", "fiscal_year", "fiscal_period",
+           "chunker_version", "page"}
+    old = {"page_numbers", "chunk_index", "source_filename", "file_type", "doc_filename", "doc_ticker",
+           "doc_type", "doc_filing_date"}
+    doc = Document(filename="f.htm", ticker="AAPL", doc_type=DocumentType.filing_10k)
+    v1 = DocumentChunk(id=uuid.uuid4(), document_id=uuid.uuid4(), content="c", chunker_version=1, chunk_type="text",
+                       chunk_metadata={"page_numbers": [0], "chunk_index": 0, "source_filename": "f.htm",
+                                       "file_type": "html"})
+    meta = retrieval._build_chunk_result(v1, doc, 0.5).metadata
+    assert set(meta) == old | new and meta["chunker_version"] == 1 and meta["chunk_type"] == "text"
+    assert all(meta[k] is None for k in new - {"chunker_version", "chunk_type"})
+    v2 = DocumentChunk(id=uuid.uuid4(), document_id=uuid.uuid4(), content="c", chunker_version=2, chunk_type="table",
+                       section="part2_item8", context_header="AAPL | 10-K | FY2026 | Item 8. Financial Statements",
+                       fiscal_year=2026, fiscal_period="FY",
+                       chunk_metadata={**v1.chunk_metadata, "section_title": "Item 8. Financial Statements",
+                                       "raw_section_title": "ITEM 8.", "page": None, "table_title": "T",
+                                       "table_part": "1/2", "chunker_version": 2})
+    meta = retrieval._build_chunk_result(v2, doc, 0.5).metadata
+    assert (meta["section"], meta["section_title"], meta["fiscal_year"], meta["fiscal_period"]) == (
+        "part2_item8", "Item 8. Financial Statements", 2026, "FY")
+    assert meta["context_header"].startswith("AAPL | 10-K") and meta["table_part"] == "1/2"
+    assert meta["doc_ticker"] == "AAPL" and meta["doc_type"] == "10-K"  # existing keys unchanged

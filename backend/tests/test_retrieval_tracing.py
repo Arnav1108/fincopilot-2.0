@@ -483,7 +483,8 @@ def test_trace_v2_fields():
         "top_k", "dense_k", "fts_k", "rrf_k", "rerank_candidates", "fusion", "fts_mode", "vector", "fts",
         "fts_term_count", "fts_terms_dropped", "merged", "fused_pre_truncation_count", "hnsw_ef_search",
         "hnsw_iterative_scan", "rerank_mode", "rerank_provider", "rerank_model", "rerank_instruction_sent",
-        "rerank_attempts", "rerank_error", "rerank_docs_sent", "rerank_scores", "floor", "floor_dropped",
+        "rerank_attempts", "rerank_error", "rerank_docs_sent", "rerank_header_sent", "rerank_docs_truncated",
+        "rerank_scores", "floor", "floor_dropped",
         "final", "timings_ms",
     }
     assert set(retrieval.MergedCandidate.model_fields) == {
