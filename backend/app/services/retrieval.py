@@ -937,7 +937,7 @@ async def _rerank(candidates: list[ChunkResult], query: str, cut: int) -> Rerank
     docs = [RerankDoc(c.chunk_id, text) for c, (text, _, _) in zip(candidates, texts)]
     header_sent, truncated = any(h for _, h, _ in texts), sum(t for *_, t in texts)
     if truncated:
-        logger.info("rerank_doc_truncated", count=truncated, max_tokens=settings.RERANK_DOC_MAX_TOKENS)
+        logger.info("rerank_doc_truncated", count=truncated, max_doc_tokens=settings.RERANK_DOC_MAX_TOKENS)
     try:
         outcome = await rerank_with_resilience(
             reranker, query, RERANK_INSTRUCTION, docs, min(settings.RERANK_MAX, docs_sent),

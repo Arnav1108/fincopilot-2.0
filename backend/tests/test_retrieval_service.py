@@ -668,7 +668,7 @@ async def test_rerank_doc_cap_cuts_at_the_limit_and_counts(monkeypatch):
     assert sent[1] == "short text" and step.docs_truncated == 1
     assert step.results[0].content == "word " * 60  # the caller still gets the full content
     (event,) = [e for e in logs if e["event"] == "rerank_doc_truncated"]
-    assert (event["count"], event["max_tokens"]) == (1, 10) and "word" not in str(event)
+    assert (event["count"], event["max_doc_tokens"]) == (1, 10) and "word" not in str(event)
     sent, step = await _rerank_sent(monkeypatch, [long], RERANK_DOC_MAX_TOKENS=0)  # 0: no cap
     assert sent == ["word " * 60] and step.docs_truncated == 0
 
