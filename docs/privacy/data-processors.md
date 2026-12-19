@@ -13,6 +13,23 @@ and their training and retention terms as read on the date given. Spec
 
 `RERANK_PROVIDER=passthrough` (the default) and `local` send nothing to a reranker vendor.
 
+## Retained uploads (ingestion v2, decision Q1)
+
+- **What and where.** With `RETAIN_UPLOADS=true` (the default) the raw bytes of an
+  uploaded document (one with no `source_url`) up to `RETAIN_UPLOADS_MAX_BYTES`
+  (50 MB) are stored in the `document_sources` table of FinCopilot's own Postgres
+  database, with their size and SHA-256. Logs carry only the size and hash, never the
+  bytes. Filings fetched from SEC EDGAR are not retained; their `source_url` is kept.
+- **How long.** As long as the document exists.
+- **How deleted.** Deleting the document deletes its row (`ON DELETE CASCADE`), and so
+  does deleting its conversation or its user, which delete the document.
+  `RETAIN_UPLOADS=false` stops new rows; rows already stored stay until their
+  document is deleted.
+- **No new processor.** The bytes never leave the database. Re-ingestion
+  (`python -m app.maintenance.reingest`) sends the document text to the embedding
+  endpoint, as the first ingestion did (OpenAI above). A filing with no retained
+  bytes is downloaded again from sec.gov, a public source, with the EDGAR User-Agent.
+
 ## Rerank vendor terms (read 2026-12-13, documentation pages only)
 
 - **Voyage AI.** Customers can opt out of training in the dashboard (needs a payment

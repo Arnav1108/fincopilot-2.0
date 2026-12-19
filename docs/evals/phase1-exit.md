@@ -1,5 +1,7 @@
 # Phase 1 exit: retrieval v2 code gate and deferred measurements
 
+Phase 2 (ingestion v2) has its own exit record: `docs/evals/phase2-exit.md`.
+
 Phase 1 (`docs/specs/retrieval-v2.md`, plan `docs/specs/retrieval-v2-plan.md`) ships retrieval
 v2 behind settings, with every default equal to Phase 0 behaviour (`FUSION=linear`,
 `FTS_MODE=and`, `RERANK_PROVIDER=passthrough`). Under D12, Phase 1 made no live OpenAI,

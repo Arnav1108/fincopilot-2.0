@@ -14,7 +14,7 @@
 
 FinCopilot 2.0 is a full-stack AI research assistant purpose-built for financial analysts. Ask it about any public company — revenue trends, balance sheet health, recent earnings — and it reasons through the question using a multi-node LangGraph agent that selects tools, executes them in parallel, and streams a cited answer back token by token over SSE. Complex questions ("compare Apple and Microsoft free cash flow and find this week's analyst coverage") produce structured multi-step plans. Simple ones ("what is AAPL's current price?") get answered with a single tool call.
 
-What makes it interesting technically is the RAG pipeline. When you upload a document — an earnings transcript, a 10-K, an internal model — it gets chunked at 800-token windows with 100-token overlap, embedded with `text-embedding-3-small`, and indexed in PostgreSQL with pgvector. At query time, retrieval is hybrid: a pgvector dense leg and a PostgreSQL full-text leg (`ts_rank_cd`) are fused, by the original weighted blend or by reciprocal rank fusion, and can then be reranked by a hosted reranker (Voyage or Cohere) with a fallback to the fused order. Every stage is selected by a setting, so each step of the retrieval ablation ladder runs without a code change (`docs/specs/retrieval-v2.md`). SEC EDGAR filings are fetched on demand, previewed with a human-in-the-loop confirmation step, then ingested into the same pipeline — no manual downloading required.
+What makes it interesting technically is the RAG pipeline. When you upload a document — an earnings transcript, a 10-K, an internal model — it gets chunked (by default at 800-token windows with 100-token overlap; with `CHUNKER=v2`, HTML and PDF filings are chunked along their 10-K/10-Q sections, with tables kept whole and a context header on each chunk), embedded with `text-embedding-3-small`, and indexed in PostgreSQL with pgvector. At query time, retrieval is hybrid: a pgvector dense leg and a PostgreSQL full-text leg (`ts_rank_cd`) are fused, by the original weighted blend or by reciprocal rank fusion, and can then be reranked by a hosted reranker (Voyage or Cohere) with a fallback to the fused order. Every stage is selected by a setting, so each step of the retrieval ablation ladder runs without a code change (`docs/specs/retrieval-v2.md`). SEC EDGAR filings are fetched on demand, previewed with a human-in-the-loop confirmation step, then ingested into the same pipeline — no manual downloading required.
 
 Across sessions, the system quietly extracts analyst preferences (tickers you care about, sectors you follow, research patterns) from each conversation using GPT-4o-mini and stores them as structured facts. The next time you open a chat, the synthesizer already knows your context. Conversations auto-title on the first message, maintain a rolling 300-word summary every 6 turns, and every agent run is traced end-to-end in LangSmith.
 
@@ -365,9 +365,13 @@ Every chat message enters a LangGraph `StateGraph` as an `AgentState` — a plai
 Document ingestion is a Celery task (`ingest_document`) that runs in a separate worker process:
 
 1. **Parse** — format-aware parsers for PDF (`pypdf`), DOCX (paragraphs + tables + text boxes with Markdown headings), CSV (batched rows), TXT, and HTML (BeautifulSoup)
-2. **Chunk** — sliding window at 800 tokens (tiktoken `cl100k_base`) with 100-token overlap; page numbers tracked per chunk for attribution
-3. **Embed** — `text-embedding-3-small` via OpenAI in batches of 200 with exponential-backoff retry on rate limit errors
-4. **Store** — bulk insert of `DocumentChunk` rows; each chunk carries the pgvector embedding, a `tsvector` column (auto-populated via trigger), and metadata (page numbers, source filename, file type)
+2. **Chunk** — selected by `CHUNKER` (ingestion v2, `docs/specs/ingestion-v2.md`):
+   - `v1` (the default): a sliding window of 800 tokens (tiktoken `cl100k_base`) with 100-token overlap; page numbers tracked per chunk for attribution
+   - `v2` (HTML and PDF; DOCX, CSV and TXT always use v1): chunks never cross a 10-K/10-Q Part/Item section; text is packed to about 600 tokens (at most 800, no overlap); a table is one chunk up to 3,000 tokens, else split at row boundaries with its header rows repeated; each chunk gets a context header (`ticker | form | fiscal period | section`) that is embedded with it but never stored in its content. Fiscal year, period and period end come from the filing's inline-XBRL `dei` facts
+3. **Embed** — `text-embedding-3-small` via OpenAI in batches of 200 (v2 also caps a batch at 60,000 tokens and splits, never truncates, an input over 8,000) with exponential-backoff retry on rate limit errors
+4. **Store** — the document's chunks are replaced in one locked transaction; each chunk carries the pgvector embedding, a computed `tsvector` column, its `chunker_version`, and metadata (page numbers, source filename, file type; v2 adds section, fiscal and table fields). Uploads are retained for re-ingestion (`RETAIN_UPLOADS`)
+
+Existing documents keep the chunker they were ingested with. An operator re-ingests a conversation with `python -m app.maintenance.reingest --conversation <uuid> --to v2` (a dry run; add `--apply` to write), outside the Celery worker; see `docs/ARCHITECTURE.md` §5.
 
 At query time, `RetrievalService.retrieve()` runs one SQL statement on one session with two legs (retrieval v2, `docs/specs/retrieval-v2.md`):
 
@@ -386,6 +390,12 @@ The legs are fused by `FUSION` and the pool is passed to the reranker selected b
 | `RERANK_CANDIDATES`, `RERANK_MAX`, `RERANK_MIN` | 50, 10, 3 | pool size, most results returned, fewest kept when a floor applies |
 | `RERANK_FLOOR` | unset | drop applied rerank scores below it, never below `RERANK_MIN` results |
 | `RERANK_TIMEOUT_S` | 1.5 | rerank deadline; on timeout, error or an open circuit the fused order is returned |
+| `RERANK_WITH_HEADER` | `false` | send a v2 chunk's context header with its text to the reranker |
+| `RERANK_DOC_MAX_TOKENS` | 1500 | cap (cl100k tokens) on each document sent to the reranker; 0 = no cap |
+| `FISCAL_FILTER` | `off` | a `document_retrieval` `fiscal_year`: `lenient` keeps that year's chunks and those with no year, `strict` only that year's |
+| `SYNTH_CHUNK_LABEL` | `filename` | `header`: the synthesizer labels a v2 chunk with its context header instead of its filename |
+
+Ingestion settings (read by the worker at ingestion time): `CHUNKER` (`v1`), `CHUNK_TEXT_TARGET_TOKENS` (600), `CHUNK_MAX_TOKENS` (800), `TABLE_MAX_TOKENS` (3000), `EMBEDDING_INPUT_MAX_TOKENS` (8000), `EMBEDDING_BATCH_MAX_TOKENS` (0: v1 batches by count; v2 uses 60,000), `RETAIN_UPLOADS` (`true`), `RETAIN_UPLOADS_MAX_BYTES` (50,000,000). Inconsistent sizes stop settings from loading.
 
 An invalid reranker configuration stops the API at startup and makes the eval runners exit 2.
 
