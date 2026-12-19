@@ -1,7 +1,8 @@
 """Re-ingest one document with another chunker, atomically (ingestion v2 reqs 56-59, 62; plan S8-1, Q8).
 
 A standalone unit of work for the operator CLI: not a Celery task, no queue. The
-source is the retained upload (``document_sources``). Parsing, chunking and embedding write nothing;
+source is the retained upload (``document_sources``), else the document's
+``source_url`` when it is on sec.gov. Parsing, chunking and embedding write nothing;
 the swap is one locked transaction (``_replace_chunks``) that re-checks the version,
 so a failure anywhere leaves the chunks, count, status and version as they were. The
 scope (user, conversation, ticker, form) is read from the document row only.
@@ -17,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 import openai
 import structlog
 from sqlalchemy import select
@@ -24,10 +26,12 @@ from sqlalchemy import select
 from app.config import settings
 from app.ingestion.v2.constants import EMBED_BATCH_MAX_TOKENS_DEFAULT
 from app.models.document import Document, DocumentChunk, DocumentSource, DocumentStatus
+from app.services.sec_edgar import edgar_user_agent
 from app.tasks import ingestion
 
 Status = Literal["replaced", "skipped_current", "skipped_no_source", "skipped_unsupported_source", "failed"]
 NO_SOURCE_REASON = "upload predates retention; left at v{version}"
+SEC_HOSTS = frozenset({"www.sec.gov", "sec.gov"})
 _log = structlog.get_logger(__name__)
 
 
@@ -39,6 +43,22 @@ class ReingestResult:
     from_version: int | None = None
     to_version: int | None = None
     chunk_count: int | None = None
+
+
+def is_sec_url(url: str | None) -> bool:
+    """True only for an https URL whose host is sec.gov or www.sec.gov."""
+    parsed = urlparse(url or "")
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in SEC_HOSTS
+
+
+def _fetch_sec(url: str, dest: str) -> None:
+    """Download *url* to *dest* with the EDGAR User-Agent; no redirects (they could leave sec.gov)."""
+    headers = {"User-Agent": edgar_user_agent(), "Accept-Encoding": "gzip, deflate"}
+    with httpx.Client(headers=headers, timeout=60, follow_redirects=False) as client:
+        response = client.get(url)
+        response.raise_for_status()
+    with open(dest, "wb") as fh:
+        fh.write(response.content)
 
 
 def _file_type(doc: Document, has_upload: bool) -> str:
@@ -110,12 +130,15 @@ def reingest_document(document_id, target_chunker: int, *, session_factory=None)
             return ReingestResult(document_id, "skipped_current", f"already at v{chunker}", **done)
         if content is None and not doc.source_url:
             return ReingestResult(document_id, "skipped_no_source", NO_SOURCE_REASON.format(version=current), **done)
-        if content is None:
-            return ReingestResult(document_id, "skipped_unsupported_source", "no retained upload", **done)
+        if content is None and not is_sec_url(doc.source_url):
+            return ReingestResult(document_id, "skipped_unsupported_source", "source_url is not on sec.gov", **done)
         fd, path = tempfile.mkstemp(suffix=f".{file_type}")
         os.close(fd)  # reopened by name below: Windows cannot share an open temp file
-        with open(path, "wb") as fh:
-            fh.write(content)
+        if content is not None:
+            with open(path, "wb") as fh:
+                fh.write(content)
+        else:
+            _fetch_sec(doc.source_url, path)
         rows, fields = _build(doc, path, file_type, chunker, log)
         with factory() as db:
             swapped = ingestion._replace_chunks(db, document_id, rows, {
