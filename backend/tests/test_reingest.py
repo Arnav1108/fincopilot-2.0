@@ -1,4 +1,4 @@
-"""Plan S8-1: re-ingestion of one document (test database, fake embeddings, patched fetch)."""
+"""Plan S8-1/S8-2: re-ingestion of one document and the CLI (test database, fake embeddings, patched fetch)."""
 import os
 import shutil
 import tempfile
@@ -86,7 +86,7 @@ def test_reingest_swap_atomic(env, client):  # a failure at the embed step, then
     doc_id = env.document()
     before = env.state(doc_id)
     result, _ = env.reingest(doc_id, client=client)
-    assert result.status == "failed" and result.reason
+    assert result.status == "failed" and result.reason and "\n" not in result.reason  # no SQL parameters
     assert env.state(doc_id) == before and before[0][:3] == (DocumentStatus.ready, len(before[1]), 1)
 
 
@@ -174,7 +174,7 @@ def test_is_sec_url(url, ok):
 
 def test_fetch_sends_the_edgar_user_agent():
     response = MagicMock(content=b"<html></html>")
-    with patch.object(R, "edgar_user_agent", return_value="FinCopilot test@example.com"), \
+    with patch("app.services.sec_edgar.edgar_user_agent", return_value="FinCopilot test@example.com"), \
          patch.object(R.httpx, "Client") as client_cls, tempfile.TemporaryDirectory() as tmp:
         client_cls.return_value.__enter__.return_value.get.return_value = response
         R._fetch_sec(SEC_URL, os.path.join(tmp, "f.html"))
@@ -182,3 +182,94 @@ def test_fetch_sends_the_edgar_user_agent():
             assert fh.read() == b"<html></html>"
     assert client_cls.call_args.kwargs["headers"]["User-Agent"] == "FinCopilot test@example.com"
     assert client_cls.call_args.kwargs["follow_redirects"] is False
+
+
+# ── CLI (plan S8-2) ───────────────────────────────────────────────────────────
+
+def _conv(env, doc_id):
+    with env.sf() as s:
+        return s.get(Document, doc_id).conversation_id
+
+
+def _second_document(env, doc_id):
+    """A DOCX in the same conversation, created later: v2 never covers it, so it is skipped_current."""
+    with env.sf() as s:
+        first = s.get(Document, doc_id)
+        s.add(Document(user_id=first.user_id, conversation_id=first.conversation_id, filename="later.docx",
+                       doc_type=first.doc_type))
+        s.commit()
+
+
+def _main(env, *argv, client=None, database_url=None):
+    """The CLI on the test database; DATABASE_URL names it too, so the production guard passes."""
+    with patch.object(settings, "DATABASE_URL", database_url or sync_test_db_url()), \
+         patch.object(R, "openai", MagicMock(OpenAI=MagicMock(return_value=client or _client()))), \
+         patch.object(R, "time"), patch.object(R, "_fetch_sec", side_effect=_copy_fixture):
+        return R.main([str(a) for a in argv], session_factory=env.sf)
+
+
+def test_cli_dry_run_writes_nothing_and_prints_no_text(env, capsys):
+    doc_id = env.document()
+    before = env.state(doc_id)
+    assert _main(env, "--conversation", _conv(env, doc_id), "--to", "v2") == 0
+    out = capsys.readouterr().out
+    assert env.state(doc_id) == before and "DRY RUN (nothing is written" in out
+    assert f"exmp-10k.html  v1  source: retained upload  tokens: {before[0][1] * 800} (estimate)" in out
+    assert not any(content[:40] in out for _, content, _ in before[1])
+
+
+def test_cli_limit(env, capsys):
+    doc_id = env.document()
+    _second_document(env, doc_id)
+    conv = _conv(env, doc_id)
+    _main(env, "--conversation", conv, "--to", "v2")
+    assert "2 document(s)" in capsys.readouterr().out
+    _main(env, "--conversation", conv, "--to", "v2", "--limit", "1")
+    out = capsys.readouterr().out
+    assert "1 document(s)" in out and "exmp-10k.html" in out and "later.docx" not in out
+    with pytest.raises(SystemExit):
+        _main(env, "--conversation", conv, "--to", "v2", "--limit", "0")
+
+
+@pytest.mark.parametrize("client, code, status", [
+    (None, 0, "replaced"), (_client(fail=RuntimeError("embedding down")), 1, "failed: embedding down"),
+])
+def test_cli_apply_exit_codes(env, capsys, client, code, status):
+    doc_id = env.document()
+    _second_document(env, doc_id)
+    assert _main(env, "--conversation", _conv(env, doc_id), "--to", "v2", "--apply", client=client) == code
+    out = capsys.readouterr().out
+    assert "APPLY: " in out and f"exmp-10k.html  v1  source: retained upload  {status}" in out
+    assert "later.docx  v1  source: none  skipped_current: already at v1" in out
+    assert env.state(doc_id)[0][2] == (2 if code == 0 else 1)
+
+
+def test_cli_to_v1_rebuilds_with_the_v1_chunker(env):
+    doc_id = env.document()
+    v1_rows = env.state(doc_id)[1]
+    env.reingest(doc_id)
+    assert _main(env, "--conversation", _conv(env, doc_id), "--to", "v1", "--apply") == 0
+    (_, _, version, fiscal_year), rows = env.state(doc_id)
+    assert (version, fiscal_year, {r[2] for r in rows}, [r[1] for r in rows]) == (1, None, {1}, [r[1] for r in v1_rows])
+
+
+@pytest.mark.parametrize("url", ["postgresql+asyncpg://u:p@localhost:5432/fincopilot",
+                                 "postgresql+asyncpg://u:p@db/fincopilot?ssl=require"])
+def test_cli_production_guard(env, capsys, url):
+    doc_id = env.document()
+    args = ("--conversation", _conv(env, doc_id), "--to", "v2")
+    with patch.object(R, "reingest_document") as unit, patch.object(R, "_documents") as listed:
+        assert _main(env, *args, "--apply", database_url=url) == 2  # the session factory stays the test DB's
+    assert not unit.called and not listed.called and "--i-know-this-is-production" in capsys.readouterr().err
+    assert _main(env, *args, "--i-know-this-is-production", database_url=url) == 0  # a dry run, allowed
+
+
+def test_the_module_runs_as_a_cli_in_a_fresh_interpreter():
+    # python -m imports this module first: it must not trip the sec_edgar <-> app.tools import cycle.
+    import subprocess
+    import sys
+
+    backend = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    done = subprocess.run([sys.executable, "-m", "app.maintenance.reingest", "--help"], cwd=backend,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and "--i-know-this-is-production" in done.stdout, done.stderr

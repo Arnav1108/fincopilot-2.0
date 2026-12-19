@@ -6,10 +6,17 @@ source is the retained upload (``document_sources``), else the document's
 the swap is one locked transaction (``_replace_chunks``) that re-checks the version,
 so a failure anywhere leaves the chunks, count, status and version as they were. The
 scope (user, conversation, ticker, form) is read from the document row only.
+
+CLI (plan S8-2; A2, A10), on the machine that holds the database, outside the worker:
+    python -m app.maintenance.reingest --conversation <uuid> --to {v1,v2} [--apply] [--limit N]
+A dry run by default: it lists each document and writes nothing. Exit 0 only when no
+document failed; 2 for a refused run (the production guard).
 """
 from __future__ import annotations
 
+import argparse
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -22,11 +29,11 @@ import httpx
 import openai
 import structlog
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from app.config import settings
 from app.ingestion.v2.constants import EMBED_BATCH_MAX_TOKENS_DEFAULT
 from app.models.document import Document, DocumentChunk, DocumentSource, DocumentStatus
-from app.services.sec_edgar import edgar_user_agent
 from app.tasks import ingestion
 
 Status = Literal["replaced", "skipped_current", "skipped_no_source", "skipped_unsupported_source", "failed"]
@@ -53,6 +60,8 @@ def is_sec_url(url: str | None) -> bool:
 
 def _fetch_sec(url: str, dest: str) -> None:
     """Download *url* to *dest* with the EDGAR User-Agent; no redirects (they could leave sec.gov)."""
+    from app.services.sec_edgar import edgar_user_agent  # lazy: sec_edgar and app.tools import each other
+
     headers = {"User-Agent": edgar_user_agent(), "Accept-Encoding": "gzip, deflate"}
     with httpx.Client(headers=headers, timeout=60, follow_redirects=False) as client:
         response = client.get(url)
@@ -149,11 +158,87 @@ def reingest_document(document_id, target_chunker: int, *, session_factory=None)
         log.info("reingest_replaced", from_version=current, to_version=chunker, chunk_count=len(rows))
         return ReingestResult(document_id, "replaced", "", chunk_count=len(rows), **done)
     except Exception as exc:  # the session closed without a commit: nothing changed
-        log.error("reingest_failed", error=str(exc))
-        return ReingestResult(document_id, "failed", str(exc))
+        # First line only: a SQLAlchemy error's later lines carry the bound parameters (chunk text).
+        reason = (str(exc).splitlines() or [""])[0][:300] or type(exc).__name__
+        log.error("reingest_failed", error=reason)
+        return ReingestResult(document_id, "failed", reason)
     finally:
         if path is not None:
             try:
                 os.remove(path)
             except OSError:
                 pass
+
+
+# ── CLI (plan S8-2) ───────────────────────────────────────────────────────────
+
+PRODUCTION_DATABASE = "fincopilot"
+EST_TOKENS_PER_CHUNK = 800  # the v1 window: an estimate, never a count
+
+
+def _source_label(has_upload: bool, source_url: str | None) -> str:
+    if has_upload:
+        return "retained upload"
+    if source_url:
+        return "sec.gov url" if is_sec_url(source_url) else "unsupported url"
+    return "none"
+
+
+def _documents(factory, conversation_id: uuid.UUID, limit: int | None) -> list[tuple]:
+    """(id, filename, version, chunk_count, source) per document, oldest first; never any content."""
+    with factory() as db:
+        rows = db.execute(
+            select(Document.id, Document.filename, Document.chunker_version, Document.chunk_count,
+                   Document.source_url, DocumentSource.document_id.is_not(None))
+            .outerjoin(DocumentSource, DocumentSource.document_id == Document.id)
+            .where(Document.conversation_id == conversation_id)
+            .order_by(Document.created_at, Document.id).limit(limit)).all()
+    return [(i, name, v, n, _source_label(up, url)) for i, name, v, n, url, up in rows]
+
+
+def _positive(value: str) -> int:
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return int(value)
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m app.maintenance.reingest",
+                                description="Re-ingest one conversation's documents with chunker v1 or v2.")
+    p.add_argument("--conversation", required=True, type=uuid.UUID)
+    p.add_argument("--to", required=True, choices=("v1", "v2"))
+    p.add_argument("--apply", action="store_true", help="re-ingest (default: a dry run that writes nothing)")
+    p.add_argument("--limit", type=_positive, default=None, help="at most N documents, oldest first")
+    p.add_argument("--i-know-this-is-production", action="store_true", dest="production_ok",
+                   help="required when DATABASE_URL names the production database")
+    return p
+
+
+def main(argv: list[str] | None = None, *, session_factory=None) -> int:
+    args = _parser().parse_args(argv)
+    if make_url(settings.DATABASE_URL).database == PRODUCTION_DATABASE and not args.production_ok:
+        print("refusing: DATABASE_URL names the production database; pass --i-know-this-is-production",
+              file=sys.stderr)
+        return 2
+    factory = session_factory or ingestion._SessionLocal
+    target = int(args.to[1])
+    docs = _documents(factory, args.conversation, args.limit)
+    mode = "APPLY" if args.apply else "DRY RUN (nothing is written; pass --apply to re-ingest)"
+    print(f"{mode}: {len(docs)} document(s) in conversation {args.conversation}, target v{target}")
+    failed = 0
+    for doc_id, filename, version, chunk_count, source in docs:
+        line = f"{doc_id}  {filename}  v{version}  source: {source}"
+        if not args.apply:
+            print(f"{line}  tokens: {(chunk_count or 0) * EST_TOKENS_PER_CHUNK} (estimate)")
+            continue
+        result = reingest_document(doc_id, target, session_factory=factory)
+        failed += result.status == "failed"
+        print(f"{line}  {result.status}" + (f": {result.reason}" if result.reason else ""))
+    if not args.apply:
+        total = sum(d[3] or 0 for d in docs) * EST_TOKENS_PER_CHUNK
+        print(f"embedding tokens: {total} (estimate: chunk_count x {EST_TOKENS_PER_CHUNK})")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
