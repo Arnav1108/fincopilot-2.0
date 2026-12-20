@@ -131,3 +131,131 @@ def test_q15_quota_needs_a_ticker_on_every_group(groups):
 @pytest.mark.parametrize(("groups", "cap", "expected"), [(2, 10, [5, 5]), (3, 10, [4, 3, 3]), (4, 3, [1, 1, 1, 0])])
 def test_quota_slots(groups, cap, expected):
     assert rp.quota_slots(groups, cap) == expected
+
+
+# ── T13: targets and variants (R13, R14, R16, R23; Q15, A1, A2, A5) ───────────
+
+from app.agent.query_understanding import Entity, Understanding  # noqa: E402
+
+STEP = {"query": "operating income Walmart Amazon", "top_k": 5, "doc_ids": None, "ticker": None,
+        "doc_type": None, "fiscal_year": None}
+TWO = Understanding(keyword_queries=("operating income", "operating profit"),
+                    entities=(Entity("WMT", 2025, "10-K", ("operating income wmt",)),
+                              Entity("AMZN", None, None, ("operating income amzn", "income from operations"))))
+
+
+def _targets(step=None, und=TWO, **flags):
+    return rp.build_targets({**STEP, **(step or {})}, und, rp.Flags(**flags))
+
+
+def _v(t) -> list[tuple[str, str]]:
+    return [(v.kind, v.query) for v in t.variants]
+
+
+@pytest.mark.parametrize("step", [{"doc_ids": ["u1"]}, {"ticker": "WMT"}])
+def test_t13_targeted_step_is_never_split(step):
+    (t,) = _targets(step, split=True, rewrite="keyword")
+    assert (t.split, t.doc_ids, t.ticker, t.derived) == (False, step.get("doc_ids"), step.get("ticker"), ())
+    assert _v(t) == [("keyword", "operating income")]
+
+
+def test_t13_two_distinct_tickers_split_with_ceil_k():
+    a, b = _targets(split=True, rewrite="off", cap=10)
+    assert [(t.ticker, t.fiscal_year, t.doc_type, t.k, t.split) for t in (a, b)] == [
+        ("WMT", 2025, "10-K", 5, True), ("AMZN", None, None, 5, True)]
+    assert a.derived == ("ticker", "doc_type", "fiscal_year") and b.derived == ("ticker",)
+    assert _v(a) == [("entity", "operating income wmt")]  # off with split: the entity rewrite
+    (c, d, e) = _targets(und=Understanding(entities=TWO.entities + (Entity("TGT", None, None),)), split=True, cap=10)
+    assert [t.k for t in (c, d, e)] == [4, 4, 4]  # ceil(10 / 3)
+    assert _v(e) == [("original", STEP["query"])]
+
+
+def test_t13_same_ticker_twice_does_not_split():
+    und = Understanding(entities=(Entity("WMT", None, None), Entity("WMT", 2025, None)))
+    (t,) = _targets(und=und, split=True)
+    assert (t.split, t.ticker) == (False, None)
+
+
+def test_t13_one_entity_gives_filters_only_with_split():
+    und = Understanding(keyword_queries=("net sales",), entities=(Entity("WMT", 2025, "10-Q"),))
+    (on,) = _targets(und=und, split=True, rewrite="keyword")
+    (off,) = _targets(und=und, split=False, rewrite="keyword")
+    assert on.filters() == {"ticker": "WMT", "doc_type": "10-Q", "fiscal_year": 2025} and not on.split
+    assert off.filters() == {"ticker": None, "doc_type": None, "fiscal_year": None} and off.derived == ()
+    assert _v(on) == _v(off) == [("keyword", "net sales")]
+
+
+def test_t13_precedence_step_filters_win():
+    und = Understanding(entities=(Entity("WMT", 2025, "10-Q"),))
+    (t,) = _targets({"doc_type": "10-K", "fiscal_year": 2024}, und=und, split=True)
+    assert t.filters() == {"ticker": "WMT", "doc_type": "10-K", "fiscal_year": 2024} and t.derived == ("ticker",)
+    a, _ = _targets({"fiscal_year": 2024}, split=True)
+    assert a.fiscal_year == 2024 and "fiscal_year" not in a.derived
+
+
+def test_q15_no_usable_ticker_is_one_target():
+    und = Understanding(keyword_queries=("net sales",), entities=(Entity(None, 2025, None), Entity(None, None, None)))
+    (t,) = _targets(und=und, split=True, rewrite="multi")
+    assert (t.split, t.ticker) == (False, None)
+    assert _v(t) == [("original", STEP["query"]), ("keyword", "net sales")]  # variants still apply (A5)
+
+
+@pytest.mark.parametrize(
+    ("mode", "max_rewrites", "rewrites", "expected"),
+    [
+        ("keyword", 2, ("a", "b"), [("keyword", "a")]),  # A2: the first rewrite only
+        ("keyword", 2, (), [("original", "Q")]),
+        ("multi", 2, ("a", "b", "c"), [("original", "Q"), ("keyword", "a"), ("keyword", "b")]),  # A1
+        ("multi", 3, ("a", "b", "c"), [("original", "Q"), ("keyword", "a"), ("keyword", "b"), ("keyword", "c")]),
+        ("multi", 1, ("a", "b"), [("original", "Q"), ("keyword", "a")]),
+        ("multi", 2, (" q ", "A"), [("original", "Q"), ("keyword", "A")]),  # de-duplicated
+        ("off", 2, ("a",), [("original", "Q")]),
+    ],
+)
+def test_t13_variants_per_mode(mode, max_rewrites, rewrites, expected):
+    assert [(v.kind, v.query) for v in rp.variants(rp.Target("Q", rewrites), mode, max_rewrites)] == expected
+
+
+def test_t13_split_target_multi_uses_entity_rewrites():
+    _, b = _targets(split=True, rewrite="multi", max_rewrites=2)
+    assert _v(b) == [("original", STEP["query"]), ("entity", "operating income amzn"),
+                     ("entity", "income from operations")]
+
+
+# ── T13: the call budget (R19, amended by Q5: no hyde) ───────────────────────
+
+FOUR = Understanding(entities=tuple(Entity(t, None, None, (f"{t} a", f"{t} b")) for t in ("W", "X", "Y", "Z")))
+
+
+def test_t13_budget_four_entities_three_variants_max_eight():
+    targets = _targets(und=FOUR, split=True, rewrite="multi", max_rewrites=2)
+    assert sum(len(t.variants) for t in targets) == 12
+    budget = rp.apply_budget(targets, 8)
+    assert (budget.dropped, budget.exceeded) == (4, False)
+    assert [_v(t) for t in budget.targets] == [[("original", STEP["query"]), ("entity", f"{t} a")]
+                                               for t in ("W", "X", "Y", "Z")]
+
+
+def test_t13_budget_then_drops_originals_from_the_last_target():
+    budget = rp.apply_budget(_targets(und=FOUR, split=True, rewrite="multi"), 6)
+    assert [len(t.variants) for t in budget.targets] == [2, 2, 1, 1]
+    assert _v(budget.targets[3]) == [("entity", "Z a")] and budget.dropped == 6
+
+
+def test_t13_every_target_keeps_one_call():
+    budget = rp.apply_budget(_targets(und=FOUR, split=True, rewrite="multi"), 2)
+    assert [_v(t) for t in budget.targets] == [[("entity", f"{t} a")] for t in ("W", "X", "Y", "Z")]
+    assert budget.exceeded and budget.dropped == 8
+
+
+def test_t13_budget_within_limit_is_untouched():
+    targets = _targets(rewrite="multi")
+    before = [_v(t) for t in targets]
+    budget = rp.apply_budget(targets, 8)
+    assert [_v(t) for t in budget.targets] == before and (budget.dropped, budget.exceeded) == (0, False)
+
+
+def test_t13_budget_last_resort_drops_variants_of_the_last_target():
+    t = rp.Target("Q", variants=[rp.Variant("original", "Q"), rp.Variant("original", "R")])
+    budget = rp.apply_budget([rp.Target("P", variants=[rp.Variant("original", "P")]), t], 2)
+    assert [len(x.variants) for x in budget.targets] == [1, 1] and _v(budget.targets[1]) == [("original", "Q")]
