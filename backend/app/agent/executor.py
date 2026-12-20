@@ -146,7 +146,8 @@ def _log_call_error(logger: Any, step_key: str, exc: Exception) -> None:
         error_type=type(exc).__name__, error=str(exc))
 
 
-async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentState, turn: _Turn) -> tuple[list, int, str | None]:
+async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentState, turn: _Turn,
+                    entity_filters: bool = True) -> tuple[list, int, str | None]:
     """Understand, plan, call and fuse one retrieval input. Returns (chunks, ok calls, last error)."""
     logger = structlog.get_logger(__name__)
     understanding = query_understanding.EMPTY
@@ -157,7 +158,8 @@ async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentStat
         "doc_ids": [str(d) for d in inp.doc_ids] if inp.doc_ids else None,
         "doc_type": inp.doc_type.value if inp.doc_type else None,
     }
-    flags = rp.Flags(rewrite=settings.QUERY_REWRITE, split=settings.QUERY_ENTITY_SPLIT == "on",
+    split = settings.QUERY_ENTITY_SPLIT == "on" and entity_filters  # R22: the finder follow-up adds no filter
+    flags = rp.Flags(rewrite=settings.QUERY_REWRITE, split=split,
                      max_rewrites=settings.QUERY_REWRITE_MAX_VARIANTS, cap=settings.SYNTH_CHUNK_CAP)
     budget = rp.apply_budget(rp.build_targets(step_input, understanding, flags), turn.calls_left)
     targets = budget.targets
@@ -168,13 +170,13 @@ async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentStat
     logger.info("retrieval_variants", step_key=step_key, target_count=len(targets), variant_count=len(calls))
     turn.calls_left -= len(calls)
     semaphore = asyncio.Semaphore(settings.QUERY_MAX_CONCURRENCY)
+    position = {id(t): n for n, t in enumerate(targets)}
 
-    async def call(t: rp.Target, v: rp.Variant) -> tuple[list | None, Exception | None]:
-        top_k = t.k if len(t.variants) == 1 else settings.QUERY_VARIANT_DEPTH  # R17
+    async def call(t: rp.Target, v: rp.Variant, top_k: int, filters: dict) -> tuple[list | None, Exception | None]:
         try:
             variant_input = DocumentRetrievalInput.model_validate({
                 "user_id": state["user_id"], "conversation_id": state["conversation_id"],
-                "query": v.query[:_MAX_RETRIEVAL_QUERY_LEN], "top_k": top_k, "doc_ids": t.doc_ids, **t.filters(),
+                "query": v.query[:_MAX_RETRIEVAL_QUERY_LEN], "top_k": top_k, "doc_ids": t.doc_ids, **filters,
             })
             async with semaphore:
                 result = await TOOL_REGISTRY["document_retrieval"](variant_input)
@@ -183,40 +185,65 @@ async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentStat
             _log_call_error(logger, step_key, exc)
             return None, exc
 
-    results = await asyncio.gather(*[call(t, v) for t, v in calls])
-    position = {id(t): n for n, t in enumerate(targets)}
-    for (t, v), (chunks, exc) in zip(calls, results):  # R21: one entry per call, plain JSON
-        turn.trace.append({
+    def record(job: tuple, relaxed: bool, chunks: list | None, exc: Exception | None) -> None:
+        t, v, top_k, filters = job[-4:]
+        turn.trace.append({  # R21: one entry per call, plain JSON
             "step_key": step_key, "target": position[id(t)], "variant_kind": v.kind, "query": v.query,
-            "doc_ids": t.doc_ids, "filters": t.filters(), "filters_relaxed": False,
-            "top_k": t.k if len(t.variants) == 1 else settings.QUERY_VARIANT_DEPTH,
+            "doc_ids": t.doc_ids, "filters": filters, "filters_relaxed": relaxed, "top_k": top_k,
             "chunk_ids": [str(c.chunk_id) for c in chunks or []], "error": str(exc) if exc else None,
         })
-    lists: dict[int, list[list]] = {id(t): [] for t in targets}
-    errors = [exc for _, exc in results if exc is not None]
-    for (t, _), (chunks, _) in zip(calls, results):
         if chunks is not None:
-            lists[id(t)].append(chunks)
             turn.pool.extend(_chunk_dicts(chunks))
+
+    jobs = [(t, v, t.k if len(t.variants) == 1 else settings.QUERY_VARIANT_DEPTH, t.filters()) for t, v in calls]  # R17
+    results = await asyncio.gather(*[call(*job) for job in jobs])
+    lists: dict[int, list[list]] = {id(t): [] for t in targets}
+    for job, (chunks, exc) in zip(jobs, results):
+        record(job, False, chunks, exc)
+        if chunks is not None:
+            lists[id(job[0])].append(chunks)
     fused = [rp.fuse_ranked(lists[id(t)], t.k) if len(t.variants) > 1 else (lists[id(t)] or [[]])[0]
              for t in targets]
+
+    # R15: a target with rewriter-derived filters whose calls succeeded but found nothing
+    # repeats once without those keys (the step's own filters and doc_ids stay), in budget.
+    relax = [n for n, t in enumerate(targets) if t.derived and lists[id(t)] and not fused[n]]
+    if len(relax) > max(turn.calls_left, 0):
+        logger.info("retrieval_budget_exceeded", step_key=step_key, dropped=len(relax) - max(turn.calls_left, 0),
+                    exceeded=False, calls_max=settings.RETRIEVAL_CALLS_MAX)
+        relax = relax[: max(turn.calls_left, 0)]
+    turn.calls_left -= len(relax)
+    relax_jobs = []
+    for n in relax:
+        t = targets[n]
+        logger.info("filter_relaxed", step_key=step_key, dropped_keys=list(t.derived))
+        filters = {key: None if key in t.derived else value for key, value in t.filters().items()}
+        relax_jobs.append((n, t, t.variants[0], t.k, filters))
+    relax_results = await asyncio.gather(*[call(*job[1:]) for job in relax_jobs])
+    for job, (chunks, exc) in zip(relax_jobs, relax_results):
+        record(job, True, chunks, exc)
+        fused[job[0]] = chunks or []
+
     if any(t.split for t in targets):
         turn.groups.extend(rp.Group(chunks=_chunk_dicts(f), ticker=t.ticker) for t, f in zip(targets, fused))
     else:
         turn.groups.append(rp.Group(chunks=_chunk_dicts(fused[0]), ticker=targets[0].ticker))
-    return [c for f in fused for c in f], len(calls) - len(errors), str(errors[-1]) if errors else None
+    errors = [exc for _, exc in [*results, *relax_results] if exc is not None]
+    ok_calls = len(jobs) + len(relax_jobs) - len(errors)
+    return [c for f in fused for c in f], ok_calls, str(errors[-1]) if errors else None
 
 
-async def _run_retrieval_v2(i: int, step: dict, state: AgentState, turn: _Turn) -> tuple[str, dict]:
-    """One document_retrieval plan step on the v2 path. Never raises.
+async def _run_retrieval_v2(step_key: str, step_input: dict, state: AgentState, turn: _Turn,
+                            entity_filters: bool = True) -> tuple[str, dict]:
+    """One document_retrieval call site on the v2 path (a plan step, or R22 the finder
+    follow-up with its input unchanged). Never raises.
 
     The envelope is ``ok`` when any call succeeded (data: the step's fused chunks, in
     DocumentRetrievalOutput shape) and ``error`` with the last error text when every
     call failed, so network failures still mark an eval example as errored (A23).
     """
     logger = structlog.get_logger(__name__)
-    step_key = f"step_{i}"
-    raw_input: dict = dict(step.get("input") or {})
+    raw_input: dict = dict(step_input)
     raw_input["user_id"] = state["user_id"]
     raw_input["conversation_id"] = state["conversation_id"]
     _prepare_retrieval_input(raw_input, state, step_key, logger)
@@ -229,7 +256,7 @@ async def _run_retrieval_v2(i: int, step: dict, state: AgentState, turn: _Turn) 
         emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "error"})
         return step_key, {"tool_name": "document_retrieval", "status": "error", "error": str(exc)}
     emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "running"})
-    chunks, ok_calls, error = await _retrieve(step_key, inp, state, turn)
+    chunks, ok_calls, error = await _retrieve(step_key, inp, state, turn, entity_filters)
     if not ok_calls:
         emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "error"})
         return step_key, {"tool_name": "document_retrieval", "status": "error", "error": error or "no retrieval call ran"}
@@ -268,7 +295,7 @@ async def executor_node(state: AgentState) -> dict:
         # is available before the synthesizer and chunk count is authoritative
         for i, step in retrieval_steps:
             if turn is not None:
-                step_key, envelope = await _run_retrieval_v2(i, step, state, turn)
+                step_key, envelope = await _run_retrieval_v2(f"step_{i}", step.get("input") or {}, state, turn)
                 tool_results[step_key] = envelope
                 error_count += envelope["status"] == "error"
                 continue
@@ -300,6 +327,15 @@ async def executor_node(state: AgentState) -> dict:
                 if envelope["tool_name"] == "document_finder" and live_result is not None:
                     if hasattr(live_result, "status") and live_result.status in ("ready", "duplicate"):
                         retrieval_key = f"{step_key}_retrieval"
+                        if turn is not None:  # R22: same function, the finder's input unchanged
+                            _, follow_up = await _run_retrieval_v2(
+                                retrieval_key, {"query": state["query"]}, state, turn, entity_filters=False)
+                            if follow_up["status"] == "ok":
+                                tool_results[retrieval_key] = follow_up
+                            else:
+                                logger.warning("executor_finder_retrieval_failed", step_key=step_key,
+                                               error=follow_up["error"])
+                            continue
                         try:
                             retrieval_input = DocumentRetrievalInput(
                                 query=state["query"][:_MAX_RETRIEVAL_QUERY_LEN],
@@ -323,11 +359,9 @@ async def executor_node(state: AgentState) -> dict:
                             )
 
         if turn is not None:
-            # R20: finder chunks form one more group (no ticker); retrieved_chunks keeps
-            # every chunk seen, reranked_chunks is the merged list the synthesizer numbers.
-            if all_chunks:
-                turn.groups.append(rp.Group(chunks=list(all_chunks)))
-                turn.pool.extend(all_chunks)
+            # R20: every call site (plan steps, finder follow-up) added its groups to the
+            # turn; retrieved_chunks keeps every chunk seen, reranked_chunks is the merged
+            # list the synthesizer numbers.
             merged = rp.merge_groups(turn.groups, settings.SYNTH_CHUNK_CAP, settings.RETRIEVAL_MERGE)
             logger.info("retrieval_merge", mode=merged.mode, groups=len(turn.groups), quota=merged.quota,
                         selected=merged.selected)

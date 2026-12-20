@@ -48,13 +48,13 @@ def _rewriter(reply: dict | None = None, error: Exception | None = None) -> Magi
     return client
 
 
-async def run(plan, reply=None, *, tool=None, error=None, query=QUESTION, **flags):
+async def run(plan, reply=None, *, tool=None, error=None, query=QUESTION, extra_tools=None, **flags):
     tool = tool or FakeRetrieval()
     rewriter = _rewriter(reply, error)
     state = {"query": query, "user_id": USER, "conversation_id": CONV, "plan": plan, "tool_results": {},
              "available_documents": DOCS}
     with patch.multiple(settings, **flags), patch("app.agent.query_understanding.openai_client", rewriter), \
-            patch("app.agent.executor.TOOL_REGISTRY", {"document_retrieval": tool}):
+            patch("app.agent.executor.TOOL_REGISTRY", {"document_retrieval": tool, **(extra_tools or {})}):
         result = await executor_node(state)
     return result, tool, rewriter
 
@@ -198,3 +198,68 @@ async def test_r53_events_carry_metadata_only():
     assert (merge["mode"], merge["groups"], merge["quota"]) == ("quota", 4, [3, 3, 2, 2])
     text = str([e for e in logs if e["event"].startswith("retrieval_")])
     assert "operating" not in text and "risk" not in text
+
+
+# ── T14 (d) filter relaxation (R15), (h) the finder follow-up (R22) ───────────
+
+ONE = {"keyword_queries": ["operating income"], "entities": [{"ticker": "WMT", "fiscal_year": 2025}]}
+
+
+async def test_t14d_empty_filtered_target_repeats_once_without_the_derived_filters():
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        result, tool, _ = await run(_step(), ONE, tool=FakeRetrieval(empty_for=("WMT:",)), QUERY_REWRITE="keyword",
+                                    QUERY_ENTITY_SPLIT="on")
+    assert [(i.ticker, i.fiscal_year, i.query) for i in tool.inputs] == [
+        ("WMT", 2025, "operating income"), (None, None, "operating income")]
+    first, retry = result["retrieval_trace"]
+    assert (first["filters_relaxed"], first["chunk_ids"]) == (False, [])
+    assert retry["filters_relaxed"] is True
+    assert retry["filters"] == {"ticker": None, "doc_type": None, "fiscal_year": None}
+    assert len(result["reranked_chunks"]) == 5
+    relaxed = [e for e in logs if e["event"] == "filter_relaxed"]
+    assert [e["dropped_keys"] for e in relaxed] == [["ticker", "fiscal_year"]]
+
+
+async def test_t14d_relaxation_counts_against_the_budget():
+    result, tool, _ = await run(_step(), ONE, tool=FakeRetrieval(empty_for=("WMT:",)), QUERY_REWRITE="keyword",
+                                QUERY_ENTITY_SPLIT="on", RETRIEVAL_CALLS_MAX=1)
+    assert len(tool.inputs) == 1 and result["reranked_chunks"] == []
+    assert [e["filters_relaxed"] for e in result["retrieval_trace"]] == [False]
+
+
+@pytest.mark.parametrize("step", [{"ticker": "WMT"}, {}])
+async def test_t14d_no_relaxation_without_derived_filters(step):
+    # A step's own ticker is never dropped, and an unfiltered target has nothing to relax.
+    result, tool, _ = await run(_step(**step), KEYWORD, tool=FakeRetrieval(n=0), QUERY_REWRITE="keyword")
+    assert len(tool.inputs) == 1 and [e["filters_relaxed"] for e in result["retrieval_trace"]] == [False]
+
+
+FINDER_PLAN = [{"tool_name": "document_finder", "input": {"ticker": "WMT", "filing_type": "10-K"}}]
+
+
+def _finder():
+    from app.schemas.tools.document_finder import DocumentFinderOutput
+
+    return {"document_finder": AsyncMock(return_value=DocumentFinderOutput(status="ready", chunk_count=5,
+                                                                           document_id=DOCS[0]["id"]))}
+
+
+async def test_t14h_finder_follow_up_goes_through_understanding():
+    result, tool, rewriter = await run(FINDER_PLAN, KEYWORD, extra_tools=_finder(), QUERY_REWRITE="keyword")
+    assert rewriter.chat.completions.create.await_count == 1
+    assert [(i.query, i.ticker, i.top_k) for i in tool.inputs] == [("operating income statements of income", None, 5)]
+    assert [e["step_key"] for e in result["retrieval_trace"]] == ["step_0_retrieval"]
+    assert result["tool_results"]["step_0_retrieval"]["status"] == "ok" and len(result["reranked_chunks"]) == 5
+
+
+async def test_t14h_finder_follow_up_adds_no_entity_filter():
+    _, tool, _ = await run(FINDER_PLAN, SPLIT, extra_tools=_finder(), QUERY_ENTITY_SPLIT="on")
+    assert [(i.query, i.ticker) for i in tool.inputs] == [(QUESTION, None)]
+
+
+async def test_t14h_failed_finder_follow_up_records_no_envelope():
+    result, _, _ = await run(FINDER_PLAN, KEYWORD, tool=FakeRetrieval(fail_for=(":",)), extra_tools=_finder(),
+                             QUERY_REWRITE="keyword")
+    assert set(result["tool_results"]) == {"step_0"} and result["rag_used"] is False
