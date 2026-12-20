@@ -74,3 +74,14 @@ def test_fixture_queries_do_not_flip_under_the_word_boundary_override():
     for query in rec.QUERIES.values():
         assert not any(w in query.lower() for w in _FLIP_WORDS), query
         assert router_override_predicate(query) == bool(_FETCH.search(query) and _DOCS.search(query)), query
+
+
+def test_t2_no_rewriter_call_at_defaults():
+    # Plan P3-6a: with every setting at its default the rewriter is never called.
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock()
+    with patch("app.agent.query_understanding.openai_client", client):
+        assert rec.record() == EXPECTED
+    assert client.chat.completions.create.await_count == 0

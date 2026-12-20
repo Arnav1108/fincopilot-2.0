@@ -133,6 +133,7 @@ class _Turn:
     calls_left: int
     groups: list[rp.Group] = field(default_factory=list)
     pool: list[ChunkDict] = field(default_factory=list)
+    trace: list[dict] = field(default_factory=list)  # R21; in-process only, never logged
 
 
 def _chunk_dicts(chunks: list) -> list[ChunkDict]:
@@ -158,8 +159,13 @@ async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentStat
     }
     flags = rp.Flags(rewrite=settings.QUERY_REWRITE, split=settings.QUERY_ENTITY_SPLIT == "on",
                      max_rewrites=settings.QUERY_REWRITE_MAX_VARIANTS, cap=settings.SYNTH_CHUNK_CAP)
-    targets = rp.apply_budget(rp.build_targets(step_input, understanding, flags), turn.calls_left).targets
+    budget = rp.apply_budget(rp.build_targets(step_input, understanding, flags), turn.calls_left)
+    targets = budget.targets
     calls = [(t, v) for t in targets for v in t.variants]
+    if budget.dropped or budget.exceeded:
+        logger.info("retrieval_budget_exceeded", step_key=step_key, dropped=budget.dropped,
+                    exceeded=budget.exceeded, calls_max=settings.RETRIEVAL_CALLS_MAX)
+    logger.info("retrieval_variants", step_key=step_key, target_count=len(targets), variant_count=len(calls))
     turn.calls_left -= len(calls)
     semaphore = asyncio.Semaphore(settings.QUERY_MAX_CONCURRENCY)
 
@@ -178,6 +184,14 @@ async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentStat
             return None, exc
 
     results = await asyncio.gather(*[call(t, v) for t, v in calls])
+    position = {id(t): n for n, t in enumerate(targets)}
+    for (t, v), (chunks, exc) in zip(calls, results):  # R21: one entry per call, plain JSON
+        turn.trace.append({
+            "step_key": step_key, "target": position[id(t)], "variant_kind": v.kind, "query": v.query,
+            "doc_ids": t.doc_ids, "filters": t.filters(), "filters_relaxed": False,
+            "top_k": t.k if len(t.variants) == 1 else settings.QUERY_VARIANT_DEPTH,
+            "chunk_ids": [str(c.chunk_id) for c in chunks or []], "error": str(exc) if exc else None,
+        })
     lists: dict[int, list[list]] = {id(t): [] for t in targets}
     errors = [exc for _, exc in results if exc is not None]
     for (t, _), (chunks, _) in zip(calls, results):
@@ -315,6 +329,8 @@ async def executor_node(state: AgentState) -> dict:
                 turn.groups.append(rp.Group(chunks=list(all_chunks)))
                 turn.pool.extend(all_chunks)
             merged = rp.merge_groups(turn.groups, settings.SYNTH_CHUNK_CAP, settings.RETRIEVAL_MERGE)
+            logger.info("retrieval_merge", mode=merged.mode, groups=len(turn.groups), quota=merged.quota,
+                        selected=merged.selected)
             all_chunks = _dedup_chunks(turn.pool)
             reranked_chunks = merged.chunks
             rag_used = len(reranked_chunks) > 0
@@ -334,12 +350,15 @@ async def executor_node(state: AgentState) -> dict:
             chunk_count=len(all_chunks),
             error_count=error_count,
         )
-        return {
+        out = {
             "tool_results": tool_results,
             "retrieved_chunks": all_chunks,
             "reranked_chunks": reranked_chunks,
             "rag_used": rag_used,
         }
+        if turn is not None:
+            out["retrieval_trace"] = turn.trace  # R21: absent at defaults
+        return out
 
     except Exception as e:
         logger.error("executor_error", error=str(e))

@@ -112,3 +112,89 @@ async def test_t14g_agent_top_k_fills_only_a_missing_top_k():
     result, tool, rewriter = await run(_step() + _step("risk factors", top_k=3), AGENT_TOP_K=8)
     assert [i.top_k for i in tool.inputs] == [8, 3]
     assert rewriter.chat.completions.create.await_count == 0  # R7: no QUERY_* flag on
+
+
+# ── More flag cases (plan P3-6a2) ─────────────────────────────────────────────
+
+async def test_t14c_split_with_concat_concatenates_both_groups():
+    result, tool, _ = await run(_step(), SPLIT, QUERY_ENTITY_SPLIT="on")
+    assert len(tool.inputs) == 2 and len(result["reranked_chunks"]) == 10
+
+
+async def test_agent_top_k_does_not_reach_a_selector_shaped_step():
+    # The selector stores its validated input, so a simple-path step always carries top_k (5).
+    _, tool, _ = await run(_step(top_k=5, ticker=None, doc_ids=None), AGENT_TOP_K=8)
+    assert tool.inputs[0].top_k == 5
+
+
+async def test_quota_only_makes_no_rewriter_call():
+    result, tool, rewriter = await run(_step(ticker="WMT") + _step(ticker="AMZN"), RETRIEVAL_MERGE="quota",
+                                       SYNTH_CHUNK_CAP=6)
+    assert rewriter.chat.completions.create.await_count == 0
+    assert [c["content"].split(":")[0] for c in result["reranked_chunks"]] == ["WMT"] * 3 + ["AMZN"] * 3
+
+
+async def test_failed_calls_give_an_error_envelope_only_when_all_fail():
+    tool = FakeRetrieval(fail_for=("profit",))
+    result, _, _ = await run(_step(), KEYWORD, tool=tool, QUERY_REWRITE="multi")
+    assert result["tool_results"]["step_0"]["status"] == "ok" and len(result["reranked_chunks"]) == 5
+    tool = FakeRetrieval(fail_for=(":",))
+    result, _, _ = await run(_step(), KEYWORD, tool=tool, QUERY_REWRITE="multi")
+    assert result["tool_results"]["step_0"] == {"tool_name": "document_retrieval", "status": "error",
+                                                "error": "Connection error."}
+    assert result["rag_used"] is False
+
+
+async def test_budget_is_shared_across_steps():
+    plan = _step() + _step("risk factors")
+    _, tool, _ = await run(plan, KEYWORD, QUERY_REWRITE="multi", RETRIEVAL_CALLS_MAX=4)
+    assert len(tool.inputs) == 4  # 3 calls fit step 0 (budget 4); step 1 keeps one call
+
+
+# ── T14 (f) the trace and the R53 events ──────────────────────────────────────
+
+TRACE_KEYS = {"step_key", "target", "variant_kind", "query", "doc_ids", "filters", "filters_relaxed", "top_k",
+              "chunk_ids", "error"}
+
+
+async def test_t14f_trace_has_the_r21_keys_one_entry_per_call():
+    result, tool, _ = await run(_step(), SPLIT, QUERY_REWRITE="multi", QUERY_ENTITY_SPLIT="on")
+    trace = result["retrieval_trace"]
+    assert len(trace) == len(tool.inputs) == 4 and all(set(e) == TRACE_KEYS for e in trace)
+    assert [(e["target"], e["variant_kind"], e["query"]) for e in trace] == [
+        (0, "original", "operating income Walmart Amazon"), (0, "entity", "operating income wmt"),
+        (1, "original", "operating income Walmart Amazon"), (1, "entity", "operating income amzn")]
+    assert trace[1]["filters"] == {"ticker": "WMT", "doc_type": None, "fiscal_year": None}
+    assert trace[1]["top_k"] == 10 and trace[1]["filters_relaxed"] is False and trace[1]["error"] is None
+    assert trace[1]["chunk_ids"] == [str(c.chunk_id) for c in (await tool(tool.inputs[1])).chunks]
+    json.dumps(trace)  # plain JSON (state contract)
+
+
+async def test_t14f_trace_records_a_failed_call_and_the_original_after_a_rewriter_failure():
+    result, _, _ = await run(_step(), error=RuntimeError("x"), tool=FakeRetrieval(fail_for=("-:",)),
+                             QUERY_REWRITE="keyword")
+    (entry,) = result["retrieval_trace"]
+    assert (entry["variant_kind"], entry["error"], entry["chunk_ids"]) == ("original", "Connection error.", [])
+
+
+async def test_t14f_trace_absent_at_defaults():
+    result, tool, rewriter = await run(_step(), QUERY_REWRITE="off")  # the default, set explicitly
+    assert "retrieval_trace" not in result and set(result) == {"tool_results", "retrieved_chunks",
+                                                               "reranked_chunks", "rag_used"}
+    assert rewriter.chat.completions.create.await_count == 0 and len(tool.inputs) == 1
+
+
+async def test_r53_events_carry_metadata_only():
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        await run(_step() + _step("risk factors"), SPLIT, QUERY_REWRITE="multi", QUERY_ENTITY_SPLIT="on",
+                  RETRIEVAL_MERGE="quota", RETRIEVAL_CALLS_MAX=5)
+    by_event = {e["event"]: e for e in logs}
+    assert {k: by_event["retrieval_variants"][k] for k in ("target_count", "variant_count")} == {
+        "target_count": 2, "variant_count": 2}  # the last step: budget left 1, each target keeps one
+    assert by_event["retrieval_budget_exceeded"]["exceeded"] is True
+    merge = by_event["retrieval_merge"]
+    assert (merge["mode"], merge["groups"], merge["quota"]) == ("quota", 4, [3, 3, 2, 2])
+    text = str([e for e in logs if e["event"].startswith("retrieval_")])
+    assert "operating" not in text and "risk" not in text
