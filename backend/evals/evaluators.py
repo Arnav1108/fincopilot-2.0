@@ -61,8 +61,18 @@ def figure_match(
 
 # ── Citations (spec reqs 63, 66) ───────────────────────────────────────────
 
-# The synthesizer numbers only the first 10 reranked chunks (synthesizer.py:224).
+# The synthesizer numbers only the first SYNTH_CHUNK_CAP reranked chunks (agent-v2 R28).
+# SYNTH_CHUNK_LIMIT is that setting's default; synth_chunk_limit() reads the live value.
 SYNTH_CHUNK_LIMIT = 10
+
+
+def synth_chunk_limit() -> int:
+    """``settings.SYNTH_CHUNK_CAP`` at call time (lazy import: no app.config before bootstrap)."""
+    from app.config import settings
+
+    return settings.SYNTH_CHUNK_CAP
+
+
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 
 
@@ -79,15 +89,15 @@ def citations_out_of_range(citations: Sequence[int], n_synth_chunks: int) -> int
 def build_judge_context(reranked_chunks: Sequence[Mapping[str, Any]]) -> str:
     """The numbered chunk list exactly as the synthesizer formats it (spec req 66).
 
-    ``[i] [Source: {label}] {content}`` for ``reranked_chunks[:10]``, joined by a blank
-    line, with ``label`` from ``app.agent.synthesizer._doc_label``. It holds no
+    ``[i] [Source: {label}] {content}`` for ``reranked_chunks[:SYNTH_CHUNK_CAP]``, joined by
+    a blank line, with ``label`` from ``app.agent.synthesizer._doc_label``. It holds no
     tool-results JSON, conversation context or system prompt.
     """
     from app.agent.synthesizer import _doc_label
 
     lines = [
         f"[{i}] [Source: {_doc_label(chunk.get('metadata'))}] {chunk['content']}"
-        for i, chunk in enumerate(reranked_chunks[:SYNTH_CHUNK_LIMIT], start=1)
+        for i, chunk in enumerate(reranked_chunks[:synth_chunk_limit()], start=1)
     ]
     return "\n\n".join(lines)
 
@@ -262,7 +272,7 @@ def retrieval_outcome(
     ``routed_away`` when no ``document_retrieval`` call succeeded (plan step or finder
     follow-up); ``retrieval_empty`` when retrieval ran but left no reranked chunks;
     ``retrieval_miss`` when an evidence item has no relevant chunk (spec req 34) among
-    ``reranked_chunks[:10]``; otherwise ``retrieval_hit``.
+    ``reranked_chunks[:SYNTH_CHUNK_CAP]``; otherwise ``retrieval_hit``.
     """
     from evals.metrics import is_relevant
 
@@ -270,7 +280,7 @@ def retrieval_outcome(
         return "routed_away"
     if not reranked_chunks:
         return "retrieval_empty"
-    window = [chunk.get("content") or "" for chunk in reranked_chunks[:SYNTH_CHUNK_LIMIT]]
+    window = [chunk.get("content") or "" for chunk in reranked_chunks[:synth_chunk_limit()]]
     for item in evidence:
         if not any(is_relevant(text, item["answer_quote"]) for text in window):
             return "retrieval_miss"

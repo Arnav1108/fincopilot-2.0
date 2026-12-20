@@ -230,7 +230,7 @@ async def synthesizer_node(state: AgentState) -> dict:
         # RAG chunks section
         if reranked_chunks:
             chunk_lines: list[str] = []
-            for i, chunk in enumerate(reranked_chunks[:10], start=1):
+            for i, chunk in enumerate(reranked_chunks[: settings.SYNTH_CHUNK_CAP], start=1):
                 label = _doc_label(chunk.get("metadata"))
                 chunk_lines.append(f"[{i}] [Source: {label}] {chunk['content']}")
             parts.append("Document chunks:\n" + "\n\n".join(chunk_lines))

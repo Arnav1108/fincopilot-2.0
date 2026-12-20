@@ -291,7 +291,7 @@ def network_tool_errors(tool_results: dict[str, Any] | None) -> list[str]:
 def synth_chunks(reranked_chunks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """``[{n, chunk_id, document_id, score}]`` for the chunks the synthesizer numbered."""
     out = []
-    for n, chunk in enumerate((reranked_chunks or [])[: evaluators.SYNTH_CHUNK_LIMIT], start=1):
+    for n, chunk in enumerate((reranked_chunks or [])[: evaluators.synth_chunk_limit()], start=1):
         meta = chunk.get("metadata") or {}
         out.append({"n": n, "chunk_id": meta.get("chunk_id"), "document_id": meta.get("document_id"),
                     "score": chunk.get("score")})
