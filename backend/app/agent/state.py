@@ -12,7 +12,7 @@ IMPORTANT — serialization constraint:
 from __future__ import annotations
 
 import uuid
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import openai
 import structlog
@@ -75,6 +75,9 @@ class AgentState(TypedDict):
     available_documents: list[dict]
     portfolio_data: dict | None
     chart_data: dict | None
+    # Agent v2 (spec R43, plan P3-6a): set only when an agent v2 flag is on; never persisted.
+    retrieval_trace: NotRequired[list[dict]]
+    grounding: NotRequired[dict]
 
 
 # ---------------------------------------------------------------------------

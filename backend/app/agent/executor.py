@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
 from pydantic import ValidationError
 
+from app.agent import query_understanding
+from app.agent import retrieval_plan as rp
 from app.agent.state import AgentState, ChunkDict
 from app.agent.stream_context import emit_event
 from app.config import settings
 from app.schemas.tools.company_comparator import CompanyComparatorInput
 from app.schemas.tools.document_finder import DocumentFinderInput
-from app.schemas.tools.document_retrieval import DocumentRetrievalInput
+from app.schemas.tools.document_retrieval import DocumentRetrievalInput, DocumentRetrievalOutput
 from app.schemas.tools.financial_data import FinancialDataInput
 from app.schemas.tools.portfolio_analysis import PortfolioAnalysisInput
 from app.schemas.tools.web_search import WebSearchInput
@@ -27,6 +30,24 @@ _TOOL_INPUT_MODELS = {
     "portfolio_analysis": PortfolioAnalysisInput,
     "web_search": WebSearchInput,
 }
+
+
+def _prepare_retrieval_input(raw_input: dict, state: AgentState, step_key: str, logger: Any) -> None:
+    """Cut the query and drop doc_ids that are not in available_documents (in place)."""
+    if isinstance(raw_input.get("query"), str):
+        raw_input["query"] = raw_input["query"][:_MAX_RETRIEVAL_QUERY_LEN]
+    if raw_input.get("doc_ids"):
+        valid_ids = {d["id"] for d in (state.get("available_documents") or [])}
+        original = [str(x) for x in raw_input["doc_ids"]]
+        filtered = [x for x in raw_input["doc_ids"] if str(x) in valid_ids]
+        dropped = set(original) - {str(x) for x in filtered}
+        if dropped:
+            logger.warning(
+                "executor_doc_ids_invalid_dropped",
+                dropped=list(dropped),
+                step_key=step_key,
+            )
+        raw_input["doc_ids"] = filtered if filtered else None
 
 
 async def _run_step(i: int, step: dict, state: AgentState) -> tuple[str, dict, Any]:
@@ -48,20 +69,7 @@ async def _run_step(i: int, step: dict, state: AgentState) -> tuple[str, dict, A
             raw_input["user_id"] = state["user_id"]
 
         if tool_name == "document_retrieval":
-            if isinstance(raw_input.get("query"), str):
-                raw_input["query"] = raw_input["query"][:_MAX_RETRIEVAL_QUERY_LEN]
-            if raw_input.get("doc_ids"):
-                valid_ids = {d["id"] for d in (state.get("available_documents") or [])}
-                original = [str(x) for x in raw_input["doc_ids"]]
-                filtered = [x for x in raw_input["doc_ids"] if str(x) in valid_ids]
-                dropped = set(original) - {str(x) for x in filtered}
-                if dropped:
-                    logger.warning(
-                        "executor_doc_ids_invalid_dropped",
-                        dropped=list(dropped),
-                        step_key=step_key,
-                    )
-                raw_input["doc_ids"] = filtered if filtered else None
+            _prepare_retrieval_input(raw_input, state, step_key, logger)
 
         tool_input = _TOOL_INPUT_MODELS[tool_name].model_validate(raw_input)
 
@@ -107,6 +115,115 @@ async def _run_step(i: int, step: dict, state: AgentState) -> tuple[str, dict, A
         return step_key, {"tool_name": tool_name, "status": "error", "error": str(e)}, None
 
 
+# ── Agent v2 retrieval (spec R7, R13-R23; plan P3-6) ─────────────────────────
+
+# R21: any of these off its default takes the v2 path; at defaults the code above runs (R1).
+_V2_FLAGS = ("QUERY_REWRITE", "QUERY_ENTITY_SPLIT", "RETRIEVAL_MERGE", "AGENT_TOP_K")
+
+
+def _v2_active() -> bool:
+    fields = type(settings).model_fields
+    return any(getattr(settings, name) != fields[name].default for name in _V2_FLAGS)
+
+
+@dataclass
+class _Turn:
+    """Per-turn v2 state: the call budget (R19), merge groups (R20) and every chunk seen."""
+
+    calls_left: int
+    groups: list[rp.Group] = field(default_factory=list)
+    pool: list[ChunkDict] = field(default_factory=list)
+
+
+def _chunk_dicts(chunks: list) -> list[ChunkDict]:
+    return _normalize_chunks(DocumentRetrievalOutput(chunks=chunks))
+
+
+def _log_call_error(logger: Any, step_key: str, exc: Exception) -> None:
+    log = logger.warning if isinstance(exc, (ToolError, ValidationError)) else logger.error
+    log("executor_tool_error", tool_name="document_retrieval", step_id=step_key,
+        error_type=type(exc).__name__, error=str(exc))
+
+
+async def _retrieve(step_key: str, inp: DocumentRetrievalInput, state: AgentState, turn: _Turn) -> tuple[list, int, str | None]:
+    """Understand, plan, call and fuse one retrieval input. Returns (chunks, ok calls, last error)."""
+    logger = structlog.get_logger(__name__)
+    understanding = query_understanding.EMPTY
+    if settings.QUERY_REWRITE != "off" or settings.QUERY_ENTITY_SPLIT == "on":  # R7
+        understanding = await query_understanding.understand(state["query"], inp.query, state.get("available_documents"))
+    step_input = {
+        "query": inp.query, "top_k": inp.top_k, "ticker": inp.ticker, "fiscal_year": inp.fiscal_year,
+        "doc_ids": [str(d) for d in inp.doc_ids] if inp.doc_ids else None,
+        "doc_type": inp.doc_type.value if inp.doc_type else None,
+    }
+    flags = rp.Flags(rewrite=settings.QUERY_REWRITE, split=settings.QUERY_ENTITY_SPLIT == "on",
+                     max_rewrites=settings.QUERY_REWRITE_MAX_VARIANTS, cap=settings.SYNTH_CHUNK_CAP)
+    targets = rp.apply_budget(rp.build_targets(step_input, understanding, flags), turn.calls_left).targets
+    calls = [(t, v) for t in targets for v in t.variants]
+    turn.calls_left -= len(calls)
+    semaphore = asyncio.Semaphore(settings.QUERY_MAX_CONCURRENCY)
+
+    async def call(t: rp.Target, v: rp.Variant) -> tuple[list | None, Exception | None]:
+        top_k = t.k if len(t.variants) == 1 else settings.QUERY_VARIANT_DEPTH  # R17
+        try:
+            variant_input = DocumentRetrievalInput.model_validate({
+                "user_id": state["user_id"], "conversation_id": state["conversation_id"],
+                "query": v.query[:_MAX_RETRIEVAL_QUERY_LEN], "top_k": top_k, "doc_ids": t.doc_ids, **t.filters(),
+            })
+            async with semaphore:
+                result = await TOOL_REGISTRY["document_retrieval"](variant_input)
+            return list(result.chunks), None
+        except Exception as exc:  # noqa: BLE001 - one failed variant must not stop its siblings
+            _log_call_error(logger, step_key, exc)
+            return None, exc
+
+    results = await asyncio.gather(*[call(t, v) for t, v in calls])
+    lists: dict[int, list[list]] = {id(t): [] for t in targets}
+    errors = [exc for _, exc in results if exc is not None]
+    for (t, _), (chunks, _) in zip(calls, results):
+        if chunks is not None:
+            lists[id(t)].append(chunks)
+            turn.pool.extend(_chunk_dicts(chunks))
+    fused = [rp.fuse_ranked(lists[id(t)], t.k) if len(t.variants) > 1 else (lists[id(t)] or [[]])[0]
+             for t in targets]
+    if any(t.split for t in targets):
+        turn.groups.extend(rp.Group(chunks=_chunk_dicts(f), ticker=t.ticker) for t, f in zip(targets, fused))
+    else:
+        turn.groups.append(rp.Group(chunks=_chunk_dicts(fused[0]), ticker=targets[0].ticker))
+    return [c for f in fused for c in f], len(calls) - len(errors), str(errors[-1]) if errors else None
+
+
+async def _run_retrieval_v2(i: int, step: dict, state: AgentState, turn: _Turn) -> tuple[str, dict]:
+    """One document_retrieval plan step on the v2 path. Never raises.
+
+    The envelope is ``ok`` when any call succeeded (data: the step's fused chunks, in
+    DocumentRetrievalOutput shape) and ``error`` with the last error text when every
+    call failed, so network failures still mark an eval example as errored (A23).
+    """
+    logger = structlog.get_logger(__name__)
+    step_key = f"step_{i}"
+    raw_input: dict = dict(step.get("input") or {})
+    raw_input["user_id"] = state["user_id"]
+    raw_input["conversation_id"] = state["conversation_id"]
+    _prepare_retrieval_input(raw_input, state, step_key, logger)
+    if raw_input.get("top_k") is None:
+        raw_input["top_k"] = settings.AGENT_TOP_K  # R23: a top_k the planner or selector set wins
+    try:
+        inp = DocumentRetrievalInput.model_validate(raw_input)
+    except ValidationError as exc:
+        _log_call_error(logger, step_key, exc)
+        emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "error"})
+        return step_key, {"tool_name": "document_retrieval", "status": "error", "error": str(exc)}
+    emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "running"})
+    chunks, ok_calls, error = await _retrieve(step_key, inp, state, turn)
+    if not ok_calls:
+        emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "error"})
+        return step_key, {"tool_name": "document_retrieval", "status": "error", "error": error or "no retrieval call ran"}
+    emit_event({"type": "tool_call", "tool_name": "document_retrieval", "step_id": step_key, "status": "complete"})
+    data = DocumentRetrievalOutput(chunks=chunks).model_dump(mode="json")
+    return step_key, {"tool_name": "document_retrieval", "status": "ok", "data": data}
+
+
 async def executor_node(state: AgentState) -> dict:
     logger = structlog.get_logger(__name__)
     emit_event({"type": "node_update", "node": "executor_node", "status": "running"})
@@ -129,9 +246,18 @@ async def executor_node(state: AgentState) -> dict:
         retrieval_steps = [(i, step) for i, step in enumerate(plan) if step["tool_name"] == "document_retrieval"]
         other_steps = [(i, step) for i, step in enumerate(plan) if step["tool_name"] != "document_retrieval"]
 
+        # Agent v2 (plan P3-6): with every R21 flag at its default, turn is None and the
+        # code below is today's.
+        turn = _Turn(calls_left=settings.RETRIEVAL_CALLS_MAX) if _v2_active() else None
+
         # Run document_retrieval steps sequentially first so RAG context
         # is available before the synthesizer and chunk count is authoritative
         for i, step in retrieval_steps:
+            if turn is not None:
+                step_key, envelope = await _run_retrieval_v2(i, step, state, turn)
+                tool_results[step_key] = envelope
+                error_count += envelope["status"] == "error"
+                continue
             step_key, envelope, live_result = await _run_step(i, step, state)
             tool_results[step_key] = envelope
             if envelope["status"] == "error":
@@ -182,9 +308,20 @@ async def executor_node(state: AgentState) -> dict:
                                 error=str(e),
                             )
 
-        all_chunks = _dedup_chunks(all_chunks)
-        reranked_chunks = all_chunks  # TODO: replace with real reranker
-        rag_used = len(all_chunks) > 0
+        if turn is not None:
+            # R20: finder chunks form one more group (no ticker); retrieved_chunks keeps
+            # every chunk seen, reranked_chunks is the merged list the synthesizer numbers.
+            if all_chunks:
+                turn.groups.append(rp.Group(chunks=list(all_chunks)))
+                turn.pool.extend(all_chunks)
+            merged = rp.merge_groups(turn.groups, settings.SYNTH_CHUNK_CAP, settings.RETRIEVAL_MERGE)
+            all_chunks = _dedup_chunks(turn.pool)
+            reranked_chunks = merged.chunks
+            rag_used = len(reranked_chunks) > 0
+        else:
+            all_chunks = _dedup_chunks(all_chunks)
+            reranked_chunks = all_chunks  # TODO: replace with real reranker
+            rag_used = len(all_chunks) > 0
 
         if rag_used:
             # Agent v2 R31: optionally only the chunks the synthesizer numbers.

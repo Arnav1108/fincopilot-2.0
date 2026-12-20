@@ -119,7 +119,8 @@ def test_initial_state_has_exactly_the_agent_state_keys():
         conversation_id=CONV_ID,
         available_documents=DOCS,
     )
-    assert set(state) == set(AgentState.__annotations__)
+    # Agent v2 (plan P3-6a): retrieval_trace and grounding are optional; nodes set them only when a flag is on.
+    assert set(state) == set(AgentState.__annotations__) - {"retrieval_trace", "grounding"}
     assert state == {
         "user_id": str(USER_ID),
         "conversation_id": str(CONV_ID),
