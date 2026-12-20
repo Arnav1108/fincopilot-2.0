@@ -86,3 +86,97 @@ def test_r11_message_holds_only_the_four_lines():
     assert msg.count("\n") == 3
     assert not any(s in msg for s in ("WMT_10-K.htm", "u1", "HyDE", "summary"))
 
+async def test_valid_reply_is_parsed():
+    reply = {"keyword_queries": ["operating income consolidated statements of income", "operating profit"],
+             "entities": [{"ticker": "WMT", "fiscal_year": 2025, "form_type": "10-K",
+                           "keyword_queries": ["operating income"]},
+                          {"ticker": "AMZN", "fiscal_year": None, "form_type": None,
+                           "keyword_queries": ["operating income"]}]}
+    with capture_logs() as logs:
+        result, _ = await _understand(json.dumps(reply))
+    assert result == qu.Understanding(
+        keyword_queries=("operating income consolidated statements of income", "operating profit"),
+        entities=(qu.Entity("WMT", 2025, "10-K", ("operating income",)),
+                  qu.Entity("AMZN", None, None, ("operating income",))),
+    )
+    (done,) = [e for e in logs if e["event"] == "query_understanding_completed"]
+    assert done["entity_count"] == 2 and done["keyword_count"] == 2 and "latency_ms" in done
+    assert [e["event"] for e in logs if e["event"].startswith("query_understanding")] == [
+        "query_understanding_started", "query_understanding_completed"]
+
+# ── T8: validation table and failures (R9, R10) ───────────────────────────────
+
+def _one(**entity) -> str:
+    return json.dumps({"keyword_queries": ["operating income"], "entities": [entity]})
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (_one(ticker="XOM"), qu.Entity(None, None, None)),  # not in available_documents
+        (_one(ticker="amzn"), qu.Entity("AMZN", None, None)),  # case folded
+        (_one(ticker="WMT", fiscal_year=1850), qu.Entity("WMT", None, None)),
+        (_one(ticker="WMT", fiscal_year="2025"), qu.Entity("WMT", None, None)),  # a string is rejected
+        (_one(ticker="WMT", fiscal_year=True), qu.Entity("WMT", None, None)),
+        (_one(ticker="WMT", fiscal_year=2025), qu.Entity("WMT", 2025, None)),
+        (_one(ticker="WMT", form_type="annual"), qu.Entity("WMT", None, "10-K")),  # alias of 10-K
+        (_one(ticker="WMT", form_type="annual report"), qu.Entity("WMT", None, None)),
+        (_one(ticker="WMT", form_type="transcript"), qu.Entity("WMT", None, None)),  # not a filing type
+        (_one(ticker="WMT", form_type="10-Q"), qu.Entity("WMT", None, "10-Q")),
+        (_one(ticker=None, keyword_queries=["a b", "A  B", "", "c"]), qu.Entity(None, None, None, ("a b", "c"))),
+    ],
+)
+async def test_t8_entity_validation(reply, expected):
+    result, _ = await _understand(reply)
+    assert result.entities == (expected,)
+    assert not result.failed
+
+
+async def test_t8_five_entities_are_cut_to_four():
+    reply = {"entities": [{"ticker": "WMT"}] * 5}
+    with capture_logs() as logs:
+        result, _ = await _understand(json.dumps(reply))
+    assert len(result.entities) == 4
+    assert [e["log_level"] for e in logs if e["event"] == "query_understanding_entities_truncated"] == ["warning"]
+
+
+async def test_t8_keyword_queries_validated():
+    long = " ".join(["revenue"] * 40)  # 319 characters
+    reply = {"keyword_queries": ["  net sales  ", "NET SALES", "", 7, "inventories, net", "goodwill", "x y", long]}
+    result, _ = await _understand(json.dumps(reply))
+    assert result.keyword_queries == ("net sales", "inventories, net", "goodwill")
+    (cut,) = (await _understand(json.dumps({"keyword_queries": [long]})))[0].keyword_queries
+    assert len(cut) <= 200 and cut == " ".join(["revenue"] * 25) and not cut.endswith(" ")
+
+
+@pytest.mark.parametrize(
+    ("content", "side_effect", "error_type"),
+    [
+        ("[1, 2]", None, "ValueError"), ('"text"', None, "ValueError"), ("", None, "JSONDecodeError"),
+        ("null", None, "ValueError"), ("{not json", None, "JSONDecodeError"),
+        (None, RuntimeError("api down"), "RuntimeError"), (None, TimeoutError(), "TimeoutError"),
+    ],
+)
+async def test_t8_failures_give_the_empty_result_and_one_warning(content, side_effect, error_type):
+    with capture_logs() as logs:
+        result, _ = await _understand(content, side_effect=side_effect)
+    assert result == qu.Understanding(failed=True)
+    assert not result.keyword_queries and not result.entities
+    (warning,) = [e for e in logs if e["log_level"] == "warning"]
+    assert warning == {"event": "query_understanding_failed", "error_type": error_type, "log_level": "warning"}
+    assert "operating" not in str(logs) and "Walmart" not in str(logs)
+
+
+async def test_t8_real_timeout(monkeypatch):
+    import asyncio
+
+    async def slow(**_):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(settings, "QUERY_UNDERSTAND_TIMEOUT_S", 0.01)
+    client = MagicMock()
+    client.chat.completions.create = slow
+    with capture_logs() as logs, patch("app.agent.query_understanding.openai_client", client):
+        result = await qu.understand(QUESTION, "operating income", DOCS)
+    assert result.failed
+    assert [e["error_type"] for e in logs if e["event"] == "query_understanding_failed"] == ["TimeoutError"]
