@@ -1,18 +1,30 @@
 from typing import Literal
 
+import structlog
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # Values the openai SDK accepts for reasoning_effort, plus "" = do not send it.
 ReasoningEffort = Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
-# The 8 chat-model steps; each has <STEP>_MODEL, <STEP>_REASONING_EFFORT and
-# <STEP>_TEMPERATURE settings. Chart extraction uses the synthesizer's.
-STEPS = ("router", "planner", "tool_selector", "synthesizer", "judge", "summary", "memory_extraction", "title")
+# The 9 chat-model steps; each has <STEP>_MODEL, <STEP>_REASONING_EFFORT and
+# <STEP>_TEMPERATURE settings. Chart extraction uses the synthesizer's. "rewriter" is the
+# agent v2 query-understanding step (docs/specs/agent-v2.md R4, decision Q1).
+STEPS = (
+    "router", "planner", "tool_selector", "synthesizer", "judge", "summary", "memory_extraction", "title", "rewriter",
+)
 
 # max_completion_tokens per capped step. It includes reasoning tokens, so a step
 # capped below MIN_CAP_FOR_REASONING must run with effort "none" (spec D3).
-STEP_OUTPUT_TOKEN_CAPS = {"router": 10, "tool_selector": 300, "title": 30, "memory_extraction": 300}
+STEP_OUTPUT_TOKEN_CAPS = {"router": 10, "tool_selector": 300, "title": 30, "memory_extraction": 300, "rewriter": 400}
+
+# Agent v2 integer settings and their allowed ranges (agent-v2 plan P3-1).
+AGENT_V2_RANGES = {
+    "QUERY_REWRITE_MAX_VARIANTS": (1, 3),
+    "QUERY_VARIANT_DEPTH": (1, 10),
+    "AGENT_TOP_K": (1, 10),
+    "SYNTH_CHUNK_CAP": (1, 20),
+}
 MIN_CAP_FOR_REASONING = 256
 
 
@@ -61,6 +73,9 @@ class Settings(BaseSettings):
     TITLE_MODEL: str = "gpt-6-luna"
     TITLE_REASONING_EFFORT: ReasoningEffort = "none"
     TITLE_TEMPERATURE: float | None = None
+    REWRITER_MODEL: str = "gpt-6-luna"
+    REWRITER_REASONING_EFFORT: ReasoningEffort = "none"
+    REWRITER_TEMPERATURE: float | None = None
     USER_MEMORY_MAX_COUNT: int = 20
     HYBRID_SEARCH_ALPHA: float = 0.7
     # Retrieval v2 (docs/specs/retrieval-v2.md reqs 26, 28a). The defaults reproduce
@@ -100,6 +115,24 @@ class Settings(BaseSettings):
     FISCAL_FILTER: Literal["off", "lenient", "strict"] = "off"
     RERANK_DOC_MAX_TOKENS: int = 1500  # cl100k tokens per rerank document; 0 = no cap
     SYNTH_CHUNK_LABEL: Literal["filename", "header"] = "filename"
+    # Agent v2 (docs/specs/agent-v2.md R6, plan P3-1; decisions Q2-Q5, Q10, Q13, Q14).
+    # Read at call time; every default reproduces 41d4331.
+    QUERY_REWRITE: Literal["off", "keyword", "multi"] = "off"
+    QUERY_ENTITY_SPLIT: Literal["off", "on"] = "off"
+    QUERY_REWRITE_MAX_VARIANTS: int = 2  # rewritten queries per target; multi adds the original (A1)
+    QUERY_VARIANT_DEPTH: int = 10  # top_k of each variant call when a target fuses several
+    QUERY_UNDERSTAND_TIMEOUT_S: float = 3.0  # rewriter call deadline (A4)
+    QUERY_MAX_CONCURRENCY: int = 3  # concurrent retrieval calls inside one step
+    RETRIEVAL_CALLS_MAX: int = 8  # retrieval calls per turn, relaxations included
+    RETRIEVAL_MERGE: Literal["concat", "quota"] = "concat"
+    AGENT_TOP_K: int = 5  # top_k of a retrieval step that sets none (= the schema default)
+    AGENT_PROMPTS: Literal["v1", "v2"] = "v1"
+    SYNTH_PROMPT: Literal["v1", "v2"] = "v1"
+    SYNTH_CHUNK_CAP: int = 10  # chunks numbered for the synthesizer and the judge
+    SYNTH_RETRIEVAL_JSON: Literal["include", "omit"] = "include"
+    SYNTH_TOOL_JSON_MAX_CHARS: int = 4000
+    SOURCES_MATCH_SYNTH: bool = False
+    GROUNDING_CHECKS: Literal["off", "observe", "enforce"] = "off"
 
     def embedding_client_kwargs(self) -> dict[str, str]:
         """Constructor kwargs for the embedding ``OpenAI``/``AsyncOpenAI`` client."""
@@ -153,6 +186,26 @@ class Settings(BaseSettings):
             )
         if problems:
             raise ValueError("invalid ingestion settings: " + "; ".join(problems))
+        return self
+
+    @model_validator(mode="after")
+    def check_agent_v2(self):
+        """Plan P3-1: agent v2 ranges refuse at load; split without quota only warns."""
+        problems = []
+        for name, (low, high) in AGENT_V2_RANGES.items():
+            if not low <= getattr(self, name) <= high:
+                problems.append(f"{name} must be in {low}..{high}")
+        for name in ("QUERY_MAX_CONCURRENCY", "RETRIEVAL_CALLS_MAX", "SYNTH_TOOL_JSON_MAX_CHARS"):
+            if getattr(self, name) < 1:
+                problems.append(f"{name} must be >= 1")
+        if self.QUERY_UNDERSTAND_TIMEOUT_S <= 0:
+            problems.append("QUERY_UNDERSTAND_TIMEOUT_S must be > 0")
+        if problems:
+            raise ValueError("invalid agent v2 settings: " + "; ".join(problems))
+        if self.QUERY_ENTITY_SPLIT == "on" and self.RETRIEVAL_MERGE == "concat":
+            structlog.get_logger(__name__).warning(
+                "agent_v2_split_without_quota", QUERY_ENTITY_SPLIT="on", RETRIEVAL_MERGE="concat"
+            )
         return self
 
     model_config = {"env_file": ".env", "extra": "ignore"}

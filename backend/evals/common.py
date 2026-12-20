@@ -235,11 +235,12 @@ RECORDED_SETTINGS = (
     "SUMMARY_MODEL",
     "MEMORY_EXTRACTION_MODEL",
     "TITLE_MODEL",
+    "REWRITER_MODEL",  # agent v2 R4 (plan P3-1)
     *(
         f"{step}_{name}"
         for name in ("REASONING_EFFORT", "TEMPERATURE")
         # Same order as app.config.STEPS (not imported here: bootstrap runs first).
-        for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE")
+        for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE", "REWRITER")
     ),
 )
 

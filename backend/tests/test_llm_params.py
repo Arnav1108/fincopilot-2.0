@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from app.config import STEP_OUTPUT_TOKEN_CAPS, STEPS, Settings, settings
 from app.services.llm_params import chat_params
 
-CAPPED = {"router": 10, "tool_selector": 300, "title": 30, "memory_extraction": 300}
+CAPPED = {"router": 10, "tool_selector": 300, "title": 30, "memory_extraction": 300, "rewriter": 400}
 DEFAULT_EFFORT = {step: ("low" if step == "judge" else "none") for step in STEPS}
 
 
@@ -16,8 +16,19 @@ def _settings(**overrides) -> Settings:
 
 
 def test_steps_and_caps():
-    assert STEPS == ("router", "planner", "tool_selector", "synthesizer", "judge", "summary", "memory_extraction", "title")
+    assert STEPS == (
+        "router", "planner", "tool_selector", "synthesizer", "judge", "summary", "memory_extraction", "title", "rewriter",
+    )
     assert STEP_OUTPUT_TOKEN_CAPS == CAPPED
+
+
+def test_rewriter_chat_params(monkeypatch):
+    # Agent v2 R4 / T5: the rewriter step, gpt-6-luna, effort none, cap 400; no temperature unless set.
+    for name in ("MODEL", "REASONING_EFFORT", "TEMPERATURE"):
+        monkeypatch.setattr(settings, f"REWRITER_{name}", getattr(_settings(), f"REWRITER_{name}"))
+    assert chat_params("rewriter") == {"model": "gpt-6-luna", "reasoning_effort": "none", "max_completion_tokens": 400}
+    monkeypatch.setattr(settings, "REWRITER_TEMPERATURE", 0.0)
+    assert chat_params("rewriter")["temperature"] == 0.0
 
 
 @pytest.mark.parametrize("step", STEPS)
