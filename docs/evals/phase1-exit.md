@@ -88,7 +88,7 @@ happens before Arnav approves the written budget, and each rung needs its own "g
 
 **Known case to watch in M4: q001** ("How many full-time equivalent employees did Apple have at the end of fiscal 2026?").
 `docs/evals/model-migration-smoke.md` shows the agent missing q001's gold chunk in the top 5 on
-`gpt-6-luna`, with the planner sending the raw question as the query. `docs/evals/baseline.md`
+`gpt-6-luna`, with the tool selector sending the raw question as the query. `docs/evals/baseline.md`
 puts the first gold rank for the raw question at 38 of 50 (full corpus, Phase 0). The expected
 rank of 22 of 50 is in neither file; confirm it from the M1 result and record it here. In M4,
 record q001's rank for each candidate and whether the winner lifts it into the top 5 (Hit@5 = 1).

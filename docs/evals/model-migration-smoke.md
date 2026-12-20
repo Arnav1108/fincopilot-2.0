@@ -56,9 +56,10 @@ Each command ran once. Nothing was re-run.
 | retrieval Hit@5 / MRR@5 (`run_retrieval`) | 0.750 / 0.500 | 0.750 / 0.500 |
 
 **The one drop: q001** (figure_text, "How many full-time equivalent employees did Apple have at the end of fiscal 2026?").
-- The planner sent the question unchanged as the retrieval query. The agent's retrieval was a miss (`retrieval_outcome: retrieval_miss`): the gold chunk was not in the 5 chunks given to the synthesizer.
+- The tool selector (router: `simple`) sent the question unchanged as the retrieval query. The agent's retrieval was a miss (`retrieval_outcome: retrieval_miss`): the gold chunk was not in the 5 chunks given to the synthesizer.
 - The synthesizer then declined: "The provided excerpts do not state Apple's full-time-equivalent employee count at the end of fiscal 2026…". That is faithful to the chunks it had (no unsupported claims), but it counts as a figure_match miss and a false abstention.
-- `run_retrieval` scores the raw golden questions without any model, and its Hit@5 matches B0. So the drop comes from the agent path, most likely the planner's query or the synthesizer's willingness to answer. This run can't tell which: B0's per-question records are in a result file this worktree doesn't hold. With 5 questions, one miss moves figure_match by 0.333.
+- `run_retrieval` scores the raw golden questions without any model, and its Hit@5 matches B0. So the drop comes from the agent path, most likely the tool selector's query or the synthesizer's willingness to answer. This run can't tell which: B0's per-question records are in a result file this worktree doesn't hold. With 5 questions, one miss moves figure_match by 0.333.
+- **Note 2026-12-20.** Read from the result files: luna routed q001 `simple` and the tool selector passed the question verbatim. B0 (`answers-smoke-20261209T153213Z-409b11b.json`, planner `gpt-4o-mini`) routed it `complex`, and the planner sent `full-time equivalent employees`: retrieval hit, figure correct.
 
 ### Config snapshot (from the answers result file)
 
