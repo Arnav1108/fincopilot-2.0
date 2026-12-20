@@ -74,6 +74,12 @@ def test_constants_and_regex_equal(name):
         assert a == b
 
 
+@pytest.mark.parametrize("name", MOVED)
+def test_evaluators_reexport_the_shared_objects(name):
+    # P3-2a2: one implementation; evaluators.X is figures.X.
+    assert getattr(evaluators, name) is getattr(figures, name)
+
+
 @pytest.mark.parametrize("text", EXTRACT_TEXTS)
 def test_extraction_parity(text):
     got = [dataclasses.astuple(n) for n in figures.extract_numbers(text)]
