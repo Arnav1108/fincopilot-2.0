@@ -249,3 +249,40 @@ async def test_doc_ids_empty_targeted_retrieval_no_rag():
 
     assert result["rag_used"] is False
     assert result["retrieved_chunks"] == []
+
+
+# ---------------------------------------------------------------------------
+# Agent v2 R31 / T17: SOURCES_MATCH_SYNTH
+# ---------------------------------------------------------------------------
+
+async def _sources_event(monkeypatch, match: bool, cap: int) -> list:
+    import asyncio
+
+    from app.agent.stream_context import reset_stream_queue, set_stream_queue
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "SOURCES_MATCH_SYNTH", match)
+    monkeypatch.setattr(settings, "SYNTH_CHUNK_CAP", cap)
+    plan = [{"tool_name": "document_retrieval", "input": {"query": f"q{i}"}} for i in range(3)]
+    tool = AsyncMock(side_effect=[_retrieval_result([f"s{i}c{j}" for j in range(5)]) for i in range(3)])
+    queue: asyncio.Queue = asyncio.Queue()
+    token = set_stream_queue(queue)
+    try:
+        with patch("app.agent.executor.TOOL_REGISTRY", {"document_retrieval": tool}):
+            result = await executor_node(_make_state(plan=plan))
+    finally:
+        reset_stream_queue(token)
+    events = [queue.get_nowait() for _ in range(queue.qsize())]
+    (sources,) = [e for e in events if e["type"] == "sources"]
+    assert len(result["reranked_chunks"]) == 15  # state is unchanged either way
+    return sources["chunks"]
+
+
+async def test_sources_default_lists_every_chunk(monkeypatch):
+    assert len(await _sources_event(monkeypatch, False, 10)) == 15
+
+
+async def test_sources_match_synth_lists_the_numbered_chunks(monkeypatch):
+    chunks = await _sources_event(monkeypatch, True, 10)
+    assert [c["content"] for c in chunks] == [f"s{i}c{j}" for i in range(2) for j in range(5)]
+    assert len(await _sources_event(monkeypatch, True, 3)) == 3

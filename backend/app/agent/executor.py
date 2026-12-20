@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from app.agent.state import AgentState, ChunkDict
 from app.agent.stream_context import emit_event
+from app.config import settings
 from app.schemas.tools.company_comparator import CompanyComparatorInput
 from app.schemas.tools.document_finder import DocumentFinderInput
 from app.schemas.tools.document_retrieval import DocumentRetrievalInput
@@ -186,7 +187,9 @@ async def executor_node(state: AgentState) -> dict:
         rag_used = len(all_chunks) > 0
 
         if rag_used:
-            emit_event({"type": "sources", "chunks": reranked_chunks})
+            # Agent v2 R31: optionally only the chunks the synthesizer numbers.
+            sources = reranked_chunks[: settings.SYNTH_CHUNK_CAP] if settings.SOURCES_MATCH_SYNTH else reranked_chunks
+            emit_event({"type": "sources", "chunks": sources})
 
         logger.debug(
             "executor_completed",

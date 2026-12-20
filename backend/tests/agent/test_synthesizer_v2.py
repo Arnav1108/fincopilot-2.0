@@ -99,3 +99,62 @@ def test_t16_retrieval_outcome_reads_the_same_window(cap, monkeypatch):
 
 def test_synth_chunk_limit_default_name_is_kept():
     assert evaluators.SYNTH_CHUNK_LIMIT == 10 == type(settings).model_fields["SYNTH_CHUNK_CAP"].default
+
+
+# ── T17: retrieval JSON, the cut and its log (R29, R30) ───────────────────────
+
+def _envelopes() -> dict:
+    return {
+        "step_0": {"tool_name": "document_retrieval", "status": "ok", "data": {"chunks": [{"content": "x" * 50}]}},
+        "step_1": {"tool_name": "financial_data", "status": "ok", "data": {"ticker": "WMT", "price": 1.5}},
+        "step_2": {"tool_name": "web_search", "status": "error", "error": "upstream down"},
+    }
+
+
+async def test_t17_omit_drops_retrieval_json_and_keeps_other_tools(monkeypatch):
+    monkeypatch.setattr(settings, "SYNTH_RETRIEVAL_JSON", "omit")
+    _, _, client = await _run(_state(reranked_chunks=_chunks(2), tool_results=_envelopes()))
+    msg = _user_message(client)
+    assert "document_retrieval result:" not in msg
+    assert 'financial_data result: {"ticker":"WMT","price":1.5}' in msg
+    assert "web_search failed: upstream down" in msg
+    assert client.chat.completions.create.await_args.kwargs["messages"][0]["content"] == synthesizer._SYSTEM_PROMPT_RAG
+
+
+async def test_t17_omit_with_only_retrieval_has_no_tool_results_block(monkeypatch):
+    monkeypatch.setattr(settings, "SYNTH_RETRIEVAL_JSON", "omit")
+    only = {"step_0": _envelopes()["step_0"]}
+    _, _, client = await _run(_state(reranked_chunks=_chunks(2), tool_results=only))
+    msg = _user_message(client)
+    assert "Tool Results:" not in msg and "Document chunks:\n[1] [Source: " in msg
+    assert client.chat.completions.create.await_args.kwargs["messages"][0]["content"] == synthesizer._SYSTEM_PROMPT_RAG
+
+
+async def test_t17_include_keeps_retrieval_json():
+    _, _, client = await _run(_state(reranked_chunks=_chunks(2), tool_results=_envelopes()))
+    assert 'document_retrieval result: {"chunks":[{"content":"' in _user_message(client)
+
+
+@pytest.mark.parametrize("limit", [100, 4000])
+async def test_t17_tool_json_cut_and_logged(limit, monkeypatch):
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(settings, "SYNTH_TOOL_JSON_MAX_CHARS", limit)
+    data = {"ticker": "WMT", "rows": ["y" * 30] * 200}
+    env = {"step_0": {"tool_name": "financial_data", "status": "ok", "data": data}}
+    with capture_logs() as logs:
+        _, _, client = await _run(_state(tool_results=env))
+    line = next(x for x in _user_message(client).splitlines() if x.startswith("financial_data result: "))
+    payload = line.removeprefix("financial_data result: ")
+    assert len(payload) == limit + 3 and payload.endswith("...")
+    (event,) = [e for e in logs if e["event"] == "synth_tool_json_truncated"]
+    assert event["log_level"] == "info" and event["tool"] == "financial_data" and event["limit"] == limit
+    assert event["length"] > limit and "WMT" not in str(event)
+
+
+async def test_t17_short_json_is_not_logged():
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        await _run(_state(tool_results={"step_0": _envelopes()["step_1"]}))
+    assert not [e for e in logs if e["event"] == "synth_tool_json_truncated"]

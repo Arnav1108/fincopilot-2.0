@@ -218,14 +218,21 @@ async def synthesizer_node(state: AgentState) -> dict:
         # Tool results section
         if successful or failed:
             lines: list[str] = ["Tool Results:"]
+            limit = settings.SYNTH_TOOL_JSON_MAX_CHARS  # agent v2 R30
             for envelope in successful.values():
+                # R29: with omit, retrieval chunks appear only in the numbered block below.
+                if settings.SYNTH_RETRIEVAL_JSON == "omit" and envelope["tool_name"] == "document_retrieval":
+                    continue
                 data_str = json.dumps(envelope["data"], separators=(",", ":"))
-                if len(data_str) > 4000:
-                    data_str = data_str[:4000] + "..."
+                if len(data_str) > limit:
+                    logger.info("synth_tool_json_truncated", tool=envelope["tool_name"],
+                                length=len(data_str), limit=limit)
+                    data_str = data_str[:limit] + "..."
                 lines.append(f"{envelope['tool_name']} result: {data_str}")
             for envelope in failed.values():
                 lines.append(f"{envelope['tool_name']} failed: {envelope['error']}")
-            parts.append("\n".join(lines))
+            if len(lines) > 1:
+                parts.append("\n".join(lines))
 
         # RAG chunks section
         if reranked_chunks:
