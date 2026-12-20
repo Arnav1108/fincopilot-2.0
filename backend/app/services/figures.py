@@ -151,3 +151,55 @@ def number_matches(value: float, unit: str, num: ExtractedNumber) -> bool:
         if abs(x - value) <= tolerance:
             return True
     return False
+
+
+# ── Answer figure vs chunk figure (agent-v2 spec R38, plan P3-2b) ─────────────
+
+# The implicit scales both sides of a chunk comparison try (R38.3): the usd ladder.
+CHUNK_IMPLICIT_SCALES: tuple[float, ...] = IMPLICIT_SCALES["usd"]
+DERIVED_RELATIVE_TOLERANCE = 0.01
+
+
+def _scaled(num: ExtractedNumber) -> list[tuple[float, float]]:
+    """``(|value|, scale)`` at the stated scale, plus the implicit scales when eligible (A25)."""
+    out = [(abs(num.value), num.scale)]
+    if _implicit_scale_eligible(num):
+        out.extend((abs(num.value) * s, s) for s in CHUNK_IMPLICIT_SCALES)
+    return out
+
+
+def chunk_number_matches(x: ExtractedNumber, y: ExtractedNumber) -> bool:
+    """Whether answer number ``x`` is stated by chunk number ``y`` (spec R38.1-4).
+
+    A percentage matches only a percentage. Absolute values are compared (direction is
+    not checked). Each side is tried at its stated scale and, when eligible
+    (``_implicit_scale_eligible``), at 1e3, 1e6 and 1e9, because a table cell carries
+    its scale in a header that is often not in the chunk; any combination may match.
+    Tolerance is ``max(0.005*|y|, 0.5 * 10**-dx * sx)`` with ``dx`` the decimals of ``x``
+    and ``sx`` the scale ``x`` is tried at, so "$82.4 billion" matches "82,378".
+    """
+    if x.percent != y.percent:
+        return False
+    for xv, sx in _scaled(x):
+        for yv, _ in _scaled(y):
+            if abs(xv - yv) <= max(RELATIVE_TOLERANCE * yv, 0.5 * 10 ** (-x.decimals) * sx):
+                return True
+    return False
+
+
+def derives(x: ExtractedNumber, a: ExtractedNumber, b: ExtractedNumber) -> bool:
+    """Whether ``x`` follows from ``a`` and ``b`` by one operation (spec R38.5, D-P3-7).
+
+    The sum, the absolute difference, either ratio, either percent change
+    ``(p - q) / q * 100`` and either ratio times 100, compared in absolute value within
+    ``max(0.01*|x|, 0.5 * 10**-dx * sx)``. One level only: the caller passes operands
+    that are themselves grounded.
+    """
+    target = abs(x.value)
+    tolerance = max(DERIVED_RELATIVE_TOLERANCE * target, 0.5 * 10 ** (-x.decimals) * x.scale)
+    p, q = a.value, b.value
+    results = [p + q, p - q]
+    for num, den in ((p, q), (q, p)):
+        if den != 0:
+            results.extend((num / den, num / den * 100, (num - den) / den * 100))
+    return any(abs(target - abs(r)) <= tolerance for r in results)

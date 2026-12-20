@@ -93,3 +93,69 @@ def test_extraction_parity(text):
 def test_matching_parity(text, value, unit):
     got = [figures.number_matches(float(value), unit, n) for n in figures.extract_numbers(text)]
     assert got == [evaluators.number_matches(float(value), unit, n) for n in evaluators.extract_numbers(text)]
+
+
+# ── P3-2b: chunk-side matching (R38.1-4) and derived figures (R38.5) ──────────
+
+def _n(text: str) -> figures.ExtractedNumber:
+    (num,) = figures.extract_numbers(text)
+    return num
+
+
+@pytest.mark.parametrize(
+    ("answer", "chunk", "expected"),
+    [
+        ("$82.4 billion", "82,378", True),  # the spec example: chunk scale in a header
+        ("$82,378 million", "82,378", True),
+        ("82,378", "$82.4 billion", True),  # implicit scale on the answer side
+        ("$82.4 billion", "$82,378 million", True),
+        ("$83.0 billion", "82,378", False),  # outside both tolerances
+        ("45.6%", "45.6%", True),
+        ("45.6%", "45.6", False),  # % only against %
+        ("45.6", "45.6%", False),
+        ("(1,234) million", "1,234 million", True),  # absolute values
+        ("1,234 million", "(1,234)", True),
+        ("4", "4,000", False),  # a low-precision bare number gets no implicit scale (A25)
+        ("$4", "4,000", True),  # a "$" makes it eligible
+        ("2024", "2,024", True),  # stated scales equal
+        ("2024", "2,024,000", False),  # a year never gets an implicit scale
+        ("1,653", "1,653,000", True),
+        ("1,494", "1,653", False),
+        ("about $1.2 billion", "1,249", True),  # tolerance from the answer's shown decimals
+        ("about $1.2 billion", "1,251", False),
+    ],
+)
+def test_chunk_number_matches(answer, chunk, expected):
+    assert figures.chunk_number_matches(_n(answer), _n(chunk)) is expected
+
+
+@pytest.mark.parametrize(
+    ("x", "a", "b", "expected"),
+    [
+        ("$2.4 billion", "$82.4 billion", "$80.0 billion", True),  # difference
+        ("$162.4 billion", "$82.4 billion", "$80.0 billion", True),  # sum
+        ("1.03", "$82.4 billion", "$80.0 billion", True),  # ratio
+        ("97.1%", "$80.0 billion", "$82.4 billion", True),  # ratio x 100, either order
+        ("3.0%", "$82.4 billion", "$80.0 billion", True),  # percent change
+        ("2.9%", "$80.0 billion", "$82.4 billion", True),  # percent change the other way, absolute
+        ("5.0%", "$82.4 billion", "$80.0 billion", False),
+        ("$3.4 billion", "$82.4 billion", "$80.0 billion", False),
+        ("12", "7", "0", False),  # no division by zero; 7+0, 7-0 do not give 12
+        ("7", "7", "0", True),
+    ],
+)
+def test_derives(x, a, b, expected):
+    assert figures.derives(_n(x), _n(a), _n(b)) is expected
+
+
+# T21: with the key figure as the chunk number, chunk_number_matches agrees with
+# number_matches for the usd, shares and pct fixtures. Negative key figures are left out:
+# R38.2 compares absolute values, number_matches does not (documented limitation).
+AGREE_CASES = [c for c in MATCH_CASES if c[2] in ("usd", "shares", "pct") and c[1] >= 0]
+
+
+@pytest.mark.parametrize(("text", "value", "unit"), AGREE_CASES)
+def test_chunk_matching_agrees_with_number_matches(text, value, unit):
+    key = _n(f"{value}%" if unit == "pct" else f"{value}")
+    for num in figures.extract_numbers(text):
+        assert figures.chunk_number_matches(num, key) == figures.number_matches(float(value), unit, num), num.raw
