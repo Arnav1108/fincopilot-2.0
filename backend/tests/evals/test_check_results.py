@@ -13,8 +13,9 @@ import pytest
 from evals import check_results, run_answers, run_retrieval
 
 
-def _config(*, smoke=False, answers=False, v2=True, s5=True):
-    """A config snapshot: S5's (schema 4), S3's (schema 3, ``s5=False``) or the Phase 0 shape."""
+def _config(*, smoke=False, answers=False, v2=True, s5=True, s6=False):
+    """A config snapshot: S5's (schema 4), S3's (schema 3, ``s5=False``) or the Phase 0 shape;
+    ``s6`` adds ingestion v2's chunker keys (retrieval schema 6)."""
     if v2:
         keys = check_results.V4_CONFIG_KEYS if s5 else check_results.V2_CONFIG_KEYS
         config = {key: f"value-{key}" for key in keys}
@@ -24,6 +25,11 @@ def _config(*, smoke=False, answers=False, v2=True, s5=True):
     else:
         config = {key: f"value-{key}" for key in check_results.CONFIG_KEYS}
         config["explain"] = {"top_k_5": "plan", "top_k_50": "plan", "uses_hnsw": True}
+    if s6:
+        config.update({key: f"value-{key}" for key in check_results.S6_CONFIG_KEYS})
+        config["chunker_versions_in_scope"] = {"2": 3}
+        config["corpus_stats"] = {"chunks": 3, "tokens_mean": 410.0, "tokens_p95": 700, "tokens_max": 700,
+                                  "table_chunk_share": 0.3333}
     config["smoke"] = smoke
     if answers:
         config.update(model="gpt-4o", judge_model="gpt-4o", live_tools=False, stubbed_tools=["document_finder"])
@@ -57,7 +63,8 @@ def _retrieval_output(smoke=False, schema_version=run_retrieval.SCHEMA_VERSION, 
             del section["headline_k10"]
     output = {
         "kind": "retrieval", "schema_version": schema_version, "run_id": str(uuid.uuid4()), "mode": "golden",
-        "config": _config(smoke=smoke, v2=schema_version >= 3, s5=schema_version >= 4), "duration_s": 1.0,
+        "config": _config(smoke=smoke, v2=schema_version >= 3, s5=schema_version >= 4, s6=schema_version >= 6),
+        "duration_s": 1.0,
         "summary": summary,
         "skipped_unanswerable": {"count": 0, "ids": []}, "by_category": by_category, "questions": records,
     }
@@ -174,14 +181,40 @@ def test_each_failed_check_exits_1(tmp_path, capsys, which, path, value, delete,
     assert f"FAIL {which}: " in out and fragment in out
 
 
-def test_schema_1_to_5_files_pass_against_their_own_version(tmp_path):
-    # Spec req 89: Phase 0 (1), S1 (2), S3 (3) and S5 (4) files still pass; the runner now
-    # writes 5. Answers files stay schema 1 in all three config shapes.
-    assert run_retrieval.SCHEMA_VERSION == 5
+def test_schema_1_to_6_files_pass_against_their_own_version(tmp_path):
+    # Spec req 89: Phase 0 (1), S1 (2), S3 (3), S5 (4) and Phase 1 (5) files still pass; the
+    # runner now writes 6 (ingestion v2 req 51). Answers files keep their own config shapes.
+    assert run_retrieval.SCHEMA_VERSION == 6
     assert _run(tmp_path, _retrieval_output(include_unanswerable=True), _answers_output()) == 0
-    for version in (1, 2, 3, 4, 5):
+    for version in (1, 2, 3, 4, 5, 6):
         for v2, s5 in ((False, False), (True, False), (True, True)):
             assert _run(tmp_path, _retrieval_output(schema_version=version), _answers_output(v2=v2, s5=s5)) == 0
+
+
+@pytest.mark.parametrize("key", check_results.S6_CONFIG_KEYS)
+def test_schema_6_requires_the_chunker_keys(tmp_path, capsys, key):
+    retrieval = _retrieval_output()
+    del retrieval["config"][key]
+    assert _run(tmp_path, retrieval, _answers_output()) == 1
+    assert f"retrieval: missing key config.{key}" in capsys.readouterr().out
+
+
+def test_schema_6_rejects_mixed_chunker_versions_and_checks_corpus_stats(tmp_path, capsys):
+    mixed = _break(_retrieval_output(), ("config", "chunker_versions_in_scope"), {"1": 4, "2": 3})
+    assert _run(tmp_path, mixed, _answers_output()) == 1
+    assert "holds 2 chunker versions ['1', '2']: a mixed corpus is never" in capsys.readouterr().out
+    assert _run(tmp_path, _break(_retrieval_output(), ("config", "chunker_versions_in_scope"), []),
+                _answers_output()) == 1
+    assert "chunker_versions_in_scope is not an object" in capsys.readouterr().out
+    assert _run(tmp_path, _break(_retrieval_output(), ("config", "corpus_stats", "tokens_p95"), delete=True),
+                _answers_output()) == 1
+    assert "missing key config.corpus_stats.tokens_p95" in capsys.readouterr().out
+    assert _run(tmp_path, _break(_retrieval_output(), ("config", "corpus_stats", "table_chunk_share"), 1.5),
+                _answers_output()) == 1
+    # A schema-5 file has no scope key and is still accepted; one version in scope passes.
+    assert _run(tmp_path, _retrieval_output(schema_version=5), _answers_output()) == 0
+    assert _run(tmp_path, _break(_retrieval_output(), ("config", "chunker_versions_in_scope"), {"1": 9}),
+                _answers_output()) == 0
 
 
 # Answers files are told apart by RERANK_PROVIDER itself, so it is not deleted there.
@@ -241,7 +274,7 @@ def test_unknown_schema_version_fails(tmp_path, capsys):
     retrieval = _retrieval_output()
     retrieval["schema_version"] = 99
     assert _run(tmp_path, retrieval, _answers_output()) == 1
-    assert "schema_version is 99, expected one of [1, 2, 3, 4, 5]" in capsys.readouterr().out
+    assert "schema_version is 99, expected one of [1, 2, 3, 4, 5, 6]" in capsys.readouterr().out
 
 
 # ── --retrieval-only (plan A8, test X10) ───────────────────────────────────

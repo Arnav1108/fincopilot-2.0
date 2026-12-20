@@ -87,6 +87,15 @@ RETRIEVAL_SCHEMAS: dict[int, dict[str, tuple[str, ...]]] = {
     },
 }
 RETRIEVAL_SCHEMAS[5] = RETRIEVAL_SCHEMAS[4]  # S7: plus include_unanswerable (checked in check_retrieval)
+# Ingestion v2 (spec reqs 47, 51; plan S7-4b): the chunker settings, the manifest's chunker
+# config and corpus stats. A file whose scope holds more than one chunker version is rejected.
+S6_CONFIG_KEYS = (
+    "CHUNKER", "chunker_versions_in_scope", "RERANK_WITH_HEADER", "FISCAL_FILTER", "RERANK_DOC_MAX_TOKENS",
+    "SYNTH_CHUNK_LABEL", "EMBEDDING_BATCH_MAX_TOKENS", "EMBEDDING_INPUT_MAX_TOKENS", "chunker_config",
+    "header_format_sha256", "corpus_stats",
+)
+CORPUS_STATS_KEYS = ("chunks", "tokens_mean", "tokens_p95", "tokens_max", "table_chunk_share")
+RETRIEVAL_SCHEMAS[6] = {**RETRIEVAL_SCHEMAS[5], "config": RETRIEVAL_SCHEMAS[5]["config"] + S6_CONFIG_KEYS}
 # Schema 5 keys required only when include_unanswerable is true (spec reqs 85-86).
 UNANSWERABLE_KEYS = ("id", "category", "rerank_mode", "rerank_scores", "final_count")
 K10_RERANK_KEYS = ("rerank_mode", "rerank_scores", "best_relevant_rerank_score")
@@ -172,6 +181,19 @@ def _common(
             c.add("config.offline is true: an offline run is never a smoke or baseline run (spec req 91d)")
 
 
+def _check_chunker_scope(c: Checker, config: dict[str, Any]) -> None:
+    """Schema 6: one chunker version in scope (spec reqs 47, 51) and the corpus stats' keys."""
+    if "chunker_versions_in_scope" in config:
+        scope = config["chunker_versions_in_scope"]
+        if not isinstance(scope, dict):
+            c.add("config.chunker_versions_in_scope is not an object")
+        elif len(scope) > 1:
+            c.add(f"config.chunker_versions_in_scope holds {len(scope)} chunker versions {sorted(scope)}: "
+                  "a mixed corpus is never a smoke or baseline run (spec reqs 47, 51)")
+    if "corpus_stats" in config and c.keys(config["corpus_stats"], CORPUS_STATS_KEYS, "config.corpus_stats"):
+        c.rates(config["corpus_stats"], ("table_chunk_share",), "config.corpus_stats")
+
+
 def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
     """Checks for a ``run_retrieval`` JSON file (spec req 48)."""
     c = Checker("retrieval")
@@ -182,6 +204,8 @@ def check_retrieval(data: Any, *, smoke: bool) -> list[str]:
         c.add(f"schema_version is {data['schema_version']!r}, expected one of {sorted(RETRIEVAL_SCHEMAS)}")
         return c.problems
     _common(c, data, "retrieval", smoke, schema["config"], schema["explain"])
+    if data["schema_version"] >= 6 and isinstance(data.get("config"), dict):
+        _check_chunker_scope(c, data["config"])
     include = False
     if data["schema_version"] >= 5:
         if "include_unanswerable" not in data:

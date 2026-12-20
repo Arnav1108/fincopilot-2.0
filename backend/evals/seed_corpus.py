@@ -4,8 +4,9 @@ Subcommands (run from ``backend/``):
 
 - ``python -m evals.seed_corpus resolve [--write]`` picks each ticker's latest 10-K
   and 10-Q from EDGAR and prints (or writes) ``evals/golden/corpus.json``.
-- ``python -m evals.seed_corpus seed [--reset] [--smoke]`` downloads, verifies and
-  ingests the pinned corpus into the eval user's conversation.
+- ``python -m evals.seed_corpus seed [--reset] [--smoke] [--chunker {v1,v2}]`` downloads,
+  verifies and ingests the pinned corpus into the eval user's conversation; ``v2``
+  (ingestion v2 req 48) has its own user, conversation and ``manifest.v2.json``.
 
 Only ``app.config`` may be imported at module level; everything else under ``app``
 is imported after ``bootstrap()`` (spec req 3).
@@ -239,8 +240,18 @@ SCHEMA_INDEX = "ix_document_chunks_embedding_hnsw"
 # Migration 0012 (retrieval v2 reqs 65-67, plan S2-2): the chunk filter columns and index.
 FILTER_COLUMNS = (("document_chunks", "ticker"), ("document_chunks", "form_type"))
 FILTER_INDEX = "ix_document_chunks_conv_ticker_form"
-REQUIRED_COLUMNS = (SCHEMA_COLUMN, *FILTER_COLUMNS)
-REQUIRED_INDEXES = (SCHEMA_INDEX, FILTER_INDEX)
+# Migration 0013 (ingestion v2 reqs 30-31, 49; plan S1-2): chunker, section, fiscal and
+# header columns, the fiscal index and the retained-upload table.
+CHUNKER_COLUMNS = (
+    *(("document_chunks", c) for c in (
+        "chunker_version", "chunk_type", "section", "fiscal_year", "fiscal_period", "context_header",
+    )),
+    *(("documents", c) for c in ("fiscal_year", "fiscal_period", "period_end", "chunker_version")),
+)
+FISCAL_INDEX = "ix_document_chunks_conv_fiscal"
+REQUIRED_COLUMNS = (SCHEMA_COLUMN, *FILTER_COLUMNS, *CHUNKER_COLUMNS)
+REQUIRED_INDEXES = (SCHEMA_INDEX, FILTER_INDEX, FISCAL_INDEX)
+REQUIRED_TABLES = ("document_sources",)
 
 
 def database_name(url: str) -> str | None:
@@ -265,12 +276,24 @@ def check_environment() -> None:
 
 
 async def schema_problems(db: Any) -> list[str]:
-    """What is missing for the schema to be at head (spec req 21; retrieval v2 plan S2-2):
-    the ``content_tsv``, ``ticker`` and ``form_type`` columns, the HNSW index and the
-    0012 filter index."""
+    """What is missing for the schema to be at head (spec req 21; retrieval v2 plan S2-2;
+    ingestion v2 req 49): the ``content_tsv``, ``ticker`` and ``form_type`` columns, the
+    HNSW index, the 0012 filter index, and the 0013 columns, index and table."""
     from sqlalchemy import text
 
     problems: list[str] = []
+    for table in REQUIRED_TABLES:
+        has_table = (
+            await db.execute(
+                text(
+                    "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() "
+                    "AND table_name = :t"
+                ),
+                {"t": table},
+            )
+        ).first()
+        if has_table is None:
+            problems.append(f"table {table} is missing")
     for table, column in REQUIRED_COLUMNS:
         has_column = (
             await db.execute(
@@ -462,6 +485,26 @@ SMOKE_CONVERSATION_TITLE = "RAG eval smoke v1"
 SMOKE_MANIFEST_PATH = Path("evals/golden/manifest.smoke.json")
 SMOKE_TICKER, SMOKE_FORM = "AAPL", "10-K"
 
+# Ingestion v2 (plan S7-4a; reqs 48, 50): a v2 seed has its own users, conversations and
+# manifests, so it never touches the v1 corpus.
+CHUNKERS = {"v1": 1, "v2": 2}
+V2_CLERK_USER_ID = "eval:rag-golden-v1-chunker-v2"
+V2_CONVERSATION_TITLE = "RAG eval corpus v1 (chunker v2)"
+V2_MANIFEST_PATH = Path("evals/golden/manifest.v2.json")
+SMOKE_V2_CLERK_USER_ID = "eval:rag-golden-v1-smoke-chunker-v2"
+SMOKE_V2_CONVERSATION_TITLE = "RAG eval smoke v1 (chunker v2)"
+SMOKE_V2_MANIFEST_PATH = Path("evals/golden/manifest.smoke.v2.json")
+V1_CHUNKER_CONFIG = {"window_tokens": 800, "overlap_tokens": 100}  # v1's fixed sliding window
+
+
+def chunker_config(version: int) -> dict[str, int]:
+    """The chunker configuration a seed of *version* uses, as recorded in its manifest (A11)."""
+    if version == 1:
+        return dict(V1_CHUNKER_CONFIG)
+    from app.ingestion.v2.config import ChunkerConfig
+
+    return ChunkerConfig.from_settings().as_dict()
+
 
 def select_entries(entries: list[dict[str, Any]], smoke: bool) -> list[dict[str, Any]]:
     """All entries, or for ``--smoke`` only the AAPL 10-K (exits 2 if corpus.json lacks it)."""
@@ -473,8 +516,14 @@ def select_entries(entries: list[dict[str, Any]], smoke: bool) -> list[dict[str,
     return chosen
 
 
-def seed_target(smoke: bool) -> dict[str, Any]:
+def seed_target(smoke: bool, chunker: str = "v1") -> dict[str, Any]:
     """The user, conversation title and manifest path a seed run writes to."""
+    if chunker == "v2":
+        return {
+            "clerk_user_id": SMOKE_V2_CLERK_USER_ID if smoke else V2_CLERK_USER_ID,
+            "conversation_title": SMOKE_V2_CONVERSATION_TITLE if smoke else V2_CONVERSATION_TITLE,
+            "manifest_path": SMOKE_V2_MANIFEST_PATH if smoke else V2_MANIFEST_PATH,
+        }
     if smoke:
         return {
             "clerk_user_id": SMOKE_CLERK_USER_ID,
@@ -550,12 +599,13 @@ async def create_eval_rows(
         return user.id, conversation.id, docs
 
 
-def run_ingestion(document_id: uuid.UUID, source: Path, conversation_id: uuid.UUID) -> None:
+def run_ingestion(document_id: uuid.UUID, source: Path, conversation_id: uuid.UUID, chunker_version: int = 1) -> None:
     """Call the production ``ingest_document`` task body directly (no Celery, no broker).
 
     Runs in a worker thread. The task reads a file path and may delete it, so it gets a
     fresh copy; the cached download is never touched. It swallows its own failures, so
-    callers must re-read the Document afterwards.
+    callers must re-read the Document afterwards. ``chunker_version`` is passed explicitly,
+    so the ``CHUNKER`` setting never decides which corpus a seed builds.
     """
     from app.tasks import ingestion
 
@@ -563,7 +613,8 @@ def run_ingestion(document_id: uuid.UUID, source: Path, conversation_id: uuid.UU
     os.close(fd)
     try:
         shutil.copyfile(source, tmp_name)
-        ingestion.ingest_document(str(document_id), tmp_name, "html", str(conversation_id))
+        ingestion.ingest_document(str(document_id), tmp_name, "html", str(conversation_id),
+                                  chunker_version=chunker_version)
     finally:
         try:
             os.remove(tmp_name)
@@ -638,7 +689,8 @@ async def delete_eval_user(session_factory: Any, clerk_user_id: str) -> int:
 
 
 async def is_fully_seeded(
-    session_factory: Any, clerk_user_id: str, manifest_path: Path, entries: list[dict[str, Any]]
+    session_factory: Any, clerk_user_id: str, manifest_path: Path, entries: list[dict[str, Any]],
+    chunker_version: int = 1,
 ) -> bool:
     """True when the manifest exists and every corpus document is ``ready`` with the
     recorded ``chunk_count``, in the manifest's own user (spec edge case "already seeded")."""
@@ -652,7 +704,7 @@ async def is_fully_seeded(
         documents = manifest["documents"]
         chunk_counts = manifest["chunk_counts"]
         user_id = uuid.UUID(manifest["user_id"])
-        if manifest["clerk_user_id"] != clerk_user_id:
+        if manifest["clerk_user_id"] != clerk_user_id or manifest.get("chunker_version", 1) != chunker_version:
             return False
         if set(documents) != {e["document"] for e in entries} or set(chunk_counts) != set(documents):
             return False
@@ -693,6 +745,7 @@ async def prepare_seed(
     reset: bool,
     clerk_user_id: str = EVAL_CLERK_USER_ID,
     manifest_path: Path = MANIFEST_PATH,
+    chunker_version: int = 1,
 ) -> bool:
     """Decide what to do about an existing eval user. Returns True when seeding should go on.
 
@@ -708,7 +761,7 @@ async def prepare_seed(
         return True
     if not await eval_user_exists(session_factory, clerk_user_id):
         return True
-    if await is_fully_seeded(session_factory, clerk_user_id, manifest_path, entries):
+    if await is_fully_seeded(session_factory, clerk_user_id, manifest_path, entries, chunker_version):
         print(f"already seeded ({manifest_path}); use --reset to reseed", file=sys.stderr)
         return False
     fail("partial or stale seed -- rerun with --reset", EXIT_FAILURE)
@@ -723,6 +776,7 @@ async def seed_documents(
     conversation_title: str = EVAL_CONVERSATION_TITLE,
     manifest_path: Path = MANIFEST_PATH,
     corpus_path: Path = CORPUS_PATH,
+    chunker_version: int = 1,
 ) -> dict[str, Any]:
     """Create the eval rows, ingest each filing in corpus order and write the manifest.
 
@@ -732,10 +786,11 @@ async def seed_documents(
         session_factory, entries, clerk_user_id=clerk_user_id, conversation_title=conversation_title
     )
     chunk_counts: dict[str, int] = {}
+    config = chunker_config(chunker_version)  # read once, before any ingestion
     for e in entries:
         name = e["document"]
         started = time.monotonic()
-        await asyncio.to_thread(run_ingestion, docs[name], files[name], conversation_id)
+        await asyncio.to_thread(run_ingestion, docs[name], files[name], conversation_id, chunker_version)
         chunk_counts[name] = await verify_ingested(session_factory, name, docs[name], user_id, conversation_id)
         log.info(
             "seed_document_ingested",
@@ -752,6 +807,8 @@ async def seed_documents(
         "seeded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "documents": {name: str(doc_id) for name, doc_id in docs.items()},
         "chunk_counts": chunk_counts,
+        "chunker_version": chunker_version,
+        "chunker_config": config,
     }
     write_manifest(manifest_path, manifest)
     return manifest
@@ -798,7 +855,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool = False) -> int:
+async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool = False, chunker: str = "v1") -> int:
     """Schema check, download, ingestion and manifest. A completed seed logs
     ``seed_completed`` with the whole-run ``elapsed_s`` (spec req 83; plan A22)."""
     from app.database import AsyncSessionFactory, engine
@@ -815,20 +872,21 @@ async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool 
 
         # With --reset, download first: a network failure must not cost a good seed.
         files = await fetch() if reset else None
-        target = seed_target(smoke)
+        target, version = seed_target(smoke, chunker), CHUNKERS[chunker]
         if not await prepare_seed(
             AsyncSessionFactory, entries, reset=reset,
-            clerk_user_id=target["clerk_user_id"], manifest_path=target["manifest_path"],
+            clerk_user_id=target["clerk_user_id"], manifest_path=target["manifest_path"], chunker_version=version,
         ):
             return EXIT_OK
         files = files or await fetch()
-        manifest = await seed_documents(AsyncSessionFactory, entries, files, **target)
+        manifest = await seed_documents(AsyncSessionFactory, entries, files, chunker_version=version, **target)
     finally:
         await engine.dispose()
     elapsed_s = round(time.monotonic() - started, 1)
     log.info(
         "seed_completed",
         smoke=smoke,
+        chunker=chunker,
         documents=len(manifest["chunk_counts"]),
         total_chunks=sum(manifest["chunk_counts"].values()),
         elapsed_s=elapsed_s,
@@ -842,7 +900,7 @@ async def _seed_main(entries: list[dict[str, Any]], *, reset: bool, smoke: bool 
 def cmd_seed(args: argparse.Namespace) -> int:
     check_environment()
     entries = select_entries(load_corpus(), args.smoke)
-    return asyncio.run(_seed_main(entries, reset=args.reset, smoke=args.smoke))
+    return asyncio.run(_seed_main(entries, reset=args.reset, smoke=args.smoke, chunker=args.chunker))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -854,6 +912,8 @@ def build_parser() -> argparse.ArgumentParser:
     seed = sub.add_parser("seed", help="download, verify and ingest the pinned corpus")
     seed.add_argument("--reset", action="store_true", help="delete the eval user (and its rows), then seed from scratch")
     seed.add_argument("--smoke", action="store_true", help="seed only the AAPL 10-K into the separate smoke user")
+    seed.add_argument("--chunker", choices=tuple(CHUNKERS), default="v1",
+                      help="chunker to ingest with; v2 seeds its own user and manifest.v2.json (default v1)")
     seed.set_defaults(func=cmd_seed)
     return parser
 

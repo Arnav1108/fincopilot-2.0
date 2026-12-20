@@ -17,7 +17,8 @@ It is derived directly from the source. Key files referenced throughout:
 | SSE event bus | `app/agent/stream_context.py` |
 | RAG retrieval | `app/services/retrieval.py` |
 | Tools | `app/tools/*.py` |
-| Document ingestion | `app/tasks/ingestion.py` |
+| Document ingestion | `app/tasks/ingestion.py`; v2 parsing and chunking in `app/ingestion/v2/` |
+| Re-ingestion (operator CLI) | `app/maintenance/reingest.py` |
 
 > **Model configuration** (`app/config.py`, `app/services/llm_params.py`): each
 > chat step (router, planner, tool selector, synthesizer + chart extraction,
@@ -408,17 +409,22 @@ Step by step:
    returned (`rerank_mode = fallback` or `circuit_open` in the trace). `RERANK_FLOOR`
    drops low applied scores but keeps at least `RERANK_MIN`. `local` (MiniLM
    cross-encoder) is test-only, needs the `rerank-local` extra and is refused in
-   production. An invalid reranker config stops startup.
+   production. An invalid reranker config stops startup. Each document sent to a
+   reranker is capped at `RERANK_DOC_MAX_TOKENS` (1500; 0 = no cap), and with
+   `RERANK_WITH_HEADER=true` a v2 chunk is sent as `header + "\n" + content`.
 6. **Result** — at most `RERANK_MAX` (10) chunks; the tool clamps `top_k` to the same
-   value. `fiscal_year` filters are logged and ignored (deferred).
+   value. A `fiscal_year` filter applies only when `FISCAL_FILTER` is not `off` (the
+   default, which logs and ignores it): `lenient` keeps that year's chunks and those
+   with no fiscal year (all v1 chunks), `strict` only that year's.
 7. **Trace and spans** — `retrieve(..., return_trace=True)` returns a metadata-only
    `RetrievalTrace` (ids, ranks, scores, modes, timings; never chunk text or the query),
    and LangSmith child spans `retrieval.embed`, `retrieval.search` and
    `retrieval.rerank` carry the same metadata.
 
 8. **Synthesis.** The executor normalizes `ChunkResult`s into `ChunkDict`s; the
-   synthesizer formats up to 10 as `[N] [Source: filename] content` and instructs
-   the model to cite inline `[N]` and answer **only** from the chunks.
+   synthesizer formats up to 10 as `[N] [Source: filename] content` (with
+   `SYNTH_CHUNK_LABEL=header`, a v2 chunk's context header replaces the filename)
+   and instructs the model to cite inline `[N]` and answer **only** from the chunks.
 
 ---
 
@@ -453,9 +459,9 @@ flowchart TD
       P1 --> P2[_extract_pages<br/>pdf/docx/csv/txt/html<br/>→ list page_num,text]
       P2 --> G{full_text ≥ 50 chars?}
       G -->|no| FAIL[status=failed<br/>no extractable text]
-      G -->|yes| P3[_build_chunks<br/>tiktoken cl100k_base<br/>800 tokens / 100 overlap<br/>+ page_numbers]
+      G -->|yes| P3[CHUNKER v1: _build_chunks<br/>800 tokens / 100 overlap<br/>v2 HTML/PDF: sections, tables,<br/>context header + page_numbers]
       P3 --> P4[OpenAI embeddings<br/>text-embedding-3-small<br/>batches of 200<br/>retry×3 on API/RateLimit]
-      P4 --> P5[(bulk INSERT DocumentChunk<br/>embedding Vector1536<br/>content_tsv computed)]
+      P4 --> P5[(replace DocumentChunk rows<br/>one locked transaction<br/>embedding Vector1536<br/>content_tsv computed)]
       P5 --> P6[Document.chunk_count<br/>status=ready<br/>publish redis status]
     end
 
@@ -477,18 +483,68 @@ Ingestion task detail (`app/tasks/ingestion.py`, sync SQLAlchemy + sync OpenAI):
    heading levels as Markdown and flattens tables/textboxes; CSV groups 10 rows
    per "page"; PDF is one tuple per page; TXT/HTML collapse to a single page.
 3. **Guard:** if `< 50` extractable chars → `failed` ("no extractable text").
-4. **Chunk** with `tiktoken` `cl100k_base`: 800-token sliding window, 100-token
-   overlap. A token→char offset map assigns the source `page_numbers` to each
-   chunk.
-5. **Embed** chunk contents in batches of 200 (`text-embedding-3-small`), sleeping
-   1 s between batches. On `APIError`/`RateLimitError`, retries up to 3× with
-   exponential backoff (`30·2^retries` s); on final failure marks `failed`.
-6. **Bulk insert** `DocumentChunk` rows (1536-dim `embedding`, `chunk_metadata`
-   JSONB with page numbers/filename/file type). `content_tsv` is a Postgres
+4. **Chunk** with `tiktoken` `cl100k_base`, by `CHUNKER` (the task's
+   `chunker_version` argument overrides it):
+   - **v1** (the default, and always for DOCX/CSV/TXT): 800-token sliding window,
+     100-token overlap. A token→char offset map assigns the source `page_numbers`
+     to each chunk.
+   - **v2** (HTML and PDF): the file is parsed into blocks (headings, paragraphs,
+     tables; `app/ingestion/v2/html_blocks.py`, `pdf_blocks.py`); 10-K/10-Q
+     Part/Item sections are detected, with canonical SEC item titles (the raw
+     title is kept in `raw_section_title`). Chunks never cross a section; text is
+     packed to `CHUNK_TEXT_TARGET_TOKENS` (600), at most `CHUNK_MAX_TOKENS` (800),
+     with no overlap; a table is one `chunk_type="table"` chunk up to
+     `TABLE_MAX_TOKENS` (3000), else row-boundary parts that repeat its header
+     rows. Each chunk has a context header (`ticker | form | fiscal | section`
+     plus `Table: title`, at most 200 characters) in the `context_header` column;
+     the embedding input is `header + "\n" + content`, and `content` never holds
+     the header. An input over `EMBEDDING_INPUT_MAX_TOKENS` (8000) is split, never
+     truncated. Fiscal year, period and period end are read from inline-XBRL
+     `dei` facts and written to the document and its chunks.
+5. **Embed** chunk inputs in batches of `EMBEDDING_BATCH_SIZE` (200;
+   `text-embedding-3-small`), and for v2 at most `EMBEDDING_BATCH_MAX_TOKENS`
+   tokens a batch (0 means 60,000), sleeping 1 s between batches. Retryable
+   errors (429, 5xx, timeouts, connection errors) retry up to 3× with
+   exponential backoff (`30·2^retries` s); any other API error, or the final
+   retry, marks the document `failed`.
+6. **Replace** the document's chunks in one transaction (`_replace_chunks`):
+   lock the `documents` row (`SELECT … FOR UPDATE`), delete its chunks, insert
+   the new `DocumentChunk` rows (1536-dim `embedding`, `chunker_version`,
+   `chunk_metadata` JSONB with page numbers/filename/file type, plus v2's
+   section, fiscal and table fields) and set the document's fields. A failure
+   before the commit leaves the old chunks. `content_tsv` is a Postgres
    `Computed` column (`to_tsvector('english', content)`, persisted) — the FTS
    index is maintained by the database, not the task.
 7. **Status → ready** with `chunk_count`, publish to Redis. The temp file is
    removed only when not retrying.
+
+### Retention and re-ingestion
+
+- **Retained uploads.** With `RETAIN_UPLOADS=true` (the default) an upload (a
+  document with no `source_url`) up to `RETAIN_UPLOADS_MAX_BYTES` (50 MB) keeps
+  its raw bytes in `document_sources`, written in step 6's transaction; the log
+  records only its size and SHA-256. The row is deleted with its document
+  (`ON DELETE CASCADE`). Fetched filings are not retained: their `source_url` is
+  the source.
+- **Re-ingestion** is an operator CLI, not a Celery task (no queue, so the
+  single-worker constraint does not apply), run on the machine that holds the
+  database:
+  `python -m app.maintenance.reingest --conversation <uuid> --to {v1,v2} [--apply] [--limit N]`.
+  By default it is a dry run that lists each document's filename, current
+  version, source and an estimate of its embedding tokens (`chunk_count × 800`)
+  and writes nothing. With `--apply`, each document is rebuilt from its retained
+  upload, else from its `source_url` when that is an `https` URL on `sec.gov` or
+  `www.sec.gov` (fetched with the EDGAR User-Agent, no redirects); it is parsed,
+  chunked and embedded before any write, then swapped in by `_replace_chunks`,
+  which re-checks the version under the row lock. Results are `replaced`,
+  `skipped_current`, `skipped_no_source` (an upload that predates retention
+  stays at its version),
+  `skipped_unsupported_source` or `failed` (nothing changed). Exit 0 only when
+  no document failed. It refuses a `DATABASE_URL` whose database is
+  `fincopilot` unless `--i-know-this-is-production` is passed.
+- **Mixed corpora.** Changing `CHUNKER` affects only documents ingested after
+  the change; each chunk records its `chunker_version`. Rollback is `CHUNKER=v1`
+  and `--to v1`.
 
 Once `ready`, chunks are visible to `RetrievalService.retrieve` (§4) for any
 message in that conversation, and the synthesizer cites them in its answer.

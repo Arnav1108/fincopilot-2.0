@@ -321,6 +321,24 @@ async def test_verify_manifest_document_in_other_conversation(db, test_user):
     assert any("not in the manifest user/conversation" in e for e in errors)
 
 
+async def test_verify_manifest_flags_chunks_of_the_wrong_chunker_version(db, test_user):
+    # Ingestion v2 plan S7-4a (req 50): one message per document with chunks of another version.
+    from sqlalchemy import update
+
+    _, docs, manifest = await _seed_corpus(db, test_user)
+    assert "chunker_version" not in manifest and await common.verify_manifest(db, manifest) == []  # defaults to 1
+    doc = docs["DOC1_10-K_2024-09-28.htm"]
+    await db.execute(update(DocumentChunk).where(DocumentChunk.document_id == doc.id, DocumentChunk.chunk_index == 1)
+                     .values(chunker_version=2))
+    await db.commit()
+    assert await common.verify_manifest(db, manifest) == [
+        "DOC1_10-K_2024-09-28.htm: 1 chunks have chunker_version 2, manifest says 1"]
+    errors = await common.verify_manifest(db, {**manifest, "chunker_version": 2})
+    assert sorted(errors) == [  # ordered by document id in the query; sorted here by name
+        "DOC0_10-K_2024-09-28.htm: 2 chunks have chunker_version 1, manifest says 2",
+        "DOC1_10-K_2024-09-28.htm: 1 chunks have chunker_version 1, manifest says 2"]
+
+
 async def test_verify_manifest_empty_or_invalid(db):
     assert await common.verify_manifest(db, _manifest(documents={}, chunk_counts={})) == [
         "manifest lists no documents"
@@ -413,6 +431,65 @@ async def test_config_snapshot_retrieval_keys_and_values(db, test_user, tmp_path
     assert snap["cli_args"]["golden"] == golden_path.as_posix()
     # The whole snapshot is JSON-serialisable.
     json.dumps(snap)
+
+
+async def test_config_snapshot_chunker_keys(db, test_user, tmp_path, secret_settings, monkeypatch):
+    # Ingestion v2 plan S7-4b (spec req 51).
+    from sqlalchemy import update
+
+    from app.ingestion.v2.chunker import header_format_sha256
+
+    manifest, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    doc_ids = [uuid.UUID(d) for d in manifest["documents"].values()]
+    await db.execute(update(DocumentChunk).where(DocumentChunk.document_id == doc_ids[0], DocumentChunk.chunk_index == 0)
+                     .values(chunk_type="table", content="| a | b |\n| 1 | 2 |"))
+    await db.commit()
+    recorded = {"chunk_max_tokens": 700, "table_max_tokens": 1800}  # what the seed used
+    manifest_path.write_text(json.dumps({**manifest, "chunker_version": 1, "chunker_config": recorded}), encoding="utf-8")
+    monkeypatch.setattr(settings, "CHUNK_MAX_TOKENS", 123, raising=False)  # the environment differs
+    monkeypatch.setattr(settings, "FISCAL_FILTER", "lenient")
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert set(common.CHUNKER_SETTINGS) | {"chunker_versions_in_scope", "chunker_config", "header_format_sha256",
+                                           "corpus_stats"} <= set(snap)
+    assert (snap["CHUNKER"], snap["FISCAL_FILTER"], snap["RERANK_WITH_HEADER"], snap["SYNTH_CHUNK_LABEL"]) == (
+        "v1", "lenient", False, "filename")
+    assert (snap["RERANK_DOC_MAX_TOKENS"], snap["EMBEDDING_BATCH_MAX_TOKENS"], snap["EMBEDDING_INPUT_MAX_TOKENS"]) == (
+        1500, 0, 8000)
+    assert snap["chunker_config"] == recorded  # from the manifest, not the environment
+    assert snap["header_format_sha256"] == header_format_sha256()
+    assert snap["chunker_versions_in_scope"] == {"1": 6}
+    stats = snap["corpus_stats"]
+    assert (stats["chunks"], stats["table_chunk_share"]) == (6, round(1 / 6, 4))
+    assert stats["tokens_max"] >= stats["tokens_p95"] >= 1 and stats["tokens_mean"] > 0
+    json.dumps(snap)
+    # A chunk of another version shows up as a second key (check_results rejects such a file).
+    await db.execute(update(DocumentChunk).where(DocumentChunk.document_id == doc_ids[1]).values(chunker_version=2))
+    await db.commit()
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert snap["chunker_versions_in_scope"] == {"1": 3, "2": 3}
+    # Answers snapshots are unchanged (run_answers.SCHEMA_VERSION stays 2).
+    answers = await common.config_snapshot(
+        db, runner="answers", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert not ({"chunker_versions_in_scope", "corpus_stats", "chunker_config"} | set(common.CHUNKER_SETTINGS)) & set(answers)
+
+
+async def test_config_snapshot_chunker_config_null_for_an_old_manifest(db, test_user, tmp_path):
+    _, manifest_path, golden_path = await _snapshot_inputs(db, test_user, tmp_path)
+    snap = await common.config_snapshot(
+        db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
+    )
+    assert snap["chunker_config"] is None and snap["corpus_stats"]["table_chunk_share"] == 0.0
+
+
+def test_nearest_rank():
+    assert common.nearest_rank([], 95) is None
+    assert common.nearest_rank([5], 95) == 5
+    assert common.nearest_rank(list(range(1, 21)), 95) == 19 and common.nearest_rank(list(range(1, 101)), 95) == 95
 
 
 async def test_config_snapshot_explain(db, test_user, tmp_path, secret_settings):

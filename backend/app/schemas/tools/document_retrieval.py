@@ -44,7 +44,7 @@ class DocumentRetrievalInput(BaseModel):
     top_k: int = Field(5, ge=1)  # no upper bound: the tool clamps to TOOL_MAX_TOP_K (req 60a)
     ticker: str | None = None
     doc_type: DocumentType | None = None
-    fiscal_year: int | None = None  # kept, not passed to retrieve (req 58)
+    fiscal_year: int | None = None  # passed to retrieve only when FISCAL_FILTER is not off (ingestion v2 req 43)
     doc_ids: list[uuid.UUID] | None = Field(default=None, max_length=10)
 
     # True when a doc_type was given but not recognised (req 56); the tool logs it.
