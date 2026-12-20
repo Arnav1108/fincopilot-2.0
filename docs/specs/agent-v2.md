@@ -655,3 +655,23 @@ The events of R53. The LangSmith rule of Phase 1 (retrieval spans carry metadata
 - **Q13. `top_k` values to measure** (proposed: 5 and 8, with the planner asked for 8 only on list or breakdown questions). Is 10 also wanted?
 - **Q14. Latency budget.** The rewriter timeout (8 s), the call budget (8) and the concurrency (3) are placeholders. Is there a production latency target for a chat turn, and is a hosted-reranker cost per extra retrieval call acceptable (each variant is one rerank call when `RERANK_PROVIDER` is a vendor)?
 - **Q15. Uploads without a ticker.** No ticker filter and no split apply to them. Acceptable, or should a company-name list per document (not stored today) be added in a later phase?
+
+## Decisions 2026-12-20
+Answers to Q1–Q15. Where a decision changes a requirement, the decision wins; `agent-v2-plan.md` "Spec amendments" lists each change.
+- **Q1.** The rewriter is a separate step (`rewriter`, `gpt-6-luna` via `chat_params`, effort `none`, output cap 400).
+- **Q2.** `GROUNDING_CHECKS` defaults to `off`. `observe` streams as today and logs and records the checks. `enforce` buffers the RAG answer and sends a `status` event ("checking sources") first. The production default is decided by measurement.
+- **Q3.** After a failed repair, unverified figures are annotated inline. There is no `drop` mode.
+- **Q4.** Required arms: Phase 3 off ×2 and on ×2. The on arm is `QUERY_REWRITE=multi`, `QUERY_ENTITY_SPLIT=on`, `RETRIEVAL_MERGE=quota`, `AGENT_PROMPTS=v2`, `SYNTH_PROMPT=v2`, `SYNTH_RETRIEVAL_JSON=omit`, `SOURCES_MATCH_SYNTH=true`, `GROUNDING_CHECKS=observe`. Accept if the figure_match gain > max(2×|off1−off2|, 0.03), the faithfulness drop ≤ 0.02 and false_abstention is not higher, with a per-question win/loss table. Other arms, including `enforce`, are optional and chosen at the budget gate.
+- **Q5.** HyDE is deferred and not built.
+- **Q6.** The router keyword override is fixed with word boundaries (listed inflections allowed), unflagged, with tests; the eval copy changes with it.
+- **Q7.** `DEFAULT_MODEL` is removed from `lib/api.ts`, `useStream.ts` and `chat/[id]/page.tsx`. The frontend typecheck and build run only if `node_modules` exists, with no installs; otherwise they are deferred.
+- **Q8.** CH-9 is required in the combined final-session order.
+- **Q9.** Citations are required for sentences with figures or filing claims; generic sentences are exempt.
+- **Q10.** The rewriter returns at most 3 rewritten queries per sub-question (`QUERY_REWRITE_MAX_VARIANTS` default 2, max 3). Answers runs may use OpenAI embeddings.
+- **Q11.** Golden growth is not in Phase 3.
+- **Q12.** Corrective re-retrieval is deferred; one repair pass only.
+- **Q13.** The tool cap stays 10; quota splits it across companies.
+- **Q14.** Phase 3 should add at most 1.5 s p95 latency in `off`/`observe`; `enforce` is reported separately. Latency is not a veto: `compare_answers` exits 0 when all clauses pass, 1 when a quality clause fails, and 3 when quality passes but the added p95 is above 1.5 s; on exit 3 adoption needs Arnav's explicit decision. `QUERY_UNDERSTAND_TIMEOUT_S` defaults to 3.0.
+- **Q15.** No ticker means a single retrieval target and no quota.
+- **q001 (F-P3-01, 02, 14), verified 2026-12-20 from the result files.** B0 (`answers-smoke-20261209T153213Z-409b11b.json`, planner `gpt-4o-mini`): router `complex`, planner query "full-time equivalent employees", retrieval hit, answer correct. `gpt-6-luna` smoke (`answers-smoke-20261212T184703Z-0f13299.json`): router `simple` (all 5 smoke questions), the tool selector passed the question verbatim, retrieval miss, faithful decline. Both are smoke scope (one document). The full-corpus rank of the keyword query is still unmeasured.
+- **Prompt hygiene.** The v2 prompts replace "full-time equivalent employees" (30 characters of q001, which fails R6c) and "the quarter ended September 30, 2026" (36 characters of golden questions). They also replace "provision for credit losses" and "diluted earnings per share" (golden metrics) with terms that are in no golden question (`agent-v2-plan.md` Appendix C).
