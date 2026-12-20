@@ -180,3 +180,48 @@ async def test_t8_real_timeout(monkeypatch):
         result = await qu.understand(QUESTION, "operating income", DOCS)
     assert result.failed
     assert [e["error_type"] for e in logs if e["event"] == "query_understanding_failed"] == ["TimeoutError"]
+
+# ── T9: the rewrite cache hook (R49) ──────────────────────────────────────────
+
+REPLY = '{"keyword_queries": ["operating income"], "entities": [{"ticker": "WMT"}]}'
+
+
+def test_cache_is_off_by_default():
+    assert qu._cache is None
+
+
+async def test_t9_miss_calls_once_and_stores_then_hit_makes_no_call(monkeypatch):
+    cache: dict[str, str] = {}
+    monkeypatch.setattr(qu, "_cache", cache)
+    first, client = await _understand(REPLY)
+    assert client.chat.completions.create.await_count == 1
+    assert cache == {qu.cache_key(QUESTION, "operating income", DOCS): REPLY}
+    second, client2 = await _understand('{"keyword_queries": ["something else"]}')
+    assert client2.chat.completions.create.await_count == 0
+    assert second == first and first.keyword_queries == ("operating income",)
+
+
+async def test_t9_failed_reply_is_not_cached(monkeypatch):
+    cache: dict[str, str] = {}
+    monkeypatch.setattr(qu, "_cache", cache)
+    result, _ = await _understand("{not json")
+    assert result.failed and cache == {}
+
+
+def test_t9_key_changes_with_each_component(monkeypatch):
+    base = qu.cache_key(QUESTION, "operating income", DOCS)
+    assert base == qu.cache_key(QUESTION, "operating income", [dict(d) for d in DOCS])
+    keys = {
+        qu.cache_key(QUESTION + "?", "operating income", DOCS),
+        qu.cache_key(QUESTION, "operating profit", DOCS),
+        qu.cache_key(QUESTION, "operating income", DOCS[:1]),
+    }
+    monkeypatch.setattr(settings, "REWRITER_MODEL", "gpt-5.4-mini")
+    keys.add(qu.cache_key(QUESTION, "operating income", DOCS))
+    monkeypatch.setattr(settings, "REWRITER_MODEL", "gpt-6-luna")
+    monkeypatch.setattr(settings, "REWRITER_REASONING_EFFORT", "low")
+    keys.add(qu.cache_key(QUESTION, "operating income", DOCS))
+    monkeypatch.setattr(settings, "REWRITER_REASONING_EFFORT", "none")
+    monkeypatch.setattr(qu, "_SYSTEM_PROMPT_REWRITER", qu._SYSTEM_PROMPT_REWRITER + " ")
+    keys.add(qu.cache_key(QUESTION, "operating income", DOCS))
+    assert len(keys) == 6 and base not in keys

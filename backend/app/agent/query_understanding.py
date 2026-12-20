@@ -8,8 +8,10 @@ the original query (R10).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -177,24 +179,51 @@ def parse_reply(content: str | None, available_documents: list[dict] | None) -> 
     return Understanding(keyword_queries=_queries(parsed.get("keyword_queries")), entities=tuple(entities))
 
 
+# R49 / plan P3-4b: an eval-only injection point (run_answers --rewrite-cache), like
+# retrieval._embed_query. Maps cache_key(...) to the raw reply text; production leaves it None.
+_cache: MutableMapping[str, str] | None = None
+
+
+def cache_key(question: str, search_text: str, available_documents: list[dict] | None) -> str:
+    """sha256 of question, search text, tickers, prompt SHA, model and effort (no hyde part, Q5)."""
+    prompt_sha = hashlib.sha256(_SYSTEM_PROMPT_REWRITER.encode("utf-8")).hexdigest()
+    parts = (question, search_text, ",".join(_tickers(available_documents)), prompt_sha,
+             settings.REWRITER_MODEL, settings.REWRITER_REASONING_EFFORT)
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+async def _reply(question: str, search_text: str, available_documents: list[dict] | None) -> str | None:
+    response = await asyncio.wait_for(
+        openai_client.chat.completions.create(
+            **chat_params("rewriter"),
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT_REWRITER},
+                {"role": "user", "content": build_user_message(question, search_text, available_documents)},
+            ],
+            response_format={"type": "json_object"},
+        ),
+        timeout=settings.QUERY_UNDERSTAND_TIMEOUT_S,
+    )
+    return response.choices[0].message.content
+
+
 async def understand(question: str, search_text: str, available_documents: list[dict] | None) -> Understanding:
-    """One rewriter call (R7-R10). Never raises; a failure logs a WARNING with the error type only."""
+    """One rewriter call (R7-R10). Never raises; a failure logs a WARNING with the error type only.
+
+    With ``_cache`` installed, a hit makes no call; a miss calls and stores the reply
+    when it parses (a failed reply is not cached).
+    """
     logger = structlog.get_logger(__name__)
     started = time.monotonic()
-    logger.debug("query_understanding_started")
+    cache = _cache
+    key = cache_key(question, search_text, available_documents) if cache is not None else None
+    hit = key is not None and key in cache
+    logger.debug("query_understanding_started", cache_hit=hit)
     try:
-        response = await asyncio.wait_for(
-            openai_client.chat.completions.create(
-                **chat_params("rewriter"),
-                messages=[
-                    {"role": "system", "content": _SYSTEM_PROMPT_REWRITER},
-                    {"role": "user", "content": build_user_message(question, search_text, available_documents)},
-                ],
-                response_format={"type": "json_object"},
-            ),
-            timeout=settings.QUERY_UNDERSTAND_TIMEOUT_S,
-        )
-        result = parse_reply(response.choices[0].message.content, available_documents)
+        content = cache[key] if hit else await _reply(question, search_text, available_documents)
+        result = parse_reply(content, available_documents)
+        if cache is not None and not hit:
+            cache[key] = content
     except Exception as exc:  # noqa: BLE001 - R10: the turn never fails because of this module
         logger.warning("query_understanding_failed", error_type=type(exc).__name__)
         return Understanding(failed=True)
