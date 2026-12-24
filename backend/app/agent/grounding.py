@@ -203,3 +203,88 @@ def check_answer(answer: str, chunks: list[dict], *, question: str, cap: int) ->
         claim_sentences=citations.claim_sentences, uncited=citations.uncited,
         numbers_checked=sum(len(u.numbers) for u in units), ungrounded=tuple(ungrounded), derived_count=derived,
     )
+
+
+# ── Inline annotation (Q3) ────────────────────────────────────────────────────
+
+ANNOTATION = " (unverified)"
+
+
+def _tokens(text: str) -> list[tuple[int, str]]:
+    """(end, normalised raw) of every number token, by the figures tokenizer."""
+    return [(m.end(), " ".join(m.group(0).split())) for m in figures._NUMBER_RE.finditer(text)]
+
+
+def _masked(answer: str) -> str:
+    """``answer`` with emphasis, list indices and markers blanked to spaces (positions kept)."""
+    out = []
+    for line in answer.splitlines(keepends=True):
+        line = _EMPHASIS_RE.sub(lambda m: " " * len(m.group(0)), line)
+        index = _LIST_INDEX_RE.match(line)
+        if index:
+            line = " " * index.end() + line[index.end():]
+        out.append(CITATION_RE.sub(lambda m: " " * len(m.group(0)), line))
+    return "".join(out)
+
+
+def annotate_inline(answer: str, report: GroundingReport, *, question: str = "") -> str:
+    """Q3: put ``ANNOTATION`` right after each ungrounded figure, once, in its own unit.
+
+    Uncited claims and out-of-range markers are left as they are. A figure that markdown
+    emphasis splits in two ("**$5.2** billion" reads as "$5.2 billion" when checked) is
+    still found, because emphasis is blanked, not removed, before the search.
+    """
+    if not report.ungrounded:
+        return answer
+    wanted = {(u.sentence_index, " ".join(u.raw.split())) for u in report.ungrounded}
+    seen: dict[str, int] = {}
+    targets: set[tuple[str, int]] = set()
+    for unit in split_units(answer, question):
+        for _, raw in _tokens(CITATION_RE.sub(" ", unit.text)):
+            seen[raw] = seen.get(raw, 0) + 1
+            if (unit.index, raw) in wanted:
+                targets.add((raw, seen[raw]))
+    counts: dict[str, int] = {}
+    ends = []
+    for end, raw in _tokens(_masked(answer)):
+        counts[raw] = counts.get(raw, 0) + 1
+        if (raw, counts[raw]) in targets:
+            ends.append(end)
+    for end in sorted(ends, reverse=True):
+        answer = answer[:end] + ANNOTATION + answer[end:]
+    return answer
+
+
+# ── Repair call text (R42) ────────────────────────────────────────────────────
+
+_GROUNDING_REPAIR_PROMPT = """\
+You are revising a draft answer from a financial research assistant so that every statement is supported by the numbered excerpts.
+
+You are given the question, the numbered excerpts, the draft, and a list of problems found by an automatic check. Return only the corrected answer text.
+
+Rules:
+1. Keep every statement that the excerpts support, with its figures exactly as written.
+2. Fix each problem in one of two ways. Add the [N] citation of the excerpt that states the figure. Or, if no excerpt states the figure and it does not follow by simple arithmetic from cited figures, delete the figure and its sentence, or rewrite the sentence to say that the retrieved excerpts do not give it.
+3. Do not add new facts, figures or sources. Do not use outside knowledge. Do not mention the check or this revision.
+4. A citation marker [N] must name an excerpt that exists in the list.
+5. If nothing is left that the excerpts support, say that the retrieved excerpts do not contain the answer and name what is missing.\
+"""
+
+
+def repair_problems(answer: str, report: GroundingReport, *, question: str = "") -> list[str]:
+    """The R42 problem lines, one per problem, built from the report by code."""
+    units = {u.index: u for u in split_units(answer, question)}
+    lines = []
+    for item in report.ungrounded:
+        unit = units[item.sentence_index]
+        ns = ", ".join(str(n) for n in (unit.markers or unit.line_markers)) or "none"
+        lines.append(f'- the figure "{item.raw}" in "{unit.text[:160]}" is not in the cited excerpt(s) [{ns}]')
+    lines += [f'- "{units[i].text[:160]}" states a figure and has no citation' for i in report.uncited]
+    lines += [f"- the marker [{n}] does not exist (excerpts are numbered 1 to {report.n_chunks})"
+              for n in report.out_of_range]
+    return lines
+
+
+def repair_message(question: str, excerpts: str, draft: str, problems: list[str]) -> str:
+    """R42 user message; ``excerpts`` is the synthesizer's "Document chunks" block as sent."""
+    return f"Question:\n{question}\n\nExcerpts:\n{excerpts}\n\nDraft:\n{draft}\n\nProblems:\n" + "\n".join(problems)

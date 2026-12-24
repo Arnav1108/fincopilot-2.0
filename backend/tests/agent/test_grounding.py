@@ -212,3 +212,47 @@ def test_report_holds_no_chunk_text():
     report = _report("Revenue was $10.0 billion [1] and margin 99% [1].", "SECRET segment text 10.0 billion.")
     assert "SECRET" not in str(dataclasses.asdict(report))
     assert list(dataclasses.asdict(report)["ungrounded"]) == [{"raw": "99%", "sentence_index": 0}]
+
+
+# ── annotate_inline (Q3) and the repair text (R42) ────────────────────────────
+
+def test_annotate_marks_each_ungrounded_figure_once_in_its_own_unit():
+    answer = "Revenue was $10.0 billion [1]. Capex was $9.1 billion [1]. Capex again: $9.1 billion [2]."
+    report = _report(answer, "Revenue 10.0 billion.", "Capex 9.1 billion.")
+    assert _bad(report) == ["$9.1 billion"]
+    assert g.annotate_inline(answer, report) == (
+        "Revenue was $10.0 billion [1]. Capex was $9.1 billion (unverified) [1]. Capex again: $9.1 billion [2].")
+
+
+def test_annotate_keeps_markdown_and_list_indices():
+    answer = "1. **Capex** was **$9.1** billion [1].\n2. Margin was 99% [1]."
+    report = _report(answer, "Revenue 10.0 billion.")
+    assert g.annotate_inline(answer, report) == (
+        "1. **Capex** was **$9.1** billion (unverified) [1].\n2. Margin was 99% (unverified) [1].")
+
+
+def test_annotate_leaves_uncited_claims_and_a_passing_answer_alone():
+    answer = "Revenue was $10.0 billion. The filing disclosed leases."
+    report = _report(answer, "Revenue 10.0 billion.")
+    assert report.uncited == (0, 1) and g.annotate_inline(answer, report) == answer
+
+
+def test_repair_problem_lines():
+    answer = "Capex was $9.1 billion [1]. The filing disclosed leases. Margin rose [12]."
+    report = _report(answer, "Revenue 10.0 billion.", "Other.")
+    assert g.repair_problems(answer, report) == [
+        '- the figure "$9.1 billion" in "Capex was $9.1 billion [1]." is not in the cited excerpt(s) [1]',
+        '- "The filing disclosed leases." states a figure and has no citation',
+        "- the marker [12] does not exist (excerpts are numbered 1 to 2)",
+    ]
+
+
+def test_repair_problem_cuts_the_sentence_at_160_characters():
+    answer = "Capex was $9.1 billion, " + "and more words " * 20 + "[1]."
+    (line,) = g.repair_problems(answer, _report(answer, "Revenue 10.0 billion."))
+    assert line.count('"') == 4 and len(line.split('"')[3]) == 160
+
+
+def test_repair_message():
+    assert g.repair_message("Q?", "[1] [Source: a]\ntext", "Draft.", ["- p1", "- p2"]) == (
+        "Question:\nQ?\n\nExcerpts:\n[1] [Source: a]\ntext\n\nDraft:\nDraft.\n\nProblems:\n- p1\n- p2")
