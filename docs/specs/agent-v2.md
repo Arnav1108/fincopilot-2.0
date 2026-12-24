@@ -261,6 +261,18 @@ No code changes the answer to or from an abstention except repair rule 5 of `_GR
 
 **R48. Per-example and summary fields.** Per example: `grounding` (R43), `retrieval_calls` (len of trace, or the count of ok retrieval tools). Summary (answerable): `classification_counts` by category, `uncited_claim_rate`, `ungrounded_figure_rate`, `out_of_range_rate`, `repair_rate`, `abstained_heuristic_rate` (diagnostic), `retrieval_calls_mean/max`, `filters_relaxed_count`, `understanding_failed_count`. These are recorded, not gated.
 
+*Formulas (amended 2026-12-24, as implemented in `run_answers.phase3_summary`; `phase3-exit.md` deviation 16).* Every summary field is over the answerable, non-errored examples. The grounding rates read only full reports (an observe or enforce `check_error` record is skipped); under `enforce` they count the draft.
+- `uncited_claim_rate` = Σ uncited claim sentences / Σ claim sentences;
+- `ungrounded_figure_rate` = Σ ungrounded figures / Σ figures checked (`numbers_checked`);
+- `out_of_range_rate` and `abstained_heuristic_rate` = the share of examples with a full report that have any out-of-range citation, or the abstention heuristic true;
+- `repair_rate` = the share of `enforce` examples whose draft failed the check, so a repair call was made (errored repairs included);
+- a rate or ratio over zero examples or a zero denominator is null;
+- `classification_counts` = examples per category and classification (`none` when absent);
+- `retrieval_calls_mean/max` over the examples that have `retrieval_calls`;
+- `filters_relaxed_count` = Σ of a per-example `filters_relaxed_calls` (trace entries with `filters_relaxed`);
+- `understanding_failed_count` = Σ of a per-example `understanding_failed`. The harness counts that at the rewriter call (`watch_understanding`), because the trace cannot tell a failure from a reply without keyword queries;
+- `latency_ms_p50` and `latency_ms_p95` are also recorded (nearest rank).
+
 **R49. `--rewrite-cache PATH`** on `run_answers` (eval only). `query_understanding` has a module-level hook `_cache` (default `None`, as `retrieval._embed_query` is an injection point). With the flag, the harness installs a dict-like cache loaded from PATH, keyed by `sha256(question \x1f search_text \x1f tickers \x1f prompt_sha \x1f REWRITER_MODEL \x1f effort \x1f hyde)`. A hit skips the LLM call; a miss calls and, after the run, writes PATH. This makes an ablation reproducible (the rewrite is the same text across arms and reruns) and gives the embedding cache of `run_retrieval --embed-cache` something to hit (F-P3-18). The PATH's SHA-256 is recorded in the config. Production never sets the hook.
 
 **R50.** `judge_external export` and the rubric are unchanged (D-P3-9). The judged chunk list comes from `synth_chunks`, which follows `SYNTH_CHUNK_CAP` (R28), and from `final_output`, which is the enforced text under `enforce`.
@@ -539,7 +551,7 @@ All LLM calls use the existing mock pattern (`_mock_openai_client`, `patch("app.
 
 ### Query understanding (R7–R12)
 - **T7.** Exact kwargs of the rewriter call: `set(kwargs) == {"model","reasoning_effort","max_completion_tokens","messages","response_format"}`, `response_format == {"type": "json_object"}`, `FORBIDDEN_KWARGS` empty intersection, the user message equals the R8 template for a fixture (with and without documents, with HyDE yes and no).
-- **T8.** Validation table: ticker not in the list becomes null; ticker case folded; `fiscal_year` 1850 and "2025" (string) rejected, 2025 kept; `form_type` "annual" rejected, "10-K" kept; 5 entities cut to 4; `keyword_query` over 200 characters cut at a word; hyde with a digit rejected; non-object JSON, list JSON, empty string, `null`, invalid JSON, an exception and a timeout each give the empty result and one `query_understanding_failed` WARNING, with no query text in the log record.
+- **T8.** Validation table: ticker not in the list becomes null; ticker case folded; `fiscal_year` 1850 and "2025" (string) rejected, 2025 kept; `form_type` "annual" mapped to 10-K (an alias of `normalise_doc_type`, R9.3), "annual report" and "transcript" null, "10-K" kept (amended 2026-12-24; `phase3-exit.md` deviation 4); 5 entities cut to 4; `keyword_query` over 200 characters cut at a word; hyde with a digit rejected; non-object JSON, list JSON, empty string, `null`, invalid JSON, an exception and a timeout each give the empty result and one `query_understanding_failed` WARNING, with no query text in the log record.
 - **T9.** Cache hook: with a dict installed, a hit makes zero LLM calls; a miss calls once and stores; the key changes with the prompt SHA, the model, the effort, the tickers and the HyDE flag.
 - **T10.** Prompt hygiene (R6c): no ≥30-character substring of any `v1.jsonl` question and none of the corpus names or tickers appears in the rewriter, planner v2, selector v2, RAG v2 or repair prompts.
 
