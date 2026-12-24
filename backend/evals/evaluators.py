@@ -105,15 +105,18 @@ def build_judge_context(reranked_chunks: Sequence[Mapping[str, Any]]) -> str:
 # ── Router keyword override (spec req 64) ──────────────────────────────────
 
 def router_override_predicate(query: str) -> bool:
-    """Verbatim copy of the keyword override in ``router.py:107-110``.
+    """Copy of the keyword override in ``router.py`` (whole words, agent v2 plan A6).
 
     True when ``router_node`` classifies ``query`` as ``complex`` without calling
     the LLM. ``tests/evals/test_run_answers.py`` fails if this copy diverges.
     """
-    query_lower = query.lower()
-    fetch_keywords = {"fetch", "get", "download", "retrieve", "pull"}
-    doc_keywords = {"10-k", "10k", "annual report", "earnings transcript", "sec", "edgar", "filing"}
-    return any(f in query_lower for f in fetch_keywords) and any(d in query_lower for d in doc_keywords)
+    return bool(_OVERRIDE_FETCH_RE.search(query) and _OVERRIDE_DOCS_RE.search(query))
+
+
+_OVERRIDE_FETCH_RE = re.compile(
+    r"\b(fetch(es|ed|ing)?|get(s|ting)?|download(s|ed|ing)?|retriev(e|es|ed|ing)|pull(s|ed|ing)?)\b", re.IGNORECASE
+)
+_OVERRIDE_DOCS_RE = re.compile(r"\b(10-?ks?|annual reports?|earnings transcripts?|sec|edgar|filings?)\b", re.IGNORECASE)
 
 
 # ── LLM judges (spec reqs 66-68) ───────────────────────────────────────────

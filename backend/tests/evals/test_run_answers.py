@@ -54,11 +54,16 @@ CRAFTED_QUERIES = [
     "Explain the togetherness of segments in the 10-Q",
     "Was there a pullback in capex per the annual report?",
     "How much did Exxon spend on research?",
+    # Agent v2 P3-8 (plan A6): whole words; the first two no longer trigger, the last two do.
+    "What was the budget target for the second quarter?",
+    "sector security filing",
+    "fetching the filings",
+    "Download the 10-Ks",
 ]
 
 
 def test_crafted_queries_cover_both_outcomes():
-    assert len(CRAFTED_QUERIES) == 20
+    assert len(CRAFTED_QUERIES) == 24
     outcomes = {router_override_predicate(q) for q in CRAFTED_QUERIES}
     assert outcomes == {True, False}
     assert any(w in q.lower() for q in CRAFTED_QUERIES for w in ("target", "budget"))
