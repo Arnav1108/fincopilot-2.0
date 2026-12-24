@@ -222,14 +222,34 @@ def _observe_grounding(answer: str, chunks: list, question: str, logger: Any) ->
     return record
 
 
-async def _enforce_grounding(draft: str, chunks: list, question: str, logger: Any) -> tuple[str, dict]:
-    """R41 steps 2-5 (Q3): the text to emit and store, and the grounding record.
+async def _repair(question: str, excerpts: str, draft: str, problems: list[str]) -> str:
+    """R42: one non-streamed call, chat_params("synthesizer") plus messages only."""
+    response = await openai_client.chat.completions.create(
+        **chat_params("synthesizer"),
+        messages=[
+            {"role": "system", "content": grounding._GROUNDING_REPAIR_PROMPT},
+            {"role": "user", "content": grounding.repair_message(question, excerpts, draft, problems)},
+        ],
+    )
+    text = (response.choices[0].message.content or "").strip()
+    if not text:
+        raise ValueError("empty repair")
+    return text
 
-    A passing draft is kept as it is. A failing one has its unverified figures annotated
-    inline. A checker exception keeps the draft unchanged (logged, recorded).
+
+async def _enforce_grounding(draft: str, chunks: list, question: str, excerpts: str,
+                             logger: Any) -> tuple[str, dict]:
+    """R41 steps 2-5 (Q3, Q12): the text to emit and store, and the grounding record.
+
+    A passing draft is kept. A failing one gets one repair call, checked again; the
+    repaired text is kept if it passes. Otherwise the last text (the repair, or the draft
+    when the repair errored) has its unverified figures annotated inline. A checker
+    exception keeps the text it was checking (logged, recorded). The record's counts
+    are the draft's; ``ok`` is the final text's.
     """
+    cap = settings.SYNTH_CHUNK_CAP
     try:
-        report = grounding.check_answer(draft, chunks, question=question, cap=settings.SYNTH_CHUNK_CAP)
+        report = grounding.check_answer(draft, chunks, question=question, cap=cap)
     except Exception as exc:  # noqa: BLE001 - a checker bug must not lose the answer
         logger.warning("grounding_check_failed", mode="enforce", error_type=type(exc).__name__)
         return draft, {"mode": "enforce", "check_error": type(exc).__name__}
@@ -237,9 +257,29 @@ async def _enforce_grounding(draft: str, chunks: list, question: str, logger: An
     _log_grounding(logger, record)
     if report.ok:
         return draft, record
-    text = grounding.annotate_inline(draft, report, question=question)
-    record["annotated"] = text != draft
-    return text, record
+
+    text, last = draft, report
+    try:
+        repaired = await _repair(question, excerpts, draft, grounding.repair_problems(draft, report, question=question))
+    except Exception as exc:  # noqa: BLE001 - one attempt only (Q12); fall back to the draft
+        record["repair_error"] = type(exc).__name__
+        logger.warning("grounding_repair", ok_after=None, error_type=type(exc).__name__)
+    else:
+        record["repaired"] = True
+        try:
+            last = grounding.check_answer(repaired, chunks, question=question, cap=cap)
+        except Exception as exc:  # noqa: BLE001 - keep the repair, unannotated
+            logger.warning("grounding_check_failed", mode="enforce", error_type=type(exc).__name__)
+            record["ok"] = False
+            return repaired, record
+        text = repaired
+        logger.info("grounding_repair", ok_after=last.ok, error_type=None)
+    record["ok"] = last.ok
+    if last.ok:
+        return text, record
+    annotated = grounding.annotate_inline(text, last, question=question)
+    record["annotated"] = annotated != text
+    return annotated, record
 
 
 async def synthesizer_node(state: AgentState) -> dict:
@@ -345,7 +385,7 @@ async def synthesizer_node(state: AgentState) -> dict:
         grounding_record: dict | None = None
         if enforce:
             final_output, grounding_record = await _enforce_grounding(
-                final_output, reranked_chunks, state["query"], logger)
+                final_output, reranked_chunks, state["query"], "\n\n".join(chunk_lines), logger)
             if final_output:
                 emit_event({"type": "token", "token": final_output})  # exactly what is stored (R41.5)
 

@@ -305,3 +305,54 @@ async def test_t23_checker_exception_keeps_the_draft(monkeypatch):
     result, events, _ = await _run(_state(reranked_chunks=_chunks(2)), _client(tokens=GOOD))
     assert result["final_output"] == _token_text(events) == "".join(GOOD)
     assert result["grounding"] == {"mode": "enforce", "check_error": "ValueError"}
+
+
+# ── T23: the one repair call (R42, Q12) ──────────────────────────────────────
+
+BAD = GOOD + [" Margin was 99% [1]."]
+
+
+async def test_t23_failure_makes_exactly_one_repair_call_with_the_r42_message():
+    from app.agent import grounding
+
+    state = _state(reranked_chunks=_chunks(3))
+    client = _client(tokens=BAD, replies=["Segment 1 operating income was 101,000 [2]."])
+    result, events, _ = await _run_enforce(state, client)
+    calls = client.chat.completions.create.await_args_list
+    assert len(calls) == 2 and not calls[1].kwargs.get("stream")
+    kwargs = calls[1].kwargs
+    assert set(kwargs) == {"model", "reasoning_effort", "messages"} and not FORBIDDEN_KWARGS & set(kwargs)
+    assert kwargs["messages"][0] == {"role": "system", "content": grounding._GROUNDING_REPAIR_PROMPT}
+    draft = "".join(BAD)
+    excerpts = _user_message(client, 0).split("Document chunks:\n", 1)[1]
+    report = grounding.check_answer(draft, state["reranked_chunks"], question=state["query"], cap=10)
+    problems = grounding.repair_problems(draft, report, question=state["query"])
+    assert problems == ['- the figure "99%" in "Margin was 99% [1]." is not in the cited excerpt(s) [1]']
+    assert kwargs["messages"][1] == {"role": "user",
+                                     "content": grounding.repair_message(state["query"], excerpts, draft, problems)}
+    # repaired-ok: the repair text is emitted and stored, never the draft
+    assert result["final_output"] == _token_text(events) == "Segment 1 operating income was 101,000 [2]."
+    record = result["grounding"]
+    assert (record["draft_ok"], record["repaired"], record["ok"], record["annotated"], record["repair_error"]) == (
+        False, True, True, False, None)
+
+
+async def test_t23_repair_still_failing_is_annotated():
+    result, events, _ = await _run_enforce(_state(reranked_chunks=_chunks(3)),
+                                           _client(tokens=BAD, replies=["Margin was 98% [1]."]))
+    assert result["final_output"] == _token_text(events) == "Margin was 98% (unverified) [1]."
+    record = result["grounding"]
+    assert (record["repaired"], record["ok"], record["annotated"]) == (True, False, True)
+
+
+@pytest.mark.parametrize(("reply", "error"), [(RuntimeError("api down"), "RuntimeError"), ("   ", "ValueError")])
+async def test_t23_repair_error_falls_back_to_the_annotated_draft(reply, error):
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        result, events, _ = await _run_enforce(_state(reranked_chunks=_chunks(3)), _client(tokens=BAD, replies=[reply]))
+    assert result["final_output"] == _token_text(events) == "".join(GOOD) + " Margin was 99% (unverified) [1]."
+    record = result["grounding"]
+    assert (record["repaired"], record["repair_error"], record["annotated"]) == (False, error, True)
+    assert [(e["ok_after"], e["error_type"]) for e in logs if e["event"] == "grounding_repair"] == [(None, error)]
+    assert "Margin" not in str([e for e in logs if e["event"].startswith("grounding_")])
