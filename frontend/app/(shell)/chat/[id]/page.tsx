@@ -13,7 +13,7 @@ import DocumentIngestionBanner from "@/components/chat/DocumentIngestionBanner"
 import ConfirmationBanner from "@/components/chat/ConfirmationBanner"
 import DocumentPanel from "@/components/chat/DocumentPanel"
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton"
-import { API_BASE, DEFAULT_MODEL } from "@/lib/api"
+import { API_BASE } from "@/lib/api"
 import { localId } from "@/lib/utils"
 import type { ChartData, ConfirmationRequired, IngestProgress, Source, ToolCall } from "@/lib/types"
 
@@ -134,7 +134,6 @@ export default function ConversationPage({ params }: { params: { id: string } })
         if (!authToken) throw new Error("Not authenticated.")
         const body = new FormData()
         body.append("message", `CONFIRM:${answer}:${token}`)
-        body.append("model", DEFAULT_MODEL)
         const res = await fetch(`${API_BASE}/api/v1/conversations/${id}/stream`, {
           method: "POST",
           headers: { Authorization: `Bearer ${authToken}` },

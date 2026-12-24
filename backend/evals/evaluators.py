@@ -2,7 +2,9 @@
 
 Only pure helpers live at module level here; ``app.*`` imports happen inside the
 functions that need them, so importing this module never runs ahead of
-``bootstrap()`` (spec req 3).
+``bootstrap()`` (spec req 3). The one exception is ``app.services.figures`` (agent-v2
+spec R44): it imports nothing from ``app.*``, and ``app/__init__.py`` and
+``app/services/__init__.py`` are empty, so importing it runs no app code.
 """
 from __future__ import annotations
 
@@ -10,153 +12,25 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
-# ── Figure match (spec req 65) ─────────────────────────────────────────────
-
-SCALE_WORDS: dict[str, float] = {
-    "thousand": 1e3,
-    "k": 1e3,
-    "million": 1e6,
-    "mn": 1e6,
-    "m": 1e6,
-    "billion": 1e9,
-    "bn": 1e9,
-    "b": 1e9,
-    "trillion": 1e12,
-}
-# Implicit scales each unit also tries for numbers written without a scale word
-# ("count" extends spec req 65, so "1,653" in a thousands-of-barrels table matches 1,653,000).
-IMPLICIT_SCALES: dict[str, tuple[float, ...]] = {
-    "usd": (1e3, 1e6, 1e9),
-    "shares": (1e3, 1e6, 1e9),
-    "count": (1e3, 1e6),
-}
-# Integers in this range look like years and never get an implicit scale.
-YEAR_RANGE = (1900, 2100)
-# Plan amendment A25: implicit scales need this many significant digits, or a "$".
-IMPLICIT_SCALE_MIN_SIG_DIGITS = 3
-RELATIVE_TOLERANCE = 0.005
-
-_SCALE_ALT = "|".join(sorted(SCALE_WORDS, key=len, reverse=True))
-_NUMBER_RE = re.compile(
-    r"(?P<open>\(\s*)?"
-    r"(?:(?<!\w)(?P<minus>[-−])\s*)?"
-    r"(?P<dollar>\$\s*)?"
-    r"(?<![\w.])(?P<digits>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?![\d])"
-    r"(?P<close1>\s*\))?"
-    r"(?P<pct>\s*%)?"
-    rf"(?:\s*(?P<scale>{_SCALE_ALT})\b)?"
-    r"(?:\s*(?P<pctword>percent)\b)?"
-    r"(?P<close2>\s*\))?"
-    # A25/A20: a parenthetical unit right after the number, "(millions of ...)" or
-    # "(in thousands)", is a scale word too. Full words only, never (k)/(m)/(b).
-    r"(?:\s*\(\s*(?:in\s+)?(?P<pscale>thousand|million|billion|trillion)s?\b)?",
-    re.IGNORECASE,
+# The number helpers moved to app/services/figures.py (agent-v2 spec R44); every name
+# is re-exported so evaluators.extract_numbers etc. keep working.
+from app.services.figures import (  # noqa: F401
+    IMPLICIT_SCALE_MIN_SIG_DIGITS,
+    IMPLICIT_SCALES,
+    RELATIVE_TOLERANCE,
+    SCALE_WORDS,
+    YEAR_RANGE,
+    _NUMBER_RE,
+    ExtractedNumber,
+    _implicit_scale_eligible,
+    _is_year_like,
+    extract_numbers,
+    number_matches,
 )
 
-
-@dataclass(frozen=True)
-class ExtractedNumber:
-    """One number found in an answer.
-
-    ``value`` includes the sign and the scale word's multiplier. ``base`` is the
-    unsigned number as written, ``decimals`` the count of digits shown after the
-    point, and ``scale`` the scale word's multiplier (1 when there is none).
-    ``sig_digits`` counts the digits from the first non-zero one on, separators and
-    the point ignored ("1,653" has 4, "4.7" has 2, "4,000" has 4); ``dollar`` is a
-    leading ``$``.
-    """
-
-    value: float
-    base: float
-    decimals: int
-    scale: float
-    has_scale_word: bool
-    percent: bool
-    raw: str
-    sig_digits: int = 0
-    dollar: bool = False
-
-
-def extract_numbers(text: str) -> list[ExtractedNumber]:
-    """Numbers in ``text`` with optional ``$``, thousands separators and decimals.
-
-    A trailing ``%`` or the word "percent" marks a percentage. A number wrapped in
-    parentheses (the closing one before or after the scale word), or with a leading
-    minus sign, is negative. A following scale word
-    (thousand/k, million/mn/m, billion/bn/b, trillion; any case) multiplies it, and
-    so does a parenthetical unit that opens with a full scale word, singular or
-    plural ("4.7 (millions of barrels daily)", "391,035 (in millions)"; plan A25/A20).
-    """
-    numbers: list[ExtractedNumber] = []
-    for m in _NUMBER_RE.finditer(text or ""):
-        digits = m.group("digits")
-        base = float(digits.replace(",", ""))
-        decimals = len(digits.split(".", 1)[1]) if "." in digits else 0
-        percent = bool(m.group("pct") or m.group("pctword"))
-        # A percentage is never scaled by a parenthetical unit ("4% (millions of users)").
-        scale_word = m.group("scale") or (None if percent else m.group("pscale"))
-        scale = SCALE_WORDS[scale_word.lower()] if scale_word else 1.0
-        closed = m.group("close1") or m.group("close2")
-        negative = bool(m.group("minus")) or bool(m.group("open") and closed)
-        value = (-base if negative else base) * scale
-        numbers.append(
-            ExtractedNumber(
-                value=value,
-                base=base,
-                decimals=decimals,
-                scale=scale,
-                has_scale_word=bool(scale_word),
-                percent=percent,
-                raw=m.group(0).strip(),
-                sig_digits=len(digits.replace(",", "").replace(".", "").lstrip("0")),
-                dollar=bool(m.group("dollar")),
-            )
-        )
-    return numbers
-
-
-def _is_year_like(num: ExtractedNumber) -> bool:
-    return num.decimals == 0 and YEAR_RANGE[0] <= num.base <= YEAR_RANGE[1]
-
-
-def _implicit_scale_eligible(num: ExtractedNumber) -> bool:
-    """Plan amendment A25: implicit scales apply only to a number without a scale
-    word or ``%``, not year-like, and with >= 3 significant digits or a ``$``.
-
-    A low-precision bare number ("4") would otherwise match any figure of 4 thousand
-    or 4 million within tolerance."""
-    return (
-        not num.has_scale_word
-        and not num.percent
-        and not _is_year_like(num)
-        and (num.sig_digits >= IMPLICIT_SCALE_MIN_SIG_DIGITS or num.dollar)
-    )
-
-
-def number_matches(value: float, unit: str, num: ExtractedNumber) -> bool:
-    """Whether extracted ``num`` matches a key figure ``value`` of ``unit`` (spec req 65).
-
-    Match when ``|x - v| <= max(0.005*|v|, 0.5 * 10**-d * s)``, with ``d`` the
-    decimals shown in ``x`` and ``s`` its scale multiplier. ``pct`` figures match
-    only percentages. When ``x`` is eligible (``_implicit_scale_eligible``, plan
-    amendment A25), ``usd`` and ``shares`` figures also try ``x`` times 1e3, 1e6 and
-    1e9, and ``count`` figures ``x`` times 1e3 and 1e6 (``IMPLICIT_SCALES``). Any
-    other number matches only at its stated scale.
-    """
-    if unit == "pct" and not num.percent:
-        return False
-    candidates = [(num.value, num.scale)]
-    if _implicit_scale_eligible(num):
-        candidates.extend((num.value * s, s) for s in IMPLICIT_SCALES.get(unit, ()))
-    for x, scale in candidates:
-        tolerance = max(RELATIVE_TOLERANCE * abs(value), 0.5 * 10 ** (-num.decimals) * scale)
-        if abs(x - value) <= tolerance:
-            return True
-    return False
-
+# ── Figure match (spec req 65) ─────────────────────────────────────────────
 
 def match_figures(final_output: str, key_figures: Sequence[Mapping[str, Any]]) -> list[bool]:
     """One bool per key figure: does any number in ``final_output`` match it?"""
@@ -187,8 +61,18 @@ def figure_match(
 
 # ── Citations (spec reqs 63, 66) ───────────────────────────────────────────
 
-# The synthesizer numbers only the first 10 reranked chunks (synthesizer.py:224).
+# The synthesizer numbers only the first SYNTH_CHUNK_CAP reranked chunks (agent-v2 R28).
+# SYNTH_CHUNK_LIMIT is that setting's default; synth_chunk_limit() reads the live value.
 SYNTH_CHUNK_LIMIT = 10
+
+
+def synth_chunk_limit() -> int:
+    """``settings.SYNTH_CHUNK_CAP`` at call time (lazy import: no app.config before bootstrap)."""
+    from app.config import settings
+
+    return settings.SYNTH_CHUNK_CAP
+
+
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 
 
@@ -205,15 +89,15 @@ def citations_out_of_range(citations: Sequence[int], n_synth_chunks: int) -> int
 def build_judge_context(reranked_chunks: Sequence[Mapping[str, Any]]) -> str:
     """The numbered chunk list exactly as the synthesizer formats it (spec req 66).
 
-    ``[i] [Source: {label}] {content}`` for ``reranked_chunks[:10]``, joined by a blank
-    line, with ``label`` from ``app.agent.synthesizer._doc_label``. It holds no
+    ``[i] [Source: {label}] {content}`` for ``reranked_chunks[:SYNTH_CHUNK_CAP]``, joined by
+    a blank line, with ``label`` from ``app.agent.synthesizer._doc_label``. It holds no
     tool-results JSON, conversation context or system prompt.
     """
     from app.agent.synthesizer import _doc_label
 
     lines = [
         f"[{i}] [Source: {_doc_label(chunk.get('metadata'))}] {chunk['content']}"
-        for i, chunk in enumerate(reranked_chunks[:SYNTH_CHUNK_LIMIT], start=1)
+        for i, chunk in enumerate(reranked_chunks[:synth_chunk_limit()], start=1)
     ]
     return "\n\n".join(lines)
 
@@ -221,15 +105,18 @@ def build_judge_context(reranked_chunks: Sequence[Mapping[str, Any]]) -> str:
 # ── Router keyword override (spec req 64) ──────────────────────────────────
 
 def router_override_predicate(query: str) -> bool:
-    """Verbatim copy of the keyword override in ``router.py:107-110``.
+    """Copy of the keyword override in ``router.py`` (whole words, agent v2 plan A6).
 
     True when ``router_node`` classifies ``query`` as ``complex`` without calling
     the LLM. ``tests/evals/test_run_answers.py`` fails if this copy diverges.
     """
-    query_lower = query.lower()
-    fetch_keywords = {"fetch", "get", "download", "retrieve", "pull"}
-    doc_keywords = {"10-k", "10k", "annual report", "earnings transcript", "sec", "edgar", "filing"}
-    return any(f in query_lower for f in fetch_keywords) and any(d in query_lower for d in doc_keywords)
+    return bool(_OVERRIDE_FETCH_RE.search(query) and _OVERRIDE_DOCS_RE.search(query))
+
+
+_OVERRIDE_FETCH_RE = re.compile(
+    r"\b(fetch(es|ed|ing)?|get(s|ting)?|download(s|ed|ing)?|retriev(e|es|ed|ing)|pull(s|ed|ing)?)\b", re.IGNORECASE
+)
+_OVERRIDE_DOCS_RE = re.compile(r"\b(10-?ks?|annual reports?|earnings transcripts?|sec|edgar|filings?)\b", re.IGNORECASE)
 
 
 # ── LLM judges (spec reqs 66-68) ───────────────────────────────────────────
@@ -388,7 +275,7 @@ def retrieval_outcome(
     ``routed_away`` when no ``document_retrieval`` call succeeded (plan step or finder
     follow-up); ``retrieval_empty`` when retrieval ran but left no reranked chunks;
     ``retrieval_miss`` when an evidence item has no relevant chunk (spec req 34) among
-    ``reranked_chunks[:10]``; otherwise ``retrieval_hit``.
+    ``reranked_chunks[:SYNTH_CHUNK_CAP]``; otherwise ``retrieval_hit``.
     """
     from evals.metrics import is_relevant
 
@@ -396,7 +283,7 @@ def retrieval_outcome(
         return "routed_away"
     if not reranked_chunks:
         return "retrieval_empty"
-    window = [chunk.get("content") or "" for chunk in reranked_chunks[:SYNTH_CHUNK_LIMIT]]
+    window = [chunk.get("content") or "" for chunk in reranked_chunks[:synth_chunk_limit()]]
     for item in evidence:
         if not any(is_relevant(text, item["answer_quote"]) for text in window):
             return "retrieval_miss"

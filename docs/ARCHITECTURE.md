@@ -192,6 +192,7 @@ sequenceDiagram
 | `confirmation_required` | `document_finder` (HIL) | `{token, ticker, filing_type, period, description}` |
 | `confirmed` | `_handle_confirmation` | `{token, answer}` |
 | `token` | synthesizer (streamed) | `{token}` |
+| `status` | synthesizer, `GROUNDING_CHECKS=enforce` only | `{stage:"checking_sources", message:"Checking sources"}`, once, when buffering starts |
 | `chart_data` | `_stream_events` Phase 6 | the chart payload |
 | `error` | various | `{message}` / `{code, message, ...}` |
 | `done` | `_stream_events` | `{message_id, conversation_id}` |
@@ -341,6 +342,70 @@ UUIDs are stringified, datetimes ISO-formatted before entering state).
   A second OpenAI call (`_extract_chart_data`, `json_object`) decides if the tool
   data is chartable (`line`/`bar`/`pie`) and returns a series spec, else `null`.
 - **Writes:** `final_output`, `chart_data` (or `error` + `chart_data=None`).
+
+### Agent v2 flags (Phase 3, `docs/specs/agent-v2.md`)
+Every flag below defaults to the Phase 2 behaviour. With all of them at their
+defaults the graph makes exactly the calls it made before Phase 3: no rewriter
+call, no `retrieval_trace` and no `grounding` key. The parity fixture
+`tests/agent/fixtures/agent_v1_parity.json` pins this. One change is not flagged:
+the router's keyword override now matches whole words only (`target` no longer
+matches `get`).
+
+**Rewriter step (`query_understanding.py`).** When `QUERY_REWRITE` is not `off` or
+`QUERY_ENTITY_SPLIT=on`, the executor makes one `REWRITER_MODEL` call per retrieval
+step (effort `REWRITER_REASONING_EFFORT`, deadline `QUERY_UNDERSTAND_TIMEOUT_S`). The
+call returns keyword queries and, per company, a ticker (kept only if it is one of
+the available documents' tickers), a form type and a range-checked fiscal year. A timeout, an error or a bad reply gives
+an empty result, and the step runs as with the flags off. The query is never logged.
+
+**Retrieval plan (`retrieval_plan.py`, `executor.py`).**
+- `QUERY_REWRITE=keyword` retrieves with the first rewrite.
+- `multi` retrieves with the original plus up to `QUERY_REWRITE_MAX_VARIANTS`
+  rewrites, each `QUERY_VARIANT_DEPTH` deep, and fuses them by reciprocal rank fusion.
+- `QUERY_ENTITY_SPLIT=on` makes one target per company when a step names none and
+  the question names two or more.
+- `RETRIEVAL_MERGE=quota` gives each company group an equal share of
+  `SYNTH_CHUNK_CAP`; `concat` keeps the Phase 2 order.
+- The calls of one step run concurrently, up to `QUERY_MAX_CONCURRENCY`. One turn
+  makes at most `RETRIEVAL_CALLS_MAX` calls.
+- A target that returns nothing with rewriter-derived filters is retried once
+  without them (`filters_relaxed`).
+- `AGENT_TOP_K` fills `top_k` for a retrieval step that sets none.
+- When a flag is on, the executor returns `retrieval_trace`: one entry per call.
+  It is state only and never persisted.
+
+**Prompts.** `AGENT_PROMPTS=v2` selects the v2 planner and tool-selector prompts.
+Both advertise the retrieval filters. The planner sets `fiscal_year` only when the
+question says "fiscal" or "FY" with a year, and the selector keeps a single
+retrieval step for a company comparison.
+`SYNTH_PROMPT=v2` selects the v2 RAG prompt (answer first, exact
+figures, a citation on each claim, partial evidence). The tools and LLM-only
+prompts are unchanged.
+
+**Synthesizer inputs.**
+- `SYNTH_CHUNK_CAP` sets how many chunks are numbered for the model, and so for
+  the judge.
+- `SYNTH_RETRIEVAL_JSON=omit` drops the retrieval envelopes from "Tool Results".
+- `SYNTH_TOOL_JSON_MAX_CHARS` caps each envelope.
+- `SOURCES_MATCH_SYNTH=true` makes the `sources` event carry only the numbered
+  chunks.
+
+**Grounding (`grounding.py`, `GROUNDING_CHECKS`).** The check is offline: no model
+call. It splits the answer into units and checks each figure against the excerpts
+its `[N]` markers cite (rounding, scale, `%` and simple derived figures allowed).
+It also flags claim sentences without a marker and markers outside the numbered
+range.
+- `off` (default): no check.
+- `observe`: the answer streams as before and is checked afterwards. The report
+  goes to `state["grounding"]` and to a `grounding_checked` log event, counts only.
+  The answer never changes.
+- `enforce`: the answer is buffered, and the `status` event above is sent once.
+  - If the check passes, the answer is sent unchanged.
+  - If it fails, one non-streamed repair call (`chat_params("synthesizer")`)
+    rewrites the draft against the excerpts, and the result is checked again.
+  - If that check also fails, or the repair call errors, each unverified figure is
+    marked inline with ` (unverified)`.
+  - The final text goes out as one `token` event and is the text persisted.
 
 ### Post-graph finalization (`chat.py` `_stream_events`, Phases 3–6)
 Not a graph node, but where durable state is written:

@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextvars
+import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -24,15 +26,18 @@ import structlog
 
 from evals import evaluators
 from evals.common import (
+    CHUNKER_SETTINGS,
     DEFAULT_MANIFEST_PATH,
     EXIT_FAILURE,
     EXIT_OK,
+    PHASE3_SETTINGS,
     SMOKE_MANIFEST_PATH,
     bootstrap,
     check_rerank_config,
     config_snapshot,
     fail,
     load_manifest,
+    nearest_rank,
     redact_secrets,
     results_path,
     verify_manifest,
@@ -46,7 +51,8 @@ log = structlog.get_logger("evals.run_answers")
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 DEFAULT_CONCURRENCY = 2
-SCHEMA_VERSION = 2  # 2: config.judge (internal | external:pending | external:<label>; plan J-2)
+SCHEMA_VERSION = 3  # 2: config.judge (internal | external:pending | external:<label>; plan J-2);
+# 3: config records PHASE3_SETTINGS and CHUNKER_SETTINGS (agent v2 R46)
 FILTER_KEYS = ("ticker", "doc_type", "fiscal_year")
 
 # ── Tool stubs (spec reqs 62, 62a) ─────────────────────────────────────────
@@ -143,6 +149,86 @@ def count_stub_calls() -> Iterator[dict[str, int]]:
         yield counts
     finally:
         _stub_calls.reset(token)
+
+
+# Per-example count of failed rewriter results (agent v2 R48 understanding_failed_count),
+# kept per context like _stub_calls. The trace cannot tell a failure from a reply without a
+# keyword query, and R21 fixes its keys, so the harness counts at the call itself.
+_understanding_failed: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "eval_understanding_failed", default=None
+)
+
+
+@contextmanager
+def watch_understanding() -> Iterator[None]:
+    """Wrap ``query_understanding.understand`` for the run; the result is returned unchanged.
+
+    The executor calls it through the module attribute, so the wrapper sees every call.
+    """
+    from app.agent import query_understanding
+
+    original = query_understanding.understand
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        result = await original(*args, **kwargs)
+        box = _understanding_failed.get()
+        if box is not None and result.failed:
+            box["failed"] += 1
+        return result
+
+    query_understanding.understand = counted
+    try:
+        yield
+    finally:
+        query_understanding.understand = original
+
+
+# ── --rewrite-cache (agent v2 R49) ─────────────────────────────────────────
+
+def _file_sha256(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def load_rewrite_cache(path: Path) -> dict[str, str]:
+    """``{cache_key: raw reply}`` from PATH, or ``{}`` for a new file. A corrupt file exits 2."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        fail(f"rewrite cache {path} is corrupt: {type(exc).__name__}; delete it or pass another path")
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        fail(f"rewrite cache {path} is corrupt: bad entries; delete it or pass another path")
+    return data
+
+
+@contextmanager
+def rewrite_cache_mode(path: Path | None) -> Iterator[dict[str, Any] | None]:
+    """Install ``query_understanding._cache`` from PATH for the run and write PATH afterwards.
+
+    Yields the ``config.rewrite_cache`` record (None without the flag). The file is written
+    with sorted keys, also when the run raises, so the same entries give the same
+    ``sha256``; ``sha256_loaded`` is the file as it was read (None for a new file).
+    """
+    if path is None:
+        yield None
+        return
+    from app.agent import query_understanding
+
+    entries = load_rewrite_cache(path)
+    record: dict[str, Any] = {"path": path.as_posix(), "sha256_loaded": _file_sha256(path),
+                              "entries_loaded": len(entries), "sha256": None, "entries": None}
+    saved = query_understanding._cache
+    query_understanding._cache = entries
+    try:
+        yield record
+    finally:
+        query_understanding._cache = saved
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(entries, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        record.update(sha256=_file_sha256(path), entries=len(entries))
 
 
 # ── Headless initial state (spec req 60) ───────────────────────────────────
@@ -242,8 +328,22 @@ def load_golden(path: str | Path) -> list[dict[str, Any]]:
 
 # ── Per-example record (spec req 63) ───────────────────────────────────────
 
-def retrieval_queries(plan: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """One ``{query, doc_ids, filters}`` per ``document_retrieval`` plan step, in plan order."""
+def retrieval_queries(
+    plan: list[dict[str, Any]] | None, trace: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """One ``{query, doc_ids, filters}`` per ``document_retrieval`` plan step, in plan order.
+
+    With the executor's ``retrieval_trace`` (agent v2 R47), one ``{query, doc_ids, filters,
+    variant_kind, target}`` per executed call instead, failed and relaxed calls included.
+    """
+    if trace is not None:
+        return [{
+            "query": call.get("query"),
+            "doc_ids": [str(d) for d in call.get("doc_ids") or []] or None,
+            "filters": {key: (call.get("filters") or {}).get(key) for key in FILTER_KEYS},
+            "variant_kind": call.get("variant_kind"),
+            "target": call.get("target"),
+        } for call in trace]
     queries = []
     for step in plan or []:
         if step.get("tool_name") != "document_retrieval":
@@ -291,7 +391,7 @@ def network_tool_errors(tool_results: dict[str, Any] | None) -> list[str]:
 def synth_chunks(reranked_chunks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """``[{n, chunk_id, document_id, score}]`` for the chunks the synthesizer numbered."""
     out = []
-    for n, chunk in enumerate((reranked_chunks or [])[: evaluators.SYNTH_CHUNK_LIMIT], start=1):
+    for n, chunk in enumerate((reranked_chunks or [])[: evaluators.synth_chunk_limit()], start=1):
         meta = chunk.get("metadata") or {}
         out.append({"n": n, "chunk_id": meta.get("chunk_id"), "document_id": meta.get("document_id"),
                     "score": chunk.get("score")})
@@ -331,6 +431,8 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
     started = time.perf_counter()
     final: dict[str, Any] = {}
     error: str | None = None
+    understanding = {"failed": 0}
+    token = _understanding_failed.set(understanding)
     with count_stub_calls() as counts:
         try:
             final = dict(await ctx.graph.ainvoke(state, config=RunnableConfig(run_id=uuid.uuid4())) or {})
@@ -338,12 +440,15 @@ async def run_agent(question: dict[str, Any], ctx: RunContext) -> tuple[dict[str
                 error = _error_text(final["error"])
         except Exception as exc:  # noqa: BLE001 - recorded per example (spec edge case)
             error = _error_text(f"{type(exc).__name__}: {exc}")
+        finally:
+            _understanding_failed.reset(token)
     latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
-    return build_record(question, final, counts, error, latency_ms), final
+    return build_record(question, final, counts, error, latency_ms, understanding["failed"]), final
 
 
 def build_record(
-    question: dict[str, Any], final: dict[str, Any], counts: dict[str, int], error: str | None, latency_ms: float
+    question: dict[str, Any], final: dict[str, Any], counts: dict[str, int], error: str | None, latency_ms: float,
+    understanding_failed: int = 0,
 ) -> dict[str, Any]:
     """The example record of spec req 63, from a final state (empty when the graph raised).
 
@@ -355,7 +460,8 @@ def build_record(
     if error is None and network:
         error = _error_text("tool network error: " + "; ".join(network))
     plan = final.get("plan") or []
-    queries = retrieval_queries(plan)
+    trace = final.get("retrieval_trace")
+    queries = retrieval_queries(plan, trace)
     called = tools_called(final.get("tool_results"))
     reranked = final.get("reranked_chunks") or []
     chunks = synth_chunks(reranked)
@@ -385,6 +491,12 @@ def build_record(
         "citations_out_of_range": evaluators.citations_out_of_range(citations, len(chunks)),
         "error": error,
         "latency_ms": latency_ms,
+        # Agent v2 R48. retrieval_calls: the trace length, else the ok document_retrieval calls.
+        "grounding": final.get("grounding"),
+        "retrieval_calls": len(trace) if trace is not None else sum(
+            1 for c in called if c["tool_name"] == "document_retrieval" and c["status"] == "ok"),
+        "filters_relaxed_calls": sum(1 for call in trace or [] if call.get("filters_relaxed")),
+        "understanding_failed": understanding_failed,
     }
 
 
@@ -611,6 +723,46 @@ def summarise(examples: list[dict[str, Any]]) -> dict[str, Any]:
         "stubbed_tool_calls": dict(sorted(stub_calls.items())),
         "citations_out_of_range_total": sum(e["citations_out_of_range"] for e in examples),
         "judge_errors": sum(len(e["judge_errors"]) for e in examples),
+        **phase3_summary(answerable),
+    }
+
+
+def _ratio(num: int, den: int) -> float | None:
+    return num / den if den else None
+
+
+def phase3_summary(answerable: list[dict[str, Any]]) -> dict[str, Any]:
+    """Agent v2 R48 fields over the answerable, non-errored examples: recorded, not gated.
+
+    The grounding rates read only full reports (an observe or enforce ``check_error`` record
+    is skipped); under ``enforce`` the counts are the draft's. ``uncited_claim_rate`` is per
+    claim sentence and ``ungrounded_figure_rate`` per checked number; ``out_of_range_rate``
+    and ``abstained_heuristic_rate`` are per example; ``repair_rate`` is the share of enforce
+    examples whose draft failed, so a repair call was made (errored repairs included).
+    """
+    graded = [g for g in (e.get("grounding") for e in answerable) if g and "claim_sentences" in g]
+    enforced = [g for g in graded if g["mode"] == "enforce"]
+    by_category: dict[str, dict[str, int]] = {}
+    for e in answerable:
+        counts = by_category.setdefault(e["category"], {})
+        key = e.get("classification") or "none"
+        counts[key] = counts.get(key, 0) + 1
+    calls = [e["retrieval_calls"] for e in answerable if e.get("retrieval_calls") is not None]
+    latency = sorted(e["latency_ms"] for e in answerable if e.get("latency_ms") is not None)
+    return {
+        "classification_counts": {c: dict(sorted(v.items())) for c, v in sorted(by_category.items())},
+        "uncited_claim_rate": _ratio(sum(g["uncited"] for g in graded), sum(g["claim_sentences"] for g in graded)),
+        "ungrounded_figure_rate": _ratio(sum(g["ungrounded"]["count"] for g in graded),
+                                         sum(g["numbers_checked"] for g in graded)),
+        "out_of_range_rate": _rate([bool(g["out_of_range"]) for g in graded]),
+        "repair_rate": _rate([not g["draft_ok"] for g in enforced]),
+        "abstained_heuristic_rate": _rate([g["abstained_heuristic"] for g in graded]),
+        "retrieval_calls_mean": _mean(calls),
+        "retrieval_calls_max": max(calls) if calls else None,
+        "filters_relaxed_count": sum(e.get("filters_relaxed_calls", 0) for e in answerable),
+        "understanding_failed_count": sum(e.get("understanding_failed", 0) for e in answerable),
+        "latency_ms_p50": nearest_rank(latency, 50),
+        "latency_ms_p95": nearest_rank(latency, 95),
     }
 
 
@@ -777,7 +929,8 @@ async def _run(
         model=args.model, judge_model=args.judge_model, graph=graph, judge_client=judge_client, judge=args.judge,
     )
     run_id = str(uuid.uuid4())
-    with stub_tools(args.live_tools) as info:
+    with stub_tools(args.live_tools) as info, watch_understanding(), \
+            rewrite_cache_mode(getattr(args, "rewrite_cache", None)) as rewrite_cache:
         async with session_factory() as db:
             config = await config_snapshot(
                 db, runner="answers", cli_args={**vars(args), **info.cli_fields()},
@@ -785,6 +938,9 @@ async def _run(
             )
         config["judge_prompt_sha256"] = evaluators.judge_prompt_sha256()
         config["judge"] = "internal" if args.judge == "internal" else "external:pending"
+        # Schema 3 (agent v2 R46): the Phase 3 flags and the Phase 2 chunker settings, so arms can be told apart.
+        config.update({name: getattr(settings, name) for name in (*PHASE3_SETTINGS, *CHUNKER_SETTINGS)})
+        config["rewrite_cache"] = rewrite_cache  # agent v2 R49; sha256 filled in when the file is written
         if args.judge == "external":
             config["judge_model"] = None
         started = time.perf_counter()
@@ -855,6 +1011,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
     parser.add_argument("--limit", type=_positive_int, default=None,
                         help="first N questions only (debugging; output marked partial)")
+    parser.add_argument("--rewrite-cache", type=Path, default=None, metavar="PATH",
+                        help="rewriter replies keyed by query_understanding.cache_key: hits make no call, "
+                             "misses are written back after the run (agent v2 R49)")
     return parser
 
 

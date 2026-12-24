@@ -243,3 +243,57 @@ def test_unreadable_judge_output_or_bad_label_exits_2(tmp_path):
     with pytest.raises(SystemExit) as exc:
         _ingest(tmp_path, path, _recorded(out), label="bad label")
     assert exc.value.code == 2
+
+
+# ── Agent v2 T27: the export follows SYNTH_CHUNK_CAP; the rubric is unchanged ──
+
+RUBRIC_SHA256 = {  # rubrics/v1.json as of agent v2 (spec R50, D-P3-9)
+    "faithfulness": "9b98dcd87e7088e06cd1da6fd53fa27d3234bd38225e8fd312e79f427bb3b034",
+    "abstention": "2eb8f6de79bcbff0c1aab5ca0f37fd6d5044adead1541d95314672bdba5ddd78",
+}
+
+
+@pytest.fixture
+async def five_chunks(session_factory):
+    async with session_factory() as db:
+        user = User(clerk_user_id=f"test_{uuid.uuid4()}")
+        db.add(user)
+        await db.commit()
+        conv = Conversation(user_id=user.id, title="judge export cap")
+        db.add(conv)
+        await db.commit()
+        doc = Document(user_id=user.id, conversation_id=conv.id, filename=NAME, ticker="MSFT",
+                       doc_type=DocumentType.filing_10k, status=DocumentStatus.ready, chunk_count=5)
+        db.add(doc)
+        await db.commit()
+        rows = [DocumentChunk(document_id=doc.id, user_id=user.id, conversation_id=conv.id, chunk_index=i,
+                              content=f"Chunk text {i}.") for i in range(5)]
+        db.add_all(rows)
+        await db.commit()
+        yield {"ids": [str(r.id) for r in rows], "doc": str(doc.id)}
+        await db.execute(delete(User).where(User.id == user.id))
+        await db.commit()
+
+
+async def test_t27_export_from_a_cap_3_state_lists_3_chunks(session_factory, five_chunks, tmp_path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "SYNTH_CHUNK_CAP", 3)
+    reranked = [{"content": f"Chunk text {i}.", "score": 0.5,
+                 "metadata": {"chunk_id": c, "document_id": five_chunks["doc"]}}
+                for i, c in enumerate(five_chunks["ids"])]
+    synth = run_answers.synth_chunks(reranked)
+    assert [c["n"] for c in synth] == [1, 2, 3]
+    example = {"id": "q001", "category": "figure_text", "answerable": True, "question": "Question?",
+               "final_output": "Answer [1].", "rag_used": True, "error": None, "synth_chunks": synth}
+    path = tmp_path / "answers-20261224T000000Z-abc1234.json"
+    path.write_text(json.dumps({"kind": "answers", "schema_version": 3, "config": {"judge_model": None},
+                                "examples": [example]}), encoding="utf-8")
+    (line,) = [json.loads(x) for x in (await judge_external.export(path, session_factory=session_factory))
+               .read_text(encoding="utf-8").splitlines()]
+    assert line["chunks"] == "\n\n".join(f"[{n}] [Source: {NAME}] Chunk text {n - 1}." for n in (1, 2, 3))
+
+
+def test_t27_rubric_sha256_values_are_unchanged():
+    rubric = judge_external.load_rubric()
+    assert {n: e["sha256"] for n, e in rubric["rubrics"].items()} == RUBRIC_SHA256

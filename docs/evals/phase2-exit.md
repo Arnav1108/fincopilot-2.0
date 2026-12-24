@@ -6,6 +6,7 @@ chunker behind `CHUNKER`, whose default `v1` keeps Phase 1 ingestion. Each chunk
 place. Under D12, Phase 2 made no live OpenAI, EDGAR, Voyage or GitHub Models call and seeded
 nothing. Every quality, cost and latency number is a deferred measurement (below). Phase 1's
 exit record is `docs/evals/phase1-exit.md`; the final session below covers both phases.
+Phase 3 (agent v2) has its own exit record: `docs/evals/phase3-exit.md`.
 
 ## Code exit gate (G-END)
 
@@ -121,7 +122,15 @@ before each item. Prices and limits are unverified and are re-read at B. Items m
     from retrieval alone. Each run goes through `judge_external export`, the external judge
     (`rubrics/v1.json`) and `judge_external ingest --label <label>`. Then Phase 0's items:
     judging (step J), judge parity, replay, A25 re-score if deferred.
-14. [ ] *(optional)* ANS-3 answers on each arm; CH-9 `SYNTH_CHUNK_LABEL=header` vs `filename`.
+    13a. [ ] **CH-9 — chunk label (required; Phase 3 Q8).** `SYNTH_CHUNK_LABEL=header` vs
+    `filename`: `run_answers --judge external` on `gpt-6-luna`, one run per label on the v2
+    corpus (CH-1), at the M6 retrieval config, each through `judge_external export`, the
+    external judge and `ingest`. About $0.15–0.30 a run (estimate). The adopted label is the
+    one the Phase 3 arms use (`filename` if the adopted corpus is v1, whose chunks have no
+    header).
+14. [ ] *(optional)* ANS-3 answers on each arm.
+
+Phase 3 items follow in `phase3-exit.md`.
 
 **Change to the Phase 2 plan:** its checklist ran CH-2/CH-3 at "M11's flags". They now run at
 the M6 retrieval config, and M11 follows the comparison so it can choose `CHUNKER` with the

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import structlog
 
 from app.agent.state import AgentState
@@ -84,6 +86,13 @@ Category: ingest
 Respond with only one word: simple, complex, or ingest.\
 """
 
+# Keyword override (plan A6). evals/evaluators.router_override_predicate holds a copy;
+# tests/evals/test_run_answers.py fails if the two diverge.
+_OVERRIDE_FETCH_RE = re.compile(
+    r"\b(fetch(es|ed|ing)?|get(s|ting)?|download(s|ed|ing)?|retriev(e|es|ed|ing)|pull(s|ed|ing)?)\b", re.IGNORECASE
+)
+_OVERRIDE_DOCS_RE = re.compile(r"\b(10-?ks?|annual reports?|earnings transcripts?|sec|edgar|filings?)\b", re.IGNORECASE)
+
 
 async def router_node(state: AgentState) -> dict:
     logger = structlog.get_logger(__name__).bind(
@@ -103,11 +112,9 @@ async def router_node(state: AgentState) -> dict:
         if context_parts:
             user_message = "\n".join(context_parts) + f"\n\nCurrent query: {state['query']}"
 
-        # Keyword override: explicit fetch/ingest from web or SEC always = complex
-        query_lower = state["query"].lower()
-        fetch_keywords = {"fetch", "get", "download", "retrieve", "pull"}
-        doc_keywords = {"10-k", "10k", "annual report", "earnings transcript", "sec", "edgar", "filing"}
-        if any(f in query_lower for f in fetch_keywords) and any(d in query_lower for d in doc_keywords):
+        # Keyword override: explicit fetch/ingest from web or SEC always = complex.
+        # Whole words only (agent v2 Q6, plan A6): "target" and "second" no longer match.
+        if _OVERRIDE_FETCH_RE.search(state["query"]) and _OVERRIDE_DOCS_RE.search(state["query"]):
             logger.debug("router_keyword_override", classification="complex", query=state["query"])
             return {"classification": "complex"}
 

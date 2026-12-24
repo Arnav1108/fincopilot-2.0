@@ -235,19 +235,30 @@ RECORDED_SETTINGS = (
     "SUMMARY_MODEL",
     "MEMORY_EXTRACTION_MODEL",
     "TITLE_MODEL",
+    "REWRITER_MODEL",  # agent v2 R4 (plan P3-1)
     *(
         f"{step}_{name}"
         for name in ("REASONING_EFFORT", "TEMPERATURE")
         # Same order as app.config.STEPS (not imported here: bootstrap runs first).
-        for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE")
+        for step in ("ROUTER", "PLANNER", "TOOL_SELECTOR", "SYNTHESIZER", "JUDGE", "SUMMARY", "MEMORY_EXTRACTION", "TITLE", "REWRITER")
     ),
 )
 
-# Ingestion v2 settings (spec req 51; plan S7-4b). Recorded in retrieval snapshots only:
-# the answers snapshot, and so run_answers.SCHEMA_VERSION 2, are unchanged (plan "Schema versions").
+# Ingestion v2 settings (spec req 51; plan S7-4b). config_snapshot records them in retrieval
+# snapshots only; run_answers adds them to the answers config itself from schema 3 (agent v2 R46).
 CHUNKER_SETTINGS = (
     "CHUNKER", "RERANK_WITH_HEADER", "FISCAL_FILTER", "RERANK_DOC_MAX_TOKENS", "SYNTH_CHUNK_LABEL",
     "EMBEDDING_BATCH_MAX_TOKENS", "EMBEDDING_INPUT_MAX_TOKENS",
+)
+
+# Agent v2 settings that are not models (spec R46 as amended: no QUERY_HYDE, Q5; no
+# GROUNDING_ON_FAIL, Q3). Recorded, with CHUNKER_SETTINGS, in answers config from schema 3;
+# the rewriter's model, effort and temperature are in RECORDED_SETTINGS.
+PHASE3_SETTINGS = (
+    "QUERY_REWRITE", "QUERY_ENTITY_SPLIT", "QUERY_REWRITE_MAX_VARIANTS", "QUERY_VARIANT_DEPTH",
+    "QUERY_UNDERSTAND_TIMEOUT_S", "QUERY_MAX_CONCURRENCY", "RETRIEVAL_CALLS_MAX", "RETRIEVAL_MERGE", "AGENT_TOP_K",
+    "AGENT_PROMPTS", "SYNTH_PROMPT", "SYNTH_CHUNK_CAP", "SYNTH_RETRIEVAL_JSON", "SYNTH_TOOL_JSON_MAX_CHARS",
+    "SOURCES_MATCH_SYNTH", "GROUNDING_CHECKS",
 )
 
 

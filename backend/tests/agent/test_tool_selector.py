@@ -144,3 +144,50 @@ async def test_tool_selector_sends_temperature_when_set(monkeypatch):
     with patcher:
         await tool_selector_node(_make_state())
     assert mock_client.chat.completions.create.await_args.kwargs["temperature"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Agent v2 prompts (spec R24, R25; T19)
+# ---------------------------------------------------------------------------
+
+async def test_t19_agent_prompts_selects_the_selector_constant(monkeypatch):
+    from app.agent import tool_selector
+    from app.config import settings
+
+    for mode, expected in (("v1", tool_selector._SYSTEM_PROMPT), ("v2", tool_selector._SYSTEM_PROMPT_V2)):
+        monkeypatch.setattr(settings, "AGENT_PROMPTS", mode)
+        patcher, mock_client = _mock_openai(json.dumps({"tool_name": None, "input": {}}))
+        with patcher:
+            await tool_selector_node(_make_state())
+        kwargs = mock_client.chat.completions.create.await_args.kwargs
+        assert kwargs["messages"][0] == {"role": "system", "content": expected}
+        assert set(kwargs) == {"model", "reasoning_effort", "max_completion_tokens", "messages", "response_format"}
+        assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_t19_v2_selector_comparison_is_one_validated_retrieval_step(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "AGENT_PROMPTS", "v2")
+    reply = {"tool_name": "document_retrieval", "input": {"query": "operating income consolidated statements of income"}}
+    patcher, _ = _mock_openai(json.dumps(reply))
+    state = _make_state(query="Which had higher operating income, Walmart or Amazon?", has_uploaded_documents=True)
+    with patcher:
+        result = await tool_selector_node(state)
+    (step,) = result["plan"]
+    assert step["tool_name"] == "document_retrieval"
+    assert step["input"]["query"] == reply["input"]["query"] and step["input"]["ticker"] is None
+
+
+async def test_t19_v2_selector_output_with_filters_validates(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "AGENT_PROMPTS", "v2")
+    reply = {"tool_name": "document_retrieval",
+             "input": {"query": "merchandise inventories balance sheet", "ticker": "wmt", "fiscal_year": 2025,
+                       "doc_type": "10-K"}}
+    patcher, _ = _mock_openai(json.dumps(reply))
+    with patcher:
+        result = await tool_selector_node(_make_state(has_uploaded_documents=True))
+    (step,) = result["plan"]
+    assert (step["input"]["ticker"], step["input"]["fiscal_year"], step["input"]["doc_type"]) == ("WMT", 2025, "10-K")
