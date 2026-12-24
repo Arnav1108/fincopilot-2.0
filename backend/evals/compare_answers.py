@@ -15,6 +15,10 @@ minus that of OFF1+OFF2, over all examples. Exit 0 when every quality clause pas
 added p95 is <= 1.5 s; 1 when a quality clause fails; 3 when quality passes but the added
 p95 is > 1.5 s (adoption then needs an explicit decision); 2 for refused input. The
 per-question win/loss tables, the grounding rates and retrieval calls are printed, not gated.
+
+Refused (exit 2): a file that is not a schema 3 answers file, has errors or is partial;
+different question sets; Phase 3 flags that differ within an arm; and any SHARED_KEYS
+value (SHAs, non-Phase-3 settings, models, embedding host, judge) that differs anywhere.
 """
 from __future__ import annotations
 
@@ -24,8 +28,27 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from evals.common import EXIT_FAILURE, EXIT_OK, fail, nearest_rank
+from evals.common import (
+    CHUNKER_SETTINGS,
+    EXIT_FAILURE,
+    EXIT_OK,
+    PHASE3_SETTINGS,
+    RECORDED_SETTINGS,
+    fail,
+    nearest_rank,
+)
 
+MIN_SCHEMA = 3
+# Identical in all four files, so that OFF vs ON is a valid comparison (plan P3-14, A13): the
+# code and input SHAs, the retrieval flags, models, efforts and temperatures of
+# RECORDED_SETTINGS, the chunker settings (SYNTH_CHUNK_LABEL included), the embedding
+# host and the judge. Only PHASE3_SETTINGS (and config.rewrite_cache, A11) may differ.
+SHARED_KEYS = (
+    "git_sha", "golden_sha256", "golden_question_count", "manifest_sha256", "corpus_sha256",
+    *RECORDED_SETTINGS, *CHUNKER_SETTINGS, "RERANK_MODEL", "embedding_model", "embedding_base_url_host",
+    "EMBEDDING_BATCH_SIZE", "model", "judge", "judge_model", "judge_prompt_sha256", "smoke", "offline",
+    "live_tools", "stubbed_tools",
+)
 EXIT_LATENCY = 3
 NOISE_FLOOR = 0.03
 MAX_FAITHFULNESS_DROP = 0.02
@@ -43,10 +66,40 @@ def load_run(path: Path, name: str) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         fail(f"{path}: unreadable result file: {exc}")
-    if not isinstance(data, dict) or not isinstance(data.get("examples"), list):
+    if not isinstance(data, dict) or data.get("kind") != "answers" or not isinstance(data.get("examples"), list):
         fail(f"{path}: not a run_answers result file")
+    if not isinstance(data.get("schema_version"), int) or data["schema_version"] < MIN_SCHEMA:
+        fail(f"{path}: schema_version {data.get('schema_version')!r}; compare_answers needs {MIN_SCHEMA} or later")
+    summary = data.get("summary") or {}
+    errored = sorted(e.get("id") for e in data["examples"] if e.get("error"))
+    if summary.get("n_errors") != 0 or errored:
+        fail(f"{path}: summary.n_errors is {summary.get('n_errors')!r} (errored: {', '.join(map(str, errored))}); "
+             "a run with errors is never compared")
+    if data.get("partial") or summary.get("complete") is not True:
+        fail(f"{path}: a partial or incomplete run is never compared")
     return {"name": name, "path": path, "data": data, "config": data.get("config") or {},
             "examples": {e["id"]: e for e in data["examples"]}}
+
+
+def _differing(runs: list[dict[str, Any]], keys: tuple[str, ...]) -> list[str]:
+    first = runs[0]["config"]
+    return sorted({key for run in runs[1:] for key in keys if run["config"].get(key) != first.get(key)})
+
+
+def check_inputs(off: list[dict[str, Any]], on: list[dict[str, Any]]) -> None:
+    """Exit 2 unless OFF vs ON differs in Phase 3 settings only (plan P3-14, A13)."""
+    runs = off + on
+    ids = set(runs[0]["examples"])
+    for run in runs[1:]:
+        if set(run["examples"]) != ids:
+            fail(f"{run['path']}: its questions differ from {runs[0]['path']}")
+    for arm in (off, on):
+        differing = _differing(arm, PHASE3_SETTINGS)
+        if differing:
+            fail(f"{arm[1]['path']}: Phase 3 flags differ from {arm[0]['path']} in the same arm: {', '.join(differing)}")
+    differing = _differing(runs, SHARED_KEYS)
+    if differing:
+        fail(f"OFF and ON differ in settings that are not Phase 3 settings: {', '.join(differing)}")
 
 
 def _answerable(run: dict[str, Any]) -> list[dict[str, Any]]:
@@ -168,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     off = [load_run(p, f"OFF{i}") for i, p in enumerate(args.off, 1)]
     on = [load_run(p, f"ON{i}") for i, p in enumerate(args.on, 1)]
+    check_inputs(off, on)
     result = evaluate(off, on)
     report(result, off, on)
     return exit_code(result)

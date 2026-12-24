@@ -11,18 +11,22 @@ ON_FLAGS = {"QUERY_REWRITE": "multi", "QUERY_ENTITY_SPLIT": "on", "RETRIEVAL_MER
             "GROUNDING_CHECKS": "observe"}
 
 
-def _file(tmp_path, name, *, fm=5, faith=0.8, false_abst=0, latency=1000.0, flags=None):
+def _file(tmp_path, name, *, fm=5, faith=0.8, false_abst=0, latency=1000.0, flags=None, config=None, error=None,
+          drop=(), **top):
     """An answers file: ``fm`` of the 10 answerable questions match, the last ``false_abst`` abstain."""
     examples = [{
         "id": qid, "category": "figure_text", "answerable": True, "error": None, "latency_ms": latency,
         "abstained": i >= 10 - false_abst,
         "scores": {"figure_match": int(i < fm), "faithfulness": faith, "abstention_correct": i < 10 - false_abst},
-    } for i, qid in enumerate(IDS)]
+    } for i, qid in enumerate(IDS) if qid not in drop]
     examples.append({"id": "q011", "category": "unanswerable", "answerable": False, "error": None,
                      "latency_ms": latency, "abstained": True,
                      "scores": {"figure_match": None, "faithfulness": None, "abstention_correct": True}})
-    data = {"kind": "answers", "schema_version": 3, "config": {**(flags or {})},
-            "summary": {"n_errors": 0, "complete": True, "uncited_claim_rate": 0.25}, "examples": examples}
+    if error:
+        examples[0]["error"] = error
+    data = {"kind": "answers", "schema_version": 3, "config": {"git_sha": "abc1234", **(flags or {}), **(config or {})},
+            "summary": {"n_errors": int(bool(error)), "complete": True, "uncited_claim_rate": 0.25},
+            "examples": examples, **top}
     path = tmp_path / f"{name}.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -89,3 +93,34 @@ def test_pooled_p95_over_all_examples():
             {"examples": {f"q{i}": {"latency_ms": float(100 + i)} for i in range(1, 21)}}]
     # Nearest rank: the 38th of the 40 pooled values, and the 19th of one run's 20.
     assert compare_answers._p95(runs) == 118.0 and compare_answers._p95(runs[:1]) == 19.0
+
+
+# ── P3-14b: refused input (exit 2) ───────────────────────────────────────────
+
+@pytest.mark.parametrize("off, on, fragment", [
+    (({"error": "RuntimeError: x"}, {}), ({}, {}), "a run with errors is never compared"),
+    (({}, {}), ({"partial": True}, {}), "a partial or incomplete run is never compared"),
+    (({"schema_version": 2}, {}), ({}, {}), "compare_answers needs 3 or later"),
+    (({"kind": "retrieval"}, {}), ({}, {}), "not a run_answers result file"),
+    (({}, {}), ({}, {"drop": ("q004",)}), "its questions differ"),
+    (({}, {}), ({}, {"config": {"QUERY_REWRITE": "keyword"}}), "Phase 3 flags differ from"),
+    (({}, {"config": {"GROUNDING_CHECKS": "observe"}}), ({}, {}), "Phase 3 flags differ from"),
+    (({}, {}), ({"config": {"git_sha": "def5678"}}, {"config": {"git_sha": "def5678"}}), "git_sha"),
+    (({}, {}), ({"config": {"SYNTH_CHUNK_LABEL": "header"}}, {"config": {"SYNTH_CHUNK_LABEL": "header"}}),
+     "not Phase 3 settings: SYNTH_CHUNK_LABEL"),
+    (({}, {}), ({"config": {"SYNTHESIZER_MODEL": "other"}}, {"config": {"SYNTHESIZER_MODEL": "other"}}),
+     "SYNTHESIZER_MODEL"),
+    (({"config": {"embedding_base_url_host": "a"}}, {"config": {"embedding_base_url_host": "a"}}), ({}, {}),
+     "embedding_base_url_host"),
+])
+def test_refused_input_exits_2(tmp_path, capsys, off, on, fragment):
+    with pytest.raises(SystemExit) as exc:
+        _main(tmp_path, off=off, on=on)
+    assert exc.value.code == 2 and fragment in capsys.readouterr().err
+
+
+def test_phase3_flags_and_the_rewrite_cache_may_differ_between_arms(tmp_path):
+    on = ({"config": {"rewrite_cache": {"sha256": "a"}}}, {"config": {"rewrite_cache": {"sha256": "b"}}})
+    assert _main(tmp_path, on=on) == 0  # ON_FLAGS differ from OFF; each ON run has its own cache (A11)
+    assert set(ON_FLAGS) <= set(compare_answers.PHASE3_SETTINGS)
+    assert not set(compare_answers.PHASE3_SETTINGS) & set(compare_answers.SHARED_KEYS)
