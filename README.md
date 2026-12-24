@@ -111,7 +111,7 @@ flowchart TD
   - a rewriter step (`QUERY_REWRITE=keyword|multi`) gives each retrieval step keyword queries;
   - per-company targets (`QUERY_ENTITY_SPLIT=on`) with an equal chunk share per company (`RETRIEVAL_MERGE=quota`);
   - v2 planner, selector and RAG prompts (`AGENT_PROMPTS`, `SYNTH_PROMPT`);
-  - an offline grounding check of every cited figure (`GROUNDING_CHECKS=observe|enforce`). `observe` records the result. `enforce` buffers the answer, sends a `status` event, makes one repair call, and marks figures it still cannot verify as "(unverified)".
+  - an offline grounding check of every cited figure (`GROUNDING_CHECKS=observe|enforce`). `observe` records the result. `enforce` buffers the answer and sends a `status` event. When the check fails, it makes one repair call and marks the figures it still cannot verify as "(unverified)".
 
 ### Document Intelligence
 - **Multi-format ingestion** — PDF, DOCX (with headings, tables, text boxes), CSV, TXT, HTML; all parsed in Celery workers

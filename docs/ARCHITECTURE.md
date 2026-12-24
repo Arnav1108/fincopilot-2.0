@@ -354,8 +354,8 @@ matches `get`).
 **Rewriter step (`query_understanding.py`).** When `QUERY_REWRITE` is not `off` or
 `QUERY_ENTITY_SPLIT=on`, the executor makes one `REWRITER_MODEL` call per retrieval
 step (effort `REWRITER_REASONING_EFFORT`, deadline `QUERY_UNDERSTAND_TIMEOUT_S`). The
-call returns keyword queries and, per company, a ticker, form type and fiscal year
-checked against the available documents. A timeout, an error or a bad reply gives
+call returns keyword queries and, per company, a ticker (kept only if it is one of
+the available documents' tickers), a form type and a range-checked fiscal year. A timeout, an error or a bad reply gives
 an empty result, and the step runs as with the flags off. The query is never logged.
 
 **Retrieval plan (`retrieval_plan.py`, `executor.py`).**
@@ -375,8 +375,9 @@ an empty result, and the step runs as with the flags off. The query is never log
   It is state only and never persisted.
 
 **Prompts.** `AGENT_PROMPTS=v2` selects the v2 planner and tool-selector prompts.
-Both set `fiscal_year` only when the question says "fiscal" or "FY" with a year,
-and the selector keeps a single retrieval step for a company comparison.
+Both advertise the retrieval filters. The planner sets `fiscal_year` only when the
+question says "fiscal" or "FY" with a year, and the selector keeps a single
+retrieval step for a company comparison.
 `SYNTH_PROMPT=v2` selects the v2 RAG prompt (answer first, exact
 figures, a citation on each claim, partial evidence). The tools and LLM-only
 prompts are unchanged.
