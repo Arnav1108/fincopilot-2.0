@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import { API_BASE, DEFAULT_MODEL } from "@/lib/api"
+import { API_BASE } from "@/lib/api"
 import type { ChartData, ConfirmationRequired, IngestProgress, Source, ToolCall } from "@/lib/types"
 
 interface UseStreamOptions {
@@ -86,7 +86,6 @@ export default function useStream(options: UseStreamOptions): UseStreamResult {
         // Do NOT set Content-Type manually; the browser supplies the boundary.
         const body = new FormData()
         body.append("message", message)
-        body.append("model", DEFAULT_MODEL)
         if (files?.length) {
           for (const file of files) {
             body.append("files", file, file.name)
