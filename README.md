@@ -107,6 +107,11 @@ flowchart TD
 - **Model tiering** — cheap GPT-4o-mini for routing/planning/tool selection/memory extraction; GPT-4o only for synthesis where response quality matters
 - **Token streaming** — every synthesizer response streams token by token over SSE; the frontend re-renders incrementally
 - **Human-in-the-loop SEC ingestion** — agent previews a filing and sends a confirmation token; user types `CONFIRM:yes:<token>` to proceed; Redis manages TTLs
+- **Agent v2 flags (Phase 3)** — optional and off by default, so the defaults reproduce Phase 2 (`docs/specs/agent-v2.md`):
+  - a rewriter step (`QUERY_REWRITE=keyword|multi`) gives each retrieval step keyword queries;
+  - per-company targets (`QUERY_ENTITY_SPLIT=on`) with an equal chunk share per company (`RETRIEVAL_MERGE=quota`);
+  - v2 planner, selector and RAG prompts (`AGENT_PROMPTS`, `SYNTH_PROMPT`);
+  - an offline grounding check of every cited figure (`GROUNDING_CHECKS=observe|enforce`). `observe` records the result. `enforce` buffers the answer, sends a `status` event, makes one repair call, and marks figures it still cannot verify as "(unverified)".
 
 ### Document Intelligence
 - **Multi-format ingestion** — PDF, DOCX (with headings, tables, text boxes), CSV, TXT, HTML; all parsed in Celery workers
