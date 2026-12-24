@@ -6,6 +6,7 @@ chunker behind `CHUNKER`, whose default `v1` keeps Phase 1 ingestion. Each chunk
 place. Under D12, Phase 2 made no live OpenAI, EDGAR, Voyage or GitHub Models call and seeded
 nothing. Every quality, cost and latency number is a deferred measurement (below). Phase 1's
 exit record is `docs/evals/phase1-exit.md`; the final session below covers both phases.
+Phase 3 (agent v2) has its own exit record: `docs/evals/phase3-exit.md`.
 
 ## Code exit gate (G-END)
 
