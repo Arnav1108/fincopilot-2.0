@@ -490,6 +490,7 @@ async def test_no_langsmith_run_records_path_fields(
     for key in (*common.PHASE3_SETTINGS, *common.CHUNKER_SETTINGS):
         assert out["config"][key] == getattr(settings, key), key
     assert out["config"]["REWRITER_MODEL"] == settings.REWRITER_MODEL and "REWRITER_TEMPERATURE" in out["config"]
+    assert out["config"]["rewrite_cache"] is None  # R49: no --rewrite-cache
     assert out["config"]["runner"] == "answers" and out["config"]["live_tools"] is False
     assert out["config"]["stubbed_tools"] == ["company_comparator", "document_finder", "financial_data", "web_search"]
     assert set(out["config"]["judge_prompt_sha256"]) == {"faithfulness", "abstention"}
@@ -1271,3 +1272,72 @@ async def test_watch_understanding_counts_failures_per_question_and_restores(mon
     assert query_understanding.understand is fake
     record, _ = await run_answers.run_agent(GOLDEN_3[0], ctx)  # not watched: nothing counted
     assert record["understanding_failed"] == 0
+
+
+# ── Agent v2 R49: --rewrite-cache (T26) ──────────────────────────────────────
+
+REPLY_A = json.dumps({"keyword_queries": ["apple net sales"]})
+REPLY_B = json.dumps({"keyword_queries": ["microsoft cloud revenue"]})
+
+
+def test_rewrite_cache_flag_parses():
+    assert run_answers.parse_args([]).rewrite_cache is None
+    assert run_answers.parse_args(["--rewrite-cache", "evals/results/rw.json"]).rewrite_cache == Path(
+        "evals/results/rw.json")
+
+
+async def test_rewrite_cache_loads_hits_writes_and_records_the_sha(tmp_path):
+    import hashlib
+
+    from app.agent import query_understanding
+    from app.services.llm_params import chat_params
+
+    path = tmp_path / "rw.json"
+    key_a = query_understanding.cache_key("Question A?", "search a", [])
+    path.write_text(json.dumps({key_a: REPLY_A}), encoding="utf-8")
+    loaded_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    create = AsyncMock(return_value=_completion(REPLY_B))
+    with patch("app.agent.query_understanding.openai_client") as client:
+        client.chat.completions.create = create
+        with run_answers.rewrite_cache_mode(path) as record:
+            assert query_understanding._cache == {key_a: REPLY_A}
+            hit = await query_understanding.understand("Question A?", "search a", [])
+            assert create.await_count == 0 and hit.keyword_queries == ("apple net sales",)
+            miss = await query_understanding.understand("Question B?", "search b", [])
+    assert query_understanding._cache is None
+    assert miss.keyword_queries == ("microsoft cloud revenue",)
+    assert create.await_count == 1 and create.await_args.kwargs == {
+        **chat_params("rewriter"),
+        "messages": [{"role": "system", "content": query_understanding._SYSTEM_PROMPT_REWRITER},
+                     {"role": "user", "content": query_understanding.build_user_message("Question B?", "search b", [])}],
+        "response_format": {"type": "json_object"},
+    }
+    key_b = query_understanding.cache_key("Question B?", "search b", [])
+    assert json.loads(path.read_text(encoding="utf-8")) == {key_a: REPLY_A, key_b: REPLY_B}
+    assert record == {"path": path.as_posix(), "sha256_loaded": loaded_sha, "entries_loaded": 1,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "entries": 2}
+    assert not (tmp_path / "rw.json.tmp").exists()
+
+
+@pytest.mark.parametrize("text", ["not json", "[1, 2]", '{"k": 3}'])
+def test_corrupt_rewrite_cache_exits_2(tmp_path, text):
+    path = tmp_path / "rw.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        with run_answers.rewrite_cache_mode(path):
+            pass
+    assert exc.value.code == 2 and path.read_text(encoding="utf-8") == text
+
+
+async def test_run_records_the_rewrite_cache_file(
+    session_factory, answers_env, agent_llm, retrieval_tool, no_network, tmp_path
+):
+    import hashlib
+
+    path = tmp_path / "cache" / "rw.json"
+    code = await run_answers.run(_args(answers_env, "--rewrite-cache", str(path)), session_factory=session_factory,
+                                 judge_client=_judge_client())
+    assert code == 0
+    record = _result(answers_env)["config"]["rewrite_cache"]
+    assert record == {"path": path.as_posix(), "sha256_loaded": None, "entries_loaded": 0,
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "entries": 0}

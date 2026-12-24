@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextvars
+import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -179,6 +181,54 @@ def watch_understanding() -> Iterator[None]:
         yield
     finally:
         query_understanding.understand = original
+
+
+# ── --rewrite-cache (agent v2 R49) ─────────────────────────────────────────
+
+def _file_sha256(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def load_rewrite_cache(path: Path) -> dict[str, str]:
+    """``{cache_key: raw reply}`` from PATH, or ``{}`` for a new file. A corrupt file exits 2."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        fail(f"rewrite cache {path} is corrupt: {type(exc).__name__}; delete it or pass another path")
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        fail(f"rewrite cache {path} is corrupt: bad entries; delete it or pass another path")
+    return data
+
+
+@contextmanager
+def rewrite_cache_mode(path: Path | None) -> Iterator[dict[str, Any] | None]:
+    """Install ``query_understanding._cache`` from PATH for the run and write PATH afterwards.
+
+    Yields the ``config.rewrite_cache`` record (None without the flag). The file is written
+    with sorted keys, also when the run raises, so the same entries give the same
+    ``sha256``; ``sha256_loaded`` is the file as it was read (None for a new file).
+    """
+    if path is None:
+        yield None
+        return
+    from app.agent import query_understanding
+
+    entries = load_rewrite_cache(path)
+    record: dict[str, Any] = {"path": path.as_posix(), "sha256_loaded": _file_sha256(path),
+                              "entries_loaded": len(entries), "sha256": None, "entries": None}
+    saved = query_understanding._cache
+    query_understanding._cache = entries
+    try:
+        yield record
+    finally:
+        query_understanding._cache = saved
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(entries, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        record.update(sha256=_file_sha256(path), entries=len(entries))
 
 
 # ── Headless initial state (spec req 60) ───────────────────────────────────
@@ -879,7 +929,8 @@ async def _run(
         model=args.model, judge_model=args.judge_model, graph=graph, judge_client=judge_client, judge=args.judge,
     )
     run_id = str(uuid.uuid4())
-    with stub_tools(args.live_tools) as info, watch_understanding():
+    with stub_tools(args.live_tools) as info, watch_understanding(), \
+            rewrite_cache_mode(getattr(args, "rewrite_cache", None)) as rewrite_cache:
         async with session_factory() as db:
             config = await config_snapshot(
                 db, runner="answers", cli_args={**vars(args), **info.cli_fields()},
@@ -889,6 +940,7 @@ async def _run(
         config["judge"] = "internal" if args.judge == "internal" else "external:pending"
         # Schema 3 (agent v2 R46): the Phase 3 flags and the Phase 2 chunker settings, so arms can be told apart.
         config.update({name: getattr(settings, name) for name in (*PHASE3_SETTINGS, *CHUNKER_SETTINGS)})
+        config["rewrite_cache"] = rewrite_cache  # agent v2 R49; sha256 filled in when the file is written
         if args.judge == "external":
             config["judge_model"] = None
         started = time.perf_counter()
@@ -959,6 +1011,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ls-project", default=None, help="LangSmith project (default fincopilot-evals)")
     parser.add_argument("--limit", type=_positive_int, default=None,
                         help="first N questions only (debugging; output marked partial)")
+    parser.add_argument("--rewrite-cache", type=Path, default=None, metavar="PATH",
+                        help="rewriter replies keyed by query_understanding.cache_key: hits make no call, "
+                             "misses are written back after the run (agent v2 R49)")
     return parser
 
 
