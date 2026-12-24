@@ -484,7 +484,11 @@ async def test_no_langsmith_run_records_path_fields(
     code = await run_answers.run(_args(answers_env), session_factory=session_factory, judge_client=judge)
     assert code == 0
     out = _result(answers_env)
-    assert out["kind"] == "answers" and out["schema_version"] == 2 and "partial" not in out
+    assert out["kind"] == "answers" and out["schema_version"] == 3 and "partial" not in out
+    # Schema 3 (agent v2 R46, T26): every Phase 3 flag and chunker setting, as the run saw it.
+    for key in (*common.PHASE3_SETTINGS, *common.CHUNKER_SETTINGS):
+        assert out["config"][key] == getattr(settings, key), key
+    assert out["config"]["REWRITER_MODEL"] == settings.REWRITER_MODEL and "REWRITER_TEMPERATURE" in out["config"]
     assert out["config"]["runner"] == "answers" and out["config"]["live_tools"] is False
     assert out["config"]["stubbed_tools"] == ["company_comparator", "document_finder", "financial_data", "web_search"]
     assert set(out["config"]["judge_prompt_sha256"]) == {"faithfulness", "abstention"}

@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from evals.common import EXIT_FAILURE, EXIT_OK, bootstrap, fail
+from evals.common import CHUNKER_SETTINGS, EXIT_FAILURE, EXIT_OK, PHASE3_SETTINGS, bootstrap, fail
 
 # ── Required keys ──────────────────────────────────────────────────────────
 
@@ -105,7 +105,10 @@ COUNT_KEYS = ("vector", "fts", "merged", "final")
 # Answers (spec reqs 63, 72).
 # Answers config keys added per schema version (spec req 89; plan J-2). Schema 1 (Phase 0)
 # files carry no config.judge and were judged internally.
-ANSWERS_SCHEMA_CONFIG_KEYS: dict[int, tuple[str, ...]] = {1: (), 2: ("judge",)}
+ANSWERS_SCHEMA_CONFIG_KEYS: dict[int, tuple[str, ...]] = {
+    1: (), 2: ("judge",),
+    3: ("judge", *PHASE3_SETTINGS, *CHUNKER_SETTINGS),  # agent v2 R46 (plan P3-13a)
+}
 JUDGE_RE = re.compile(r"^(internal|external:[A-Za-z0-9._-]+)$")
 ANSWERS_TOP_KEYS = ("kind", "schema_version", "run_id", "config", "langsmith", "summary", "by_category", "examples")
 LANGSMITH_KEYS = ("dataset", "experiment_name", "url")

@@ -24,9 +24,11 @@ import structlog
 
 from evals import evaluators
 from evals.common import (
+    CHUNKER_SETTINGS,
     DEFAULT_MANIFEST_PATH,
     EXIT_FAILURE,
     EXIT_OK,
+    PHASE3_SETTINGS,
     SMOKE_MANIFEST_PATH,
     bootstrap,
     check_rerank_config,
@@ -46,7 +48,8 @@ log = structlog.get_logger("evals.run_answers")
 DEFAULT_GOLDEN_PATH = Path("evals/golden/v1.jsonl")
 SMOKE_GOLDEN_PATH = Path("evals/golden/smoke.jsonl")
 DEFAULT_CONCURRENCY = 2
-SCHEMA_VERSION = 2  # 2: config.judge (internal | external:pending | external:<label>; plan J-2)
+SCHEMA_VERSION = 3  # 2: config.judge (internal | external:pending | external:<label>; plan J-2);
+# 3: config records PHASE3_SETTINGS and CHUNKER_SETTINGS (agent v2 R46)
 FILTER_KEYS = ("ticker", "doc_type", "fiscal_year")
 
 # ── Tool stubs (spec reqs 62, 62a) ─────────────────────────────────────────
@@ -785,6 +788,8 @@ async def _run(
             )
         config["judge_prompt_sha256"] = evaluators.judge_prompt_sha256()
         config["judge"] = "internal" if args.judge == "internal" else "external:pending"
+        # Schema 3 (agent v2 R46): the Phase 3 flags and the Phase 2 chunker settings, so arms can be told apart.
+        config.update({name: getattr(settings, name) for name in (*PHASE3_SETTINGS, *CHUNKER_SETTINGS)})
         if args.judge == "external":
             config["judge_model"] = None
         started = time.perf_counter()

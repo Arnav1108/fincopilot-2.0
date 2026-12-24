@@ -10,7 +10,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from evals import check_results, run_answers, run_retrieval
+from app.config import Settings
+from evals import check_results, common, run_answers, run_retrieval
+
+_DEFAULTS = Settings(_env_file=None)
 
 
 def _config(*, smoke=False, answers=False, v2=True, s5=True, s6=False):
@@ -103,6 +106,8 @@ def _answers_output(smoke=False, url="https://smith.langchain.com/x", errored=0,
         })
     config = _config(smoke=smoke, answers=True, v2=v2, s5=s5)
     config["judge"] = judge  # answers schema 2 (plan J-2)
+    # Schema 3 (agent v2 R46): the Phase 3 flags and the chunker settings, at their defaults.
+    config.update({k: getattr(_DEFAULTS, k) for k in (*common.PHASE3_SETTINGS, *common.CHUNKER_SETTINGS)})
     if judge.startswith("external"):
         config["judge_model"] = None
     return run_answers.build_output(
@@ -405,7 +410,7 @@ def test_schema_5_diagnostic_keys_required_only_with_the_flag(tmp_path, capsys, 
 # ── J-2: answers schema 2 and config.judge (X14b) ──────────────────────────
 
 def test_external_merged_file_passes_and_pending_is_rejected(tmp_path, capsys):
-    assert run_answers.SCHEMA_VERSION == 2
+    assert run_answers.SCHEMA_VERSION == 3
     assert _run(tmp_path, _retrieval_output(), _answers_output(judge="external:claude-2026-12")) == 0
     assert _run(tmp_path, _retrieval_output(), _answers_output(judge="external:pending")) == 1
     assert "config.judge is external:pending" in capsys.readouterr().out
@@ -429,3 +434,29 @@ def test_schema_2_answers_need_a_valid_judge(tmp_path, capsys, judge, fragment):
         answers["config"]["judge"] = judge
     assert _run(tmp_path, _retrieval_output(), answers) == 1
     assert fragment in capsys.readouterr().out
+
+
+# ── Agent v2 R46: answers schema 3 (plan P3-13a; T26) ─────────────────────────
+
+def test_answers_schema_3_requires_the_phase3_and_chunker_keys():
+    assert check_results.ANSWERS_SCHEMA_CONFIG_KEYS[3] == ("judge", *common.PHASE3_SETTINGS, *common.CHUNKER_SETTINGS)
+    assert len(common.PHASE3_SETTINGS) == 16 and not {"QUERY_HYDE", "GROUNDING_ON_FAIL"} & set(common.PHASE3_SETTINGS)
+    assert all(k in type(_DEFAULTS).model_fields for k in common.PHASE3_SETTINGS)
+
+
+def test_answers_schema_2_and_3_files_pass(tmp_path):
+    v3 = _answers_output()
+    assert v3["schema_version"] == 3 and _run(tmp_path, _retrieval_output(), v3) == 0
+    v2 = _answers_output()
+    v2["schema_version"] = 2
+    for key in (*common.PHASE3_SETTINGS, *common.CHUNKER_SETTINGS):
+        del v2["config"][key]
+    assert _run(tmp_path, _retrieval_output(), v2) == 0
+
+
+@pytest.mark.parametrize("key", ["QUERY_REWRITE", "GROUNDING_CHECKS", "SYNTH_CHUNK_LABEL"])
+def test_answers_schema_3_file_missing_a_key_fails(tmp_path, capsys, key):
+    answers = _answers_output()
+    del answers["config"][key]
+    assert _run(tmp_path, _retrieval_output(), answers) == 1
+    assert f"missing key config.{key}" in capsys.readouterr().out

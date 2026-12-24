@@ -471,7 +471,7 @@ async def test_config_snapshot_chunker_keys(db, test_user, tmp_path, secret_sett
         db, runner="retrieval", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
     )
     assert snap["chunker_versions_in_scope"] == {"1": 3, "2": 3}
-    # Answers snapshots are unchanged (run_answers.SCHEMA_VERSION stays 2).
+    # The answers snapshot itself is unchanged (run_answers adds the schema 3 keys after it).
     answers = await common.config_snapshot(
         db, runner="answers", cli_args={}, golden_path=golden_path, manifest_path=manifest_path
     )
