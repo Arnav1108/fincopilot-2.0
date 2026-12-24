@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from app.agent import planner, query_understanding, tool_selector
+from app.agent import planner, query_understanding, synthesizer, tool_selector
 
 GOLDEN = Path(__file__).resolve().parents[2] / "evals" / "golden"
 QUESTIONS = [json.loads(line)["question"].lower()
@@ -46,6 +46,7 @@ def prompts() -> dict[str, str]:
         "rewriter": query_understanding._SYSTEM_PROMPT_REWRITER,
         "planner_v2": planner._SYSTEM_PROMPT_V2,
         "selector_v2": tool_selector._SYSTEM_PROMPT_V2,
+        "rag_v2": synthesizer._SYSTEM_PROMPT_RAG_V2,
     }
 
 
@@ -61,6 +62,7 @@ PINNED_SHA256 = {
     "rewriter": "366c80f4a0ed75bc8bd0473b09939d75c9c69bd84aeb06722bde46d49947eb75",
     "planner_v2": "de35db036580267cf1de0fa8efd9e7fa8bff9205661feb1ff2ca6885eb3c0f33",
     "selector_v2": "99b7ce169c0cff89419ceea00d201b5d049557b8a5cc0353fa3e69ab7d0b740f",
+    "rag_v2": "0fe44bbfc56a031a8c4cf03daaaaa0e60cfcdf36a5f0884eb4d1c52654fea8a3",
 }
 
 

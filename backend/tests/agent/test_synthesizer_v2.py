@@ -158,3 +158,37 @@ async def test_t17_short_json_is_not_logged():
     with capture_logs() as logs:
         await _run(_state(tool_results={"step_0": _envelopes()["step_1"]}))
     assert not [e for e in logs if e["event"] == "synth_tool_json_truncated"]
+
+
+# ── T18: SYNTH_PROMPT (R33) ───────────────────────────────────────────────────
+
+FORBIDDEN_KWARGS = {"temperature", "top_p", "max_tokens", "n", "seed", "stop", "tools"}
+OK_TOOL = {"step_0": {"tool_name": "financial_data", "status": "ok", "data": {"ticker": "WMT", "price": 1.0}}}
+
+
+@pytest.mark.parametrize(("mode", "rag_prompt"), [("v1", synthesizer._SYSTEM_PROMPT_RAG),
+                                                  ("v2", synthesizer._SYSTEM_PROMPT_RAG_V2)])
+@pytest.mark.parametrize(("path", "state"), [
+    ("rag", _state(reranked_chunks=_chunks(2))),
+    ("tools", _state(tool_results=OK_TOOL)),
+    ("llm_only", _state(query="What is a P/E ratio?")),
+])
+async def test_t18_synth_prompt_v2_only_on_the_rag_path(monkeypatch, mode, rag_prompt, path, state):
+    monkeypatch.setattr(settings, "SYNTH_PROMPT", mode)
+    replies = ['{"chart_type": null}'] if path == "tools" else []
+    _, _, client = await _run(state, _client(replies=replies))
+    streamed = [c.kwargs for c in client.chat.completions.create.await_args_list if c.kwargs.get("stream")]
+    (kwargs,) = streamed
+    expected = {"rag": rag_prompt, "tools": synthesizer._SYSTEM_PROMPT_TOOLS,
+                "llm_only": synthesizer._SYSTEM_PROMPT_LLM_ONLY}[path]
+    assert kwargs["messages"][0] == {"role": "system", "content": expected}
+    assert set(kwargs) == {"model", "reasoning_effort", "messages", "stream"}
+    assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_t18_v2_user_message_is_the_v1_message(monkeypatch):
+    state = _state(reranked_chunks=_chunks(3))
+    _, _, v1 = await _run(dict(state))
+    monkeypatch.setattr(settings, "SYNTH_PROMPT", "v2")
+    _, _, v2 = await _run(dict(state))
+    assert _user_message(v2) == _user_message(v1)
