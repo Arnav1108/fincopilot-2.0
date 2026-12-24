@@ -11,6 +11,7 @@ paragraph of several sentences does not cite the earlier ones (R36.3).
 from __future__ import annotations
 
 import re
+from itertools import combinations
 from dataclasses import dataclass
 
 from app.services import figures
@@ -137,4 +138,68 @@ def check_citations(units: list[Unit], n_chunks: int) -> Citations:
         out_of_range=tuple(n for n in cited if n < 1 or n > n_chunks),
         claim_sentences=sum(u.claim for u in units),
         uncited=tuple(u.index for u in units if u.claim and not u.cited and not u.abstention),
+    )
+
+
+# ── Figures and the report (R38, R39) ─────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Ungrounded:
+    raw: str  # the number token as the answer wrote it
+    sentence_index: int
+
+
+@dataclass(frozen=True)
+class GroundingReport:
+    """R39. Counts, marker numbers and number tokens only: no chunk text."""
+
+    n_chunks: int
+    citations: tuple[int, ...]
+    out_of_range: tuple[int, ...]
+    claim_sentences: int
+    uncited: tuple[int, ...]
+    numbers_checked: int
+    ungrounded: tuple[Ungrounded, ...]
+    derived_count: int
+
+    @property
+    def ok(self) -> bool:
+        return not (self.out_of_range or self.uncited or self.ungrounded)
+
+
+def check_answer(answer: str, chunks: list[dict], *, question: str, cap: int) -> GroundingReport:
+    """R38/R39 over the first ``min(len(chunks), cap)`` chunks, numbered from 1.
+
+    A claim number is grounded when a number in one of the chunks its unit cites (all
+    chunks seen, if the unit cites none in range) matches under
+    ``figures.chunk_number_matches``; otherwise it may be derived (one level) from two
+    grounded numbers of the same answer (``figures.derives``).
+    """
+    seen = chunks[: max(min(len(chunks), cap), 0)]
+    units = split_units(answer, question)
+    citations = check_citations(units, len(seen))
+    chunk_numbers = [figures.extract_numbers(c.get("content") or "") for c in seen]
+
+    grounded: list[figures.ExtractedNumber] = []
+    pending: list[tuple[Unit, figures.ExtractedNumber]] = []
+    for unit in units:
+        cited = [n for n in (unit.markers or unit.line_markers) if 1 <= n <= len(seen)]
+        pool = [y for n in (cited or range(1, len(seen) + 1)) for y in chunk_numbers[n - 1]]
+        for x in unit.numbers:
+            if any(figures.chunk_number_matches(x, y) for y in pool):
+                grounded.append(x)
+            else:
+                pending.append((unit, x))
+
+    ungrounded: list[Ungrounded] = []
+    derived = 0
+    for unit, x in pending:
+        if any(figures.derives(x, a, b) for a, b in combinations(grounded, 2)):
+            derived += 1
+        else:
+            ungrounded.append(Ungrounded(raw=x.raw, sentence_index=unit.index))
+    return GroundingReport(
+        n_chunks=len(seen), citations=citations.citations, out_of_range=citations.out_of_range,
+        claim_sentences=citations.claim_sentences, uncited=citations.uncited,
+        numbers_checked=sum(len(u.numbers) for u in units), ungrounded=tuple(ungrounded), derived_count=derived,
     )

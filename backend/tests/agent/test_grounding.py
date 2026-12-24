@@ -137,3 +137,78 @@ def test_number_from_the_question_is_excluded():
 
 def test_year_or_date_only_sentence_is_not_a_claim():
     assert _check("The fiscal year ended on June 30, 2025.").claim_sentences == 0
+
+
+# ── T20 figure rows: check_answer and the report (R38, R39) ───────────────────
+
+def _c(*texts: str) -> list[dict]:
+    return [{"content": t, "metadata": {"chunk_id": f"c{i}"}} for i, t in enumerate(texts)]
+
+
+def _report(answer: str, *texts: str, question: str = "", cap: int = 10) -> g.GroundingReport:
+    return g.check_answer(answer, _c(*texts), question=question, cap=cap)
+
+
+def _bad(report: g.GroundingReport) -> list[str]:
+    return [u.raw for u in report.ungrounded]
+
+
+@pytest.mark.parametrize(("answer", "chunk", "ungrounded"), [
+    ("Net sales were $391,035 million [1].", "Total net sales 391,035", []),  # exact
+    ("Operating income was $82.4 billion [1].", "Operating income 82,378", []),  # rounded, scale in the answer only
+    ("Operating income was 82,378 [1].", "Operating income was $82.4 billion.", []),  # scale in the chunk only
+    ("Gross margin was 46% [1].", "Gross margin 46.2%", []),
+    ("Gross margin was 46% [1].", "Gross margin 46", ["46%"]),  # a percent matches only a percent
+    ("Headcount was 1,653 [1].", "Employees: 1653", []),  # separators
+    ("The segment lost (1,234) [1].", "Segment loss -1,234", []),  # parentheses, absolute values
+    ("Capex was $9.1 billion [1].", "Capital expenditures 7,250", ["$9.1 billion"]),
+])
+def test_t20_figure_rows(answer, chunk, ungrounded):
+    report = _report(answer, chunk)
+    assert _bad(report) == ungrounded and report.ok is (not ungrounded)
+
+
+@pytest.mark.parametrize("derived", ["a difference of $2.5 billion", "a ratio of 1.33", "a 25% rise over 8.0 billion"])
+def test_t20_derived_from_two_grounded_operands(derived):
+    chunk = "Revenue 10.0 billion; costs 7.5 billion; prior revenue 8.0 billion."
+    report = _report(f"Revenue was $10.0 billion [1] and costs were $7.5 billion [1], {derived} [1].", chunk)
+    assert _bad(report) == [] and report.derived_count == 1 and report.ok
+
+
+def test_t20_derived_value_with_an_ungrounded_operand_fails():
+    report = _report("Revenue was $10.0 billion [1], costs $7.5 billion [1], a difference of $2.5 billion [1].",
+                     "Revenue 10.0 billion.")
+    assert _bad(report) == ["$7.5 billion", "$2.5 billion"] and report.derived_count == 0
+
+
+def test_t20_figure_only_in_an_uncited_chunk_fails():
+    report = _report("Revenue was $10.0 billion [1].", "No figures here.", "Revenue 10.0 billion.")
+    assert _bad(report) == ["$10.0 billion"]
+    assert _bad(_report("Revenue was $10.0 billion [2].", "No figures here.", "Revenue 10.0 billion.")) == []
+
+
+def test_t20_unit_without_marker_is_checked_against_every_chunk_seen():
+    report = _report("Revenue was $10.0 billion.", "Nothing.", "Revenue 10.0 billion.")
+    assert _bad(report) == [] and report.uncited == (0,) and not report.ok
+    capped = _report("Revenue was $10.0 billion.", "Nothing.", "Revenue 10.0 billion.", cap=1)
+    assert _bad(capped) == ["$10.0 billion"] and capped.n_chunks == 1
+
+
+def test_t20_report_rows_for_markers_and_exclusions():
+    chunks = [f"Chunk {i}" for i in range(10)]
+    assert _report("Revenue rose [11].", *chunks).out_of_range == (11,)
+    report = _report("In fiscal 2025 the 10-Q (Item 1A) for Q3 was filed on March 3, 2026 [1].", *chunks)
+    assert report.numbers_checked == 0 and report.ok
+
+
+def test_t20_abstention_without_a_number_is_ok():
+    report = _report("The retrieved excerpts do not contain the dividend for 2026.", "Chunk text.")
+    assert report.ok and report.claim_sentences == 0
+
+
+def test_report_holds_no_chunk_text():
+    import dataclasses
+
+    report = _report("Revenue was $10.0 billion [1] and margin 99% [1].", "SECRET segment text 10.0 billion.")
+    assert "SECRET" not in str(dataclasses.asdict(report))
+    assert list(dataclasses.asdict(report)["ungrounded"]) == [{"raw": "99%", "sentence_index": 0}]
