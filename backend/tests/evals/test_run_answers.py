@@ -462,6 +462,7 @@ RECORD_KEYS = {
     "retrieval_queries", "filters_used", "tools_called", "stubbed_tool_calls", "retrieval_outcome", "rag_used",
     "synth_chunks", "final_output", "citations", "citations_out_of_range", "error", "latency_ms",
     "scores", "judge_raw", "judge_errors", "abstained",
+    "grounding", "retrieval_calls", "filters_relaxed_calls", "understanding_failed",  # agent v2 R48
 }
 
 
@@ -753,6 +754,10 @@ SUMMARY_KEYS = {
     "routed_away_rate", "retrieval_empty_rate", "retrieval_miss_rate", "retrieval_hit_rate",
     "retrieval_miss_rate_given_routed", "router_override_hits", "filters_used_count", "stubbed_tool_calls",
     "live_tools", "citations_out_of_range_total", "judge_errors",
+    # agent v2 R48
+    "classification_counts", "uncited_claim_rate", "ungrounded_figure_rate", "out_of_range_rate", "repair_rate",
+    "abstained_heuristic_rate", "retrieval_calls_mean", "retrieval_calls_max", "filters_relaxed_count",
+    "understanding_failed_count", "latency_ms_p50", "latency_ms_p95",
 }
 
 
@@ -1145,3 +1150,124 @@ async def test_judge_internal_is_the_default_and_recorded(session_factory, answe
     out = _result(answers_env)
     assert out["config"]["judge"] == "internal" and out["config"]["judge_model"] == settings.JUDGE_MODEL
     assert not list(answers_env["out"].glob("*-judge-input.jsonl"))
+
+
+# ── Agent v2 R47-R48: executed queries, per-example and summary fields (T26) ──
+
+def _call(query, variant_kind="original", target=0, *, relaxed=False, error=None, ticker=None, doc_ids=None):
+    """One executor trace entry as R21 shapes it."""
+    return {"step_key": "step_0", "target": target, "variant_kind": variant_kind, "query": query,
+            "doc_ids": doc_ids, "filters": {"ticker": ticker, "doc_type": None, "fiscal_year": None},
+            "filters_relaxed": relaxed, "top_k": 5, "chunk_ids": [], "error": error}
+
+
+def test_trace_bearing_state_records_each_executed_call():
+    doc = uuid.uuid4()
+    final = _final_with_tools(_env("document_retrieval", "ok"))
+    final["plan"] = [{"tool_name": "document_retrieval", "input": {"query": "plan query"}}]
+    final["retrieval_trace"] = [
+        _call("apple sales", ticker="AAPL", doc_ids=[doc]),
+        _call("apple net sales 2024", "keyword"),
+        _call("msft cloud", "entity", 1, ticker="MSFT", error="boom"),
+        _call("msft cloud", "entity", 1, relaxed=True),
+    ]
+    final["grounding"] = {"mode": "observe", "ok": True}
+    record = run_answers.build_record(GOLDEN_3[0], final, {}, None, 1.0)
+    assert record["retrieval_queries"] == [
+        {"query": "apple sales", "doc_ids": [str(doc)], "filters": {"ticker": "AAPL", "doc_type": None,
+                                                                   "fiscal_year": None},
+         "variant_kind": "original", "target": 0},
+        {"query": "apple net sales 2024", "doc_ids": None, "filters": {"ticker": None, "doc_type": None,
+                                                                      "fiscal_year": None},
+         "variant_kind": "keyword", "target": 0},
+        {"query": "msft cloud", "doc_ids": None, "filters": {"ticker": "MSFT", "doc_type": None, "fiscal_year": None},
+         "variant_kind": "entity", "target": 1},
+        {"query": "msft cloud", "doc_ids": None, "filters": {"ticker": None, "doc_type": None, "fiscal_year": None},
+         "variant_kind": "entity", "target": 1},
+    ]
+    assert record["filters_used"] is True
+    assert (record["retrieval_calls"], record["filters_relaxed_calls"]) == (4, 1)
+    assert record["grounding"] == {"mode": "observe", "ok": True} and record["understanding_failed"] == 0
+
+
+def test_without_a_trace_the_plan_and_ok_retrieval_tools_are_recorded():
+    final = _final_with_tools(_env("document_retrieval", "ok"), _env("document_retrieval", "error", "bad"),
+                              _env("financial_data", "ok"))
+    final["plan"] = [{"tool_name": "document_retrieval", "input": {"query": "plan query", "ticker": "AAPL"}}]
+    record = run_answers.build_record(GOLDEN_3[0], final, {}, None, 1.0)
+    assert record["retrieval_queries"] == [{"query": "plan query", "doc_ids": None,
+                                            "filters": {"ticker": "AAPL", "doc_type": None, "fiscal_year": None}}]
+    assert (record["retrieval_calls"], record["filters_relaxed_calls"], record["grounding"]) == (1, 0, None)
+    assert run_answers.build_record(GOLDEN_3[0], {}, {}, "boom", 1.0)["retrieval_calls"] == 0
+
+
+def _graded(mode="observe", *, claims=2, uncited=0, checked=4, ungrounded=0, oor=(), abstained=False, draft_ok=True):
+    return {"mode": mode, "ok": draft_ok, "claim_sentences": claims, "uncited": uncited, "numbers_checked": checked,
+            "ungrounded": {"count": ungrounded, "raw": []}, "out_of_range": list(oor),
+            "abstained_heuristic": abstained, "draft_ok": draft_ok}
+
+
+def test_summarise_phase3_fields_over_answerable_non_errored_examples():
+    rows = [
+        {**_example(1, "figure_text"), "classification": "simple", "latency_ms": 100.0, "retrieval_calls": 2,
+         "filters_relaxed_calls": 1, "understanding_failed": 1,
+         "grounding": _graded("enforce", uncited=1, ungrounded=1, oor=[7], draft_ok=False)},
+        {**_example(2, "figure_text"), "classification": "complex", "latency_ms": 300.0, "retrieval_calls": 4,
+         "grounding": _graded("enforce", claims=2, checked=4)},
+        {**_example(3, "narrative"), "classification": "simple", "latency_ms": 200.0, "retrieval_calls": 0,
+         "grounding": {"mode": "observe", "check_error": "ValueError"}},  # not a report: skipped
+        {**_example(4, "narrative"), "classification": None, "latency_ms": 50.0, "retrieval_calls": 1,
+         "grounding": _graded(abstained=True, claims=0, checked=0)},
+        {**_example(5, "figure_text", error="boom"), "classification": "simple", "latency_ms": 9000.0,
+         "retrieval_calls": 8, "understanding_failed": 3, "grounding": _graded(uncited=2)},  # errored: excluded
+        {**_example(6, "unanswerable", answerable=False), "classification": "simple", "latency_ms": 9000.0,
+         "retrieval_calls": 8, "filters_relaxed_calls": 2, "grounding": _graded(uncited=2)},  # unanswerable
+    ]
+    s = run_answers.summarise(rows)
+    assert s["classification_counts"] == {"figure_text": {"complex": 1, "simple": 1},
+                                          "narrative": {"none": 1, "simple": 1}}
+    assert s["uncited_claim_rate"] == 0.25 and s["ungrounded_figure_rate"] == 0.125
+    assert s["out_of_range_rate"] == pytest.approx(1 / 3) and s["abstained_heuristic_rate"] == pytest.approx(1 / 3)
+    assert s["repair_rate"] == 0.5  # enforce examples whose draft failed
+    assert (s["retrieval_calls_mean"], s["retrieval_calls_max"]) == (1.75, 4)
+    assert (s["filters_relaxed_count"], s["understanding_failed_count"]) == (1, 1)
+    assert (s["latency_ms_p50"], s["latency_ms_p95"]) == (100.0, 300.0)
+
+
+def test_summarise_phase3_fields_are_null_without_data():
+    s = run_answers.summarise([_example(1)])  # a schema-2-shaped example: no Phase 3 keys
+    assert all(s[k] is None for k in ("uncited_claim_rate", "ungrounded_figure_rate", "out_of_range_rate",
+                                      "repair_rate", "abstained_heuristic_rate", "retrieval_calls_mean",
+                                      "retrieval_calls_max", "latency_ms_p50", "latency_ms_p95"))
+    assert (s["filters_relaxed_count"], s["understanding_failed_count"]) == (0, 0)
+    assert s["classification_counts"] == {"narrative": {"none": 1}}
+
+
+class _UnderstandingGraph:
+    """Calls the rewriter through the module, as the executor does; one failure per question."""
+
+    async def ainvoke(self, state, config=None):
+        from app.agent import query_understanding
+
+        for question in (state["query"], "failed:" + state["query"]):
+            await query_understanding.understand(question, question, None)
+        return {"final_output": "", "plan": []}
+
+
+async def test_watch_understanding_counts_failures_per_question_and_restores(monkeypatch):
+    from app.agent import query_understanding
+
+    async def fake(question, search_text, available_documents):
+        await asyncio.sleep(0)
+        return query_understanding.Understanding(failed=question.startswith("failed:"))
+
+    monkeypatch.setattr(query_understanding, "understand", fake)
+    ctx = run_answers.RunContext(user_id="u", conversation_id="c", available_documents=[], model="m",
+                                 judge_model="j", graph=_UnderstandingGraph())
+    with run_answers.watch_understanding():
+        assert query_understanding.understand is not fake
+        records = await asyncio.gather(*(run_answers.run_agent(q, ctx) for q in GOLDEN_3))
+    assert [r["understanding_failed"] for r, _ in records] == [1, 1, 1]
+    assert query_understanding.understand is fake
+    record, _ = await run_answers.run_agent(GOLDEN_3[0], ctx)  # not watched: nothing counted
+    assert record["understanding_failed"] == 0

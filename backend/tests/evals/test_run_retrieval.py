@@ -782,6 +782,21 @@ def test_embed_cache_flag_parses():
     assert run_retrieval.parse_args([]).embed_cache is None
 
 
+async def test_replay_reads_trace_entries_and_ignores_their_extra_keys(
+    session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
+):
+    # Agent v2 R47: entries from a retrieval_trace carry variant_kind and target as well.
+    replay = _replay_file(tmp_path, [{"id": "q002", "retrieval_queries": [
+        {**_rq(APPLE_Q, ticker="AAPL"), "variant_kind": "keyword", "target": 0},
+        {**_rq(MSFT_Q), "variant_kind": "entity", "target": 1},
+    ]}])
+    loaded = run_retrieval.load_replay(replay, GOLDEN)
+    assert [q["query"] for q in loaded["q002"]] == [APPLE_Q, MSFT_Q]
+    assert await run_retrieval.run(_args(corpus, tmp_path, replay=replay), session_factory=session_factory) == 0
+    assert [(q, kw.get("ticker")) for q, kw in spy] == [(APPLE_Q, "AAPL"), (MSFT_Q, None)]
+    pairs = {q["id"]: q for q in _only_json(tmp_path)["questions"]}["q002"]["queries"]
+    assert [p["k5"]["any_hit"] for p in pairs] == [1, 1]
+
 async def test_replay_passes_captured_ticker_and_doc_type_not_fiscal_year(
     session_factory, corpus, openai_mock, spy, replay_vectors, tmp_path
 ):
