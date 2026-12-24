@@ -222,6 +222,26 @@ def _observe_grounding(answer: str, chunks: list, question: str, logger: Any) ->
     return record
 
 
+async def _enforce_grounding(draft: str, chunks: list, question: str, logger: Any) -> tuple[str, dict]:
+    """R41 steps 2-5 (Q3): the text to emit and store, and the grounding record.
+
+    A passing draft is kept as it is. A failing one has its unverified figures annotated
+    inline. A checker exception keeps the draft unchanged (logged, recorded).
+    """
+    try:
+        report = grounding.check_answer(draft, chunks, question=question, cap=settings.SYNTH_CHUNK_CAP)
+    except Exception as exc:  # noqa: BLE001 - a checker bug must not lose the answer
+        logger.warning("grounding_check_failed", mode="enforce", error_type=type(exc).__name__)
+        return draft, {"mode": "enforce", "check_error": type(exc).__name__}
+    record = _grounding_record(report, draft, "enforce")
+    _log_grounding(logger, record)
+    if report.ok:
+        return draft, record
+    text = grounding.annotate_inline(draft, report, question=question)
+    record["annotated"] = text != draft
+    return text, record
+
+
 async def synthesizer_node(state: AgentState) -> dict:
     logger = structlog.get_logger(__name__)
     emit_event({"type": "node_update", "node": "synthesizer_node", "status": "running"})
@@ -298,6 +318,12 @@ async def synthesizer_node(state: AgentState) -> dict:
 
         user_message = "\n\n".join(parts)
 
+        # Agent v2 R41 (enforce, RAG path only): buffer the answer and check it before
+        # anything is shown; the status event goes out once, when buffering starts (A12).
+        enforce = settings.GROUNDING_CHECKS == "enforce" and bool(reranked_chunks)
+        if enforce:
+            emit_event({"type": "status", "stage": "checking_sources", "message": "Checking sources"})
+
         response = await openai_client.chat.completions.create(
             **params,
             messages=[
@@ -311,10 +337,17 @@ async def synthesizer_node(state: AgentState) -> dict:
         async for chunk in response:
             delta = chunk.choices[0].delta.content
             if delta:
-                emit_event({"type": "token", "token": delta})
+                if not enforce:
+                    emit_event({"type": "token", "token": delta})
                 tokens.append(delta)
 
         final_output = "".join(tokens)
+        grounding_record: dict | None = None
+        if enforce:
+            final_output, grounding_record = await _enforce_grounding(
+                final_output, reranked_chunks, state["query"], logger)
+            if final_output:
+                emit_event({"type": "token", "token": final_output})  # exactly what is stored (R41.5)
 
         # Chart extraction: only for tool-result paths, and only when the user
         # explicitly asked for a chart/graph. Never for RAG or LLM-only.
@@ -338,6 +371,8 @@ async def synthesizer_node(state: AgentState) -> dict:
         # Agent v2 R41 (observe): check the streamed answer and record it; output unchanged.
         if settings.GROUNDING_CHECKS == "observe" and reranked_chunks:
             out["grounding"] = _observe_grounding(final_output, reranked_chunks, state["query"], logger)
+        elif grounding_record is not None:
+            out["grounding"] = grounding_record
         return out
 
     except Exception as e:

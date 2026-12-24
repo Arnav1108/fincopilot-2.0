@@ -236,3 +236,72 @@ async def test_t22_observe_skips_answers_without_chunks(monkeypatch):
     monkeypatch.setattr(settings, "GROUNDING_CHECKS", "observe")
     result, _, _ = await _run(_state(tool_results=OK_TOOL), _client(replies=['{"chart_type": null}']))
     assert "grounding" not in result
+
+
+# ── T23: GROUNDING_CHECKS=enforce (R41, Q2, Q3) ───────────────────────────────
+
+GOOD = ["Segment 1 operating income was ", "101,000 [2]."]
+
+
+def _token_text(events: list[dict]) -> str:
+    return "".join(e["token"] for e in events if e["type"] == "token")
+
+
+async def _run_enforce(state: dict, client: MagicMock) -> tuple[dict, list[dict], list[int]]:
+    """Runs with enforce on; also records how many token events existed when the check ran."""
+    queue: asyncio.Queue = asyncio.Queue()
+    real_check = synthesizer.grounding.check_answer
+    seen_at_check: list[int] = []
+
+    def check(*args, **kwargs):
+        seen_at_check.append(sum(e["type"] == "token" for e in list(queue._queue)))
+        return real_check(*args, **kwargs)
+
+    token = set_stream_queue(queue)
+    try:
+        with patch.object(settings, "GROUNDING_CHECKS", "enforce"), \
+                patch.object(synthesizer.grounding, "check_answer", side_effect=check), \
+                patch("app.agent.synthesizer.openai_client", client):
+            result = await synthesizer.synthesizer_node(state)
+    finally:
+        reset_stream_queue(token)
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return result, events, seen_at_check
+
+
+async def test_t23_pass_emits_status_first_then_one_token_equal_to_final_output():
+    result, events, seen = await _run_enforce(_state(reranked_chunks=_chunks(3)), _client(tokens=GOOD))
+    assert seen == [0]  # no token before the check
+    assert [e["type"] for e in events] == ["node_update", "status", "token"]
+    assert events[1] == {"type": "status", "stage": "checking_sources", "message": "Checking sources"}
+    assert events[2]["token"] == result["final_output"] == "".join(GOOD)
+    record = result["grounding"]
+    assert (record["mode"], record["ok"], record["draft_ok"], record["annotated"]) == ("enforce", True, True, False)
+
+
+async def test_t23_failing_draft_is_annotated_and_stored_as_emitted():
+    tokens = GOOD + [" Margin was 99% [1]."]
+    result, events, seen = await _run_enforce(_state(reranked_chunks=_chunks(3)), _client(tokens=tokens, replies=[
+        RuntimeError("repair unavailable")]))  # a P3-12b repair call, if any, fails here
+    assert seen[0] == 0 and [e["type"] for e in events].count("status") == 1
+    assert result["final_output"].endswith("Margin was 99% (unverified) [1].")
+    assert _token_text(events) == result["final_output"]
+    assert result["grounding"]["draft_ok"] is False and result["grounding"]["annotated"] is True
+
+
+async def test_t23_tool_only_answer_is_not_buffered():
+    tokens = ["Price ", "is 101."]
+    result, events, seen = await _run_enforce(_state(tool_results=OK_TOOL),
+                                              _client(tokens=tokens, replies=['{"chart_type": null}']))
+    assert seen == [] and "status" not in [e["type"] for e in events] and "grounding" not in result
+    assert [e["token"] for e in events if e["type"] == "token"] == tokens
+
+
+async def test_t23_checker_exception_keeps_the_draft(monkeypatch):
+    monkeypatch.setattr(settings, "GROUNDING_CHECKS", "enforce")
+    monkeypatch.setattr(synthesizer.grounding, "check_answer", MagicMock(side_effect=ValueError("boom")))
+    result, events, _ = await _run(_state(reranked_chunks=_chunks(2)), _client(tokens=GOOD))
+    assert result["final_output"] == _token_text(events) == "".join(GOOD)
+    assert result["grounding"] == {"mode": "enforce", "check_error": "ValueError"}
