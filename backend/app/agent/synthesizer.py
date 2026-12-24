@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import time
+from typing import Any
 
 import structlog
 
+from app.agent import grounding
 from app.agent.state import AgentState
 from app.config import settings
 from app.agent.stream_context import emit_event
@@ -189,6 +191,37 @@ async def _extract_chart_data(
         return None
 
 
+def _grounding_record(report: grounding.GroundingReport, answer: str, mode: str) -> dict:
+    """R43: the ``grounding`` state. Counts, marker numbers and number tokens; no answer text."""
+    return {
+        "mode": mode, "ok": report.ok, "n_chunks": report.n_chunks, "citations": list(report.citations),
+        "out_of_range": list(report.out_of_range), "claim_sentences": report.claim_sentences,
+        "uncited": len(report.uncited), "numbers_checked": report.numbers_checked,
+        "ungrounded": {"count": len(report.ungrounded), "raw": [u.raw for u in report.ungrounded]},
+        "derived_count": report.derived_count,
+        "abstained_heuristic": grounding.looks_like_abstention(answer),  # diagnostic only (R40)
+        "draft_ok": report.ok, "repaired": False, "annotated": False, "repair_error": None,
+    }
+
+
+def _log_grounding(logger: Any, record: dict) -> None:
+    logger.info("grounding_checked", mode=record["mode"], ok=record["ok"], n_chunks=record["n_chunks"],
+                out_of_range=len(record["out_of_range"]), uncited=record["uncited"],
+                numbers_checked=record["numbers_checked"], ungrounded=record["ungrounded"]["count"],
+                derived_count=record["derived_count"], abstained_heuristic=record["abstained_heuristic"])
+
+
+def _observe_grounding(answer: str, chunks: list, question: str, logger: Any) -> dict:
+    try:
+        report = grounding.check_answer(answer, chunks, question=question, cap=settings.SYNTH_CHUNK_CAP)
+    except Exception as exc:  # noqa: BLE001 - observe must never change the answer (R41)
+        logger.warning("grounding_check_failed", mode="observe", error_type=type(exc).__name__)
+        return {"mode": "observe", "check_error": type(exc).__name__}
+    record = _grounding_record(report, answer, "observe")
+    _log_grounding(logger, record)
+    return record
+
+
 async def synthesizer_node(state: AgentState) -> dict:
     logger = structlog.get_logger(__name__)
     emit_event({"type": "node_update", "node": "synthesizer_node", "status": "running"})
@@ -301,7 +334,11 @@ async def synthesizer_node(state: AgentState) -> dict:
             output_length=len(final_output),
             chart_type=chart_data.get("chart_type") if chart_data else None,
         )
-        return {"final_output": final_output, "chart_data": chart_data}
+        out = {"final_output": final_output, "chart_data": chart_data}
+        # Agent v2 R41 (observe): check the streamed answer and record it; output unchanged.
+        if settings.GROUNDING_CHECKS == "observe" and reranked_chunks:
+            out["grounding"] = _observe_grounding(final_output, reranked_chunks, state["query"], logger)
+        return out
 
     except Exception as e:
         logger.error("synthesizer_error", error=str(e))

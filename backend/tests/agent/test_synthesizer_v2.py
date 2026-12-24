@@ -192,3 +192,47 @@ async def test_t18_v2_user_message_is_the_v1_message(monkeypatch):
     monkeypatch.setattr(settings, "SYNTH_PROMPT", "v2")
     _, _, v2 = await _run(dict(state))
     assert _user_message(v2) == _user_message(v1)
+
+
+# ── T22: GROUNDING_CHECKS=observe (R41, R43, R53) ─────────────────────────────
+
+TOKENS = ["Segment 1 operating income was ", "101,000 [2]. ", "Margin was 99% [1]."]
+
+
+async def test_t22_observe_streams_exactly_as_off_and_records_the_check(monkeypatch):
+    from structlog.testing import capture_logs
+
+    state = _state(reranked_chunks=_chunks(3))
+    off, off_events, _ = await _run(dict(state), _client(tokens=TOKENS))
+    monkeypatch.setattr(settings, "GROUNDING_CHECKS", "observe")
+    with capture_logs() as logs:
+        on, on_events, _ = await _run(dict(state), _client(tokens=TOKENS))
+    assert on_events == off_events and on["final_output"] == off["final_output"] == "".join(TOKENS)
+    assert "grounding" not in off
+    record = on["grounding"]
+    assert (record["mode"], record["ok"], record["n_chunks"], record["numbers_checked"]) == ("observe", False, 3, 3)
+    assert record["ungrounded"] == {"count": 1, "raw": ["99%"]} and record["citations"] == [1, 2]
+    assert (record["draft_ok"], record["repaired"], record["annotated"], record["repair_error"]) == (
+        False, False, False, None)
+    assert "operating income" not in str(record) and "Margin" not in str(record)  # no answer text
+    (event,) = [e for e in logs if e["event"] == "grounding_checked"]
+    assert event["ungrounded"] == 1 and "Margin" not in str(event)
+
+
+async def test_t22_checker_exception_is_logged_and_swallowed(monkeypatch):
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(settings, "GROUNDING_CHECKS", "observe")
+    monkeypatch.setattr(synthesizer.grounding, "check_answer", MagicMock(side_effect=ValueError("boom")))
+    with capture_logs() as logs:
+        result, events, _ = await _run(_state(reranked_chunks=_chunks(2)), _client(tokens=TOKENS))
+    assert result["final_output"] == "".join(TOKENS)
+    assert result["grounding"] == {"mode": "observe", "check_error": "ValueError"}
+    assert [e["error_type"] for e in logs if e["event"] == "grounding_check_failed"] == ["ValueError"]
+    assert [e["token"] for e in events if e["type"] == "token"] == TOKENS
+
+
+async def test_t22_observe_skips_answers_without_chunks(monkeypatch):
+    monkeypatch.setattr(settings, "GROUNDING_CHECKS", "observe")
+    result, _, _ = await _run(_state(tool_results=OK_TOOL), _client(replies=['{"chart_type": null}']))
+    assert "grounding" not in result
