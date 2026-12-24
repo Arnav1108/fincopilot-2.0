@@ -246,3 +246,42 @@ async def test_planner_sends_temperature_when_set(monkeypatch):
     kwargs = mock_client.chat.completions.create.await_args.kwargs
     assert kwargs["temperature"] == 0.0
     assert kwargs["reasoning_effort"] == "low"
+
+
+# ---------------------------------------------------------------------------
+# Agent v2 prompts (spec R24, R25; T19)
+# ---------------------------------------------------------------------------
+
+async def test_t19_agent_prompts_selects_the_planner_constant(monkeypatch):
+    from app.agent import planner
+    from app.config import settings
+
+    for mode, expected in (("v1", planner._SYSTEM_PROMPT), ("v2", planner._SYSTEM_PROMPT_V2)):
+        monkeypatch.setattr(settings, "AGENT_PROMPTS", mode)
+        patcher, mock_client = _mock_openai(json.dumps({"steps": []}))
+        with patcher:
+            await planner_node(_make_state())
+        kwargs = mock_client.chat.completions.create.await_args.kwargs
+        assert kwargs["messages"][0] == {"role": "system", "content": expected}
+        assert set(kwargs) == {"model", "reasoning_effort", "messages", "response_format"}
+        assert not FORBIDDEN_KWARGS & set(kwargs)
+
+
+async def test_t19_v2_planner_output_with_filters_validates(monkeypatch):
+    from app.config import settings
+    import uuid
+
+    from app.schemas.tools.document_retrieval import DocumentRetrievalInput
+
+    monkeypatch.setattr(settings, "AGENT_PROMPTS", "v2")
+    step = {"tool_name": "document_retrieval", "input": {"query": "operating income consolidated statements of income",
+                                                         "ticker": "wmt", "fiscal_year": 2025, "doc_type": "annual",
+                                                         "top_k": 8}}
+    patcher, _ = _mock_openai(json.dumps({"steps": [step]}))
+    with patcher:
+        result = await planner_node(_make_state())
+    (planned,) = result["plan"]
+    assert planned == step
+    inp = DocumentRetrievalInput.model_validate({**planned["input"], "user_id": str(uuid.uuid4()),
+                                              "conversation_id": str(uuid.uuid4())})
+    assert (inp.ticker, inp.fiscal_year, inp.doc_type.value, inp.top_k) == ("WMT", 2025, "10-K", 8)
